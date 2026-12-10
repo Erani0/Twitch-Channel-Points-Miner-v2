@@ -260,3 +260,10 @@ Same uuid, image, startup command and `update_url`. All old variables stay (`TWI
 
 - `quests.patch_views` now replaces the drops of every quest view with the quest inventory groups, not only for channel quests. v3 does not know the 24 hour window of repeatable groups (Pokemon Evolutions: 20 minutes on 3 days) and showed "0/20" after the daily goal, so the drop slot stayed on a DJ channel for hours. `Quest.next_at` is the earliest window end or `nextEligibleAt` of a waiting group and becomes `view.next_start`, shown as "heute erledigt, nächster Drop ab ...".
 - `ensure_streamers` logs "not ready" at start as INFO and tries again on the next round.
+
+## 3.0.30: Streaks keep their slot, segments for every watched stream
+
+From the logs of 04.12. to 09.12.2026:
+
+- `classes/Twitch.py` `_poll_stream_segments`: one lazy import and the drop-only return now also asks `eranio_streak.wants_segments(streamer)`. With the extension configured, every watched stream requests its HLS segments, not only the Drops stream (Twitch accepted minute-watched for vip_lajay21_ttv for 31 minutes with no points and no streak).
+- `eranio/streak.py`: give-up counts only time the channel actually held a streak slot (`slot_seconds`, at most 300 s per watch cycle); the base `minute_watched` grows by the whole gap after a rotation. A given-up streak is tried again after 30 minutes while the stream runs (`retry_at`, `rounds`). A streak that is being watched keeps its slot for up to 20 slot minutes, so a newly online longer streak no longer pushes it out.

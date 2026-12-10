@@ -6465,7 +6465,9 @@ class Twitch(object):
         if watchers is None or gql is None:
             return
 
-        if drop_stream is not True:
+        from TwitchChannelPointsMiner.eranio import streak as eranio_streak
+
+        if drop_stream is not True and not eranio_streak.wants_segments(streamer):
             return
 
         try:

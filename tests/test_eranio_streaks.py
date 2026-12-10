@@ -46,7 +46,14 @@ def make(login, bid="100", minutes=0, watch_streak=True, missing=True, online=Tr
         is_online=online,
         stream=stream,
         settings=SimpleNamespace(watch_streak=watch_streak),
+        history={},
     )
+
+
+def earn_watch_point(streamer):
+    entry = streamer.history.setdefault("WATCH", {"counter": 0, "amount": 0})
+    entry["counter"] += 1
+    entry["amount"] += 10
 
 
 @pytest.fixture
@@ -124,7 +131,9 @@ def test_stuck_slot_case_streak_already_done_is_not_watched(client):
     client.milestones["id-shlorox"] = done_milestone(T0 - 600, value=106)
     assert run([shlorox, other], T0, streams_watched=1) == [1]
     for step in range(1, 30):
-        assert 0 not in run([shlorox, other], T0 + step * 600, streams_watched=1)
+        assert 0 not in run(
+            [shlorox, other], T0 + step * 600, watching=[1], streams_watched=1
+        )
     assert Twitch._has_pending_watch_streak(shlorox) is False
 
 
@@ -197,6 +206,7 @@ def test_fallback_cap_gives_up_once_and_frees_slot(client, caplog):
     caplog.set_level(logging.INFO)
     for minute in range(5, 31, 5):
         stuck.stream.minute_watched = minute
+        earn_watch_point(stuck)
         result = run([stuck, other], T0 + minute * 60, streams_watched=1)
     assert result == [1]
     gave_up = [r for r in caplog.records if "aufgegeben" in r.getMessage()]
@@ -411,6 +421,7 @@ def test_loan_never_blocks_drop_slot_for_unconfirmable_streak(client):
         now = T0 + step * 60
         for channel in streamers[1:]:
             channel.stream.minute_watched = step
+            earn_watch_point(channel)
         result = run(
             streamers, now, watching=[0, 1], streams_watched=2, is_drop=is_drop
         )
@@ -471,3 +482,127 @@ def test_drop_stream_with_open_streak_keeps_its_drop_slot(client):
     assert 3 in result
     assert result.count(3) == 1
     assert len(result) == 3
+
+
+def test_time_outside_the_slot_does_not_count_towards_giving_up(client):
+    # futurenoisetv 04.12.: rotated out for 19 minutes, the base minute counter
+    # still grew by the whole gap and the streak was given up after 13 minutes.
+    pending, other = make("futurenoisetv"), make("other")
+    run([pending, other], T0, streams_watched=1)
+    streak.STATE.last_served = {"other"}
+    for minute in range(1, 40):
+        pending.stream.minute_watched = minute
+        run([pending, other], T0 + minute * 60, watching=[1], streams_watched=1)
+        streak.STATE.last_served = {"other"}
+    track = streak.STATE.tracks["futurenoisetv"]
+    assert track.gave_up is False
+    assert track.round_slot_minutes() == 0
+
+
+def test_given_up_streak_is_tried_again_while_the_stream_runs(client, caplog):
+    caplog.set_level(logging.INFO)
+    stuck, other = make("vip"), make("other")
+    run([stuck, other], T0, streams_watched=1)
+    now = T0
+    for step in range(1, 7):
+        now = T0 + step * 300
+        earn_watch_point(stuck)
+        result = run([stuck, other], now, streams_watched=1)
+    assert result == [1]
+    assert streak.STATE.tracks["vip"].gave_up is True
+    assert run([stuck, other], now + 600, streams_watched=1) == [1]
+    other.stream.watch_streak_missing = False
+    assert run([stuck, other], now + streak.RETRY_PAUSE_SECONDS, streams_watched=1) == [0]
+    assert streak.STATE.tracks["vip"].rounds == 2
+    assert any("neuer Versuch 2" in r.getMessage() for r in caplog.records)
+
+
+def test_running_streak_keeps_its_slot_against_a_longer_streak(client):
+    running, longer = make("futurenoisetv"), make("missmooncat")
+    client.milestones["id-futurenoisetv"] = Milestone("ACTIVE", 46, T0 - 86400, None)
+    client.milestones["id-missmooncat"] = Milestone("ACTIVE", 300, T0 - 86400, None)
+    streak.configure(requested_priority=[Priority.STREAK_LENGTH_DESCENDING])
+    streak.STATE.client = client
+    assert run([running], T0, watching=[], streams_watched=1) == [0]
+    for step in range(1, 4):
+        earn_watch_point(running)
+        result = run([running, longer], T0 + step * 120, watching=[], streams_watched=1)
+        assert result == [0]
+    for step in range(4, 12):
+        earn_watch_point(running)
+        result = run([running, longer], T0 + step * 120, watching=[], streams_watched=1)
+    assert result == [1]
+
+
+def test_segments_are_polled_for_every_watched_stream_with_the_extension(client):
+    started = []
+
+    class Watcher:
+        def __init__(self, username, gql, user_agent, broadcast_id=None):
+            self.username = username
+
+        def matches_broadcast(self, broadcast_id):
+            return True
+
+        def start_poll(self):
+            started.append(self.username)
+
+    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+
+    original = twitch_module.StreamSegmentWatcher
+    twitch_module.StreamSegmentWatcher = Watcher
+    try:
+        owner = SimpleNamespace(
+            stream_segment_watchers={}, gql=object(), user_agent="ua"
+        )
+        Twitch._poll_stream_segments(owner, make("points"), False)
+        assert started == ["points"]
+        streak.STATE.reset()
+        Twitch._poll_stream_segments(owner, make("plain"), False)
+        assert started == ["points"]
+    finally:
+        twitch_module.StreamSegmentWatcher = original
+
+
+def test_ten_minutes_without_watch_points_switches_away_and_comes_back(client, caplog):
+    # vip_lajay21_ttv 08.12.: 31 minutes watched, Twitch never sent a point.
+    caplog.set_level(logging.INFO)
+    silent, other = make("vip_lajay21_ttv"), make("other")
+    run([silent, other], T0, streams_watched=1)
+    for minute in range(2, 11, 2):
+        result = run([silent, other], T0 + minute * 60, streams_watched=1)
+    assert result == [1]
+    track = streak.STATE.tracks["vip_lajay21_ttv"]
+    assert track.gave_up is True
+    assert track.retry_at == T0 + 600 + streak.NO_POINTS_PAUSE_SECONDS
+    assert any("ohne Zuschau-Punkte" in r.getMessage() for r in caplog.records)
+    other.stream.watch_streak_missing = False
+    assert run([silent, other], T0 + 1200, streams_watched=1) == [0]
+    assert track.rounds == 2
+
+
+def test_points_within_ten_minutes_keep_the_channel(client):
+    paying, other = make("paying"), make("other")
+    run([paying, other], T0, streams_watched=1)
+    for minute in range(2, 21, 2):
+        if minute == 6:
+            earn_watch_point(paying)
+        result = run([paying, other], T0 + minute * 60, streams_watched=1)
+    assert result == [0]
+    assert streak.STATE.tracks["paying"].gave_up is False
+
+
+def test_no_more_than_four_attempts_per_stream(client, caplog):
+    caplog.set_level(logging.INFO)
+    silent = make("silent")
+    now = T0
+    run([silent], now)
+    for _ in range(200):
+        now += 120
+        run([silent], now)
+    track = streak.STATE.tracks["silent"]
+    assert track.rounds == streak.MAX_ROUNDS
+    assert track.gave_up is True and track.retry_at is None
+    final = [r for r in caplog.records if "endgültig" in r.getMessage()]
+    assert len(final) == 1
+    assert streak.is_pending(silent, now + 7200) is False

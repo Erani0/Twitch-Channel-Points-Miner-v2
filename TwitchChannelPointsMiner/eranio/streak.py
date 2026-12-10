@@ -33,6 +33,12 @@ STREAM_LIVE_OPERATION = {
 FIRST_CHECK_WATCHED_MINUTES = 5
 CHECK_INTERVAL_SECONDS = 180
 GIVE_UP_WATCHED_MINUTES = 30
+RETRY_PAUSE_SECONDS = 30 * 60
+NO_POINTS_MINUTES = 10
+NO_POINTS_PAUSE_SECONDS = 10 * 60
+MAX_ROUNDS = 4
+STICKY_SLOT_MINUTES = 20
+SLOT_STEP_MAX_SECONDS = 300
 LOAN_MAX_SECONDS = 15 * 60
 LOAN_COOLDOWN_SECONDS = 10 * 60
 URGENT_EXPIRY_SECONDS = 12 * 3600
@@ -173,9 +179,17 @@ class Track:
     last_stream_minutes: float = 0.0
     created_checked_for: str | None = None
     last_warning_at: float = 0.0
+    slot_seconds: float = 0.0
+    round_start_slot_seconds: float = 0.0
+    retry_at: float | None = None
+    rounds: int = 1
+    round_watch_baseline: int | None = None
 
     def watched_minutes(self):
         return self.carried_minutes + self.last_stream_minutes
+
+    def round_slot_minutes(self):
+        return max(0.0, self.slot_seconds - self.round_start_slot_seconds) / 60
 
 
 class StreakState:
@@ -198,6 +212,8 @@ class StreakState:
         self.loan = None
         self.loan_cooldown_until = 0.0
         self.loan_exhausted = set()
+        self.last_served = set()
+        self.last_apply_at = None
         self.lock = threading.RLock()
 
 
@@ -472,25 +488,115 @@ def report_missed(track, milestone, now):
     track.rescue = rescue and not track.done
 
 
+def retry_if_due(track, now):
+    if not track.gave_up or track.done or track.retry_at is None:
+        return
+    if now < track.retry_at:
+        return
+    track.gave_up = False
+    track.retry_at = None
+    track.round_start_slot_seconds = track.slot_seconds
+    track.round_watch_baseline = None
+    track.checks = 0
+    track.rounds += 1
+    logger.info(
+        "Streak bei %s: neuer Versuch %d, Stream läuft noch",
+        track.login,
+        track.rounds,
+    )
+
+
+def watch_point_count(streamer):
+    history = getattr(streamer, "history", None)
+    if not isinstance(history, dict):
+        return 0
+    entry = history.get("WATCH") or {}
+    try:
+        return int(entry.get("counter", 0) or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def end_round(track, now, reason, pause_seconds):
+    track.gave_up = True
+    if track.rounds >= MAX_ROUNDS:
+        track.retry_at = None
+        logger.info(
+            "Streak bei %s %s, nach %d Versuchen endgültig aufgegeben",
+            track.login,
+            reason,
+            track.rounds,
+        )
+        return
+    track.retry_at = now + pause_seconds
+    logger.info(
+        "Streak bei %s %s aufgegeben, Platz wird freigegeben, "
+        "Versuch %d von %d in %d Minuten",
+        track.login,
+        reason,
+        track.rounds + 1,
+        MAX_ROUNDS,
+        pause_seconds // 60,
+    )
+
+
 def refresh(streamer, now):
     track = update(streamer, now)
+    retry_if_due(track, now)
     if track.done or track.gave_up:
         return track
+    if track.round_watch_baseline is None:
+        track.round_watch_baseline = watch_point_count(streamer)
     if check_due(track, now):
         run_check(streamer, track, now)
+    if track.done or track.gave_up:
+        return track
     if (
-        not track.done
-        and not track.gave_up
-        and track.watched_minutes() >= GIVE_UP_WATCHED_MINUTES
+        track.round_slot_minutes() >= NO_POINTS_MINUTES
+        and watch_point_count(streamer) <= track.round_watch_baseline
     ):
-        track.gave_up = True
-        logger.info(
-            "Streak bei %s nach %d Minuten ohne Bestätigung aufgegeben, "
-            "Platz wird freigegeben",
-            track.login,
-            GIVE_UP_WATCHED_MINUTES,
+        end_round(
+            track,
+            now,
+            f"nach {NO_POINTS_MINUTES} Minuten ohne Zuschau-Punkte",
+            NO_POINTS_PAUSE_SECONDS,
+        )
+    elif track.round_slot_minutes() >= GIVE_UP_WATCHED_MINUTES:
+        end_round(
+            track,
+            now,
+            f"nach {GIVE_UP_WATCHED_MINUTES} Minuten ohne Bestätigung",
+            RETRY_PAUSE_SECONDS,
         )
     return track
+
+
+def is_sticky(login, track):
+    return (
+        track is not None
+        and login in STATE.last_served
+        and not track.done
+        and not track.gave_up
+        and track.round_slot_minutes() < STICKY_SLOT_MINUTES
+    )
+
+
+def count_slot_time(snapshot, now):
+    last = STATE.last_apply_at
+    STATE.last_apply_at = now
+    if last is None or not STATE.last_served:
+        return
+    step = min(max(0.0, now - last), SLOT_STEP_MAX_SECONDS)
+    if step <= 0:
+        return
+    for login in STATE.last_served:
+        track = STATE.tracks.get(login)
+        if track is not None:
+            track.slot_seconds += step
+
+
+def wants_segments(streamer):
+    return STATE.configured is True
 
 
 def streak_enabled(streamer):
@@ -504,7 +610,9 @@ def is_pending(streamer, now=None):
     if not streak_enabled(streamer) or getattr(streamer, "is_online", True) is False:
         return False
     with STATE.lock:
-        track = update(streamer, time.time() if now is None else now)
+        now = time.time() if now is None else now
+        track = update(streamer, now)
+        retry_if_due(track, now)
         return not track.done and not track.gave_up
 
 
@@ -525,7 +633,14 @@ def ordering_key(snapshot, index, base_rank, now):
     else:
         length_key = (False, 0)
     rescue = track is not None and track.rescue
-    return (0 if rescue else 1, 0 if urgent else 1, length_key, base_rank)
+    sticky = is_sticky(login, track)
+    return (
+        0 if sticky else 1,
+        0 if rescue else 1,
+        0 if urgent else 1,
+        length_key,
+        base_rank,
+    )
 
 
 def pending_order(snapshot, candidate_indexes, now):
@@ -623,6 +738,7 @@ def apply(
     now = time.time() if now is None else now
     bind(twitch)
     with STATE.lock:
+        count_slot_time(snapshot, now)
         candidates = list(streamers_index)
         for index, streamer in enumerate(snapshot):
             if (
@@ -674,4 +790,5 @@ def apply(
         if STATE.max_parallel is not None:
             limit = max(streams_watched, len(served) + len(kept_drops))
         room = max(0, limit - len(served) - len(kept_drops))
+        STATE.last_served = {snapshot[i].username for i in served}
         return served + kept_drops + others[:room]
