@@ -39,6 +39,7 @@
         drop_pick_stickiness_minutes: 'Drop-Wechsel sperren (Minuten)',
         drop_progress_stall_minutes: 'Stillstand erkennen nach (Minuten)',
         watch_status_interval_minutes: 'Statuszeile alle (Minuten)',
+        watch_event_transport: 'Versandweg für Zuschauzeit',
         drop_badge_catalog: 'Abzeichen-Katalog laden',
         badge_drop_streamer_limit: 'Abzeichen-Streamer', wildcard_category_limit: 'Wildcard-Kategorien',
         wildcard_category_streamer_limit: 'Streamer je Wildcard-Kategorie', wildcard_category_pin_active: 'Aktive Kategorie anheften'
@@ -73,6 +74,7 @@
     };
     ENUM_LABELS.off = 'Aus (keine Liste)'; ENUM_LABELS.selection = 'Auswahl'; ENUM_LABELS.full = 'Vollständig';
     ENUM_LABELS.dark = 'Dunkel'; ENUM_LABELS.light = 'Hell';
+    ENUM_LABELS.gql = 'GQL (wie die Twitch-Webseite)'; ENUM_LABELS.spade = 'Spade (alt)';
     ENUM_LABELS.hours = 'Stunden'; ENUM_LABELS.days = 'Tage';
     var PRIORITY_LABELS = {
         STREAK: 'Watch Streaks', DROPS: 'Drops', ORDER: 'Reihenfolge der Liste', FAVORITE: 'Favoriten',
@@ -91,7 +93,8 @@
         minimum_points: 'Unter diesem Stand wird nicht gewettet.',
         stealth_mode: 'Setzt nie mehr als der größte andere Einsatz.',
         drop_pick_stickiness_minutes: 'So lange bleibt der Miner beim gewählten Drop-Kanal.',
-        drop_progress_stall_minutes: 'Kommt so lange kein Fortschritt, wird gewechselt.'
+        drop_progress_stall_minutes: 'Kommt so lange kein Fortschritt, wird gewechselt.',
+        watch_event_transport: 'Wie die Zuschauzeit an Twitch gemeldet wird. GQL sendet wie die Twitch-Webseite, Spade ist der bisherige Weg. Gilt nach dem nächsten Neustart. Erscheint die Warnung Watch-Zeit nicht gutgeschrieben, auf den anderen Weg wechseln.'
     };
     var TABS = [
         ['overview', 'Übersicht', 'fa-home'],
@@ -871,7 +874,9 @@
                 values.priority = priority.getOrder();
                 save({ action: 'update_eranio', values: values });
             };
+            var transportSpec = { watch_event_transport: spec.update_mine.watch_event_transport };
             return [
+                groupSection('Versandweg der Zuschauzeit', 'restart', 'update_mine', transportSpec, settings.extras.mine, null, null, 'Wie die Zuschauzeit an Twitch gemeldet wird.'),
                 groupSection('Miner', 'restart', 'update_miner', spec.update_miner, settings.extras.miner, null, null, null),
                 eranioSection,
                 guestSection(spec, settings),
@@ -879,7 +884,7 @@
             ];
         }
         if (name === 'drops') {
-            return [categorySection(settings), groupSection('Drops und Abzeichen', 'live', 'update_mine', spec.update_mine, settings.extras.mine, null, null, 'Die Wildcard-Werte gelten sofort, die übrigen nach dem nächsten Neustart.')];
+            return [categorySection(settings), groupSection('Drops und Abzeichen', 'live', 'update_mine', spec.update_mine, settings.extras.mine, ['watch_event_transport'], null, 'Die Wildcard-Werte gelten sofort, die übrigen nach dem nächsten Neustart.')];
         }
         if (name === 'droporder') { return [dropOrderSection()]; }
         if (name === 'bets') { return betSection(settings, spec); }

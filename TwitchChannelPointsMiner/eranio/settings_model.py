@@ -116,6 +116,7 @@ MINE_SPEC = {
     "wildcard_category_limit": ("int", 1, 100, 10),
     "wildcard_category_streamer_limit": ("int", 1, 50, 1),
     "wildcard_category_pin_active": ("bool", True),
+    "watch_event_transport": ("choice", ("spade", "gql"), "spade"),
 }
 STREAMER_EXTRA_SPEC = {"watch_streak": ("bool", True)}
 

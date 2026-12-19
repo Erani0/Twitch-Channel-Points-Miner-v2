@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-CONFIG_VERSION = 15
+CONFIG_VERSION = 16
 # Einstellungen des Miners. Sie lassen sich hier oder auf der Einstellungsseite ändern.
 
 import os
@@ -151,6 +151,7 @@ MINE_CONFIG = {
     'categories_enabled': True,
     'watch_streak_max_minutes': 20,
     'wildcard_quests': False,
+    'watch_event_transport': 'spade',
 }
 
 ANALYTICS_CONFIG = {
