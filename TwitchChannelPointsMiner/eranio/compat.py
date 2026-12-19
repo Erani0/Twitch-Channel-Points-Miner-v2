@@ -15,6 +15,7 @@ from TwitchChannelPointsMiner.eranio import (
     follows,
     guest,
     health,
+    pubsub_scope,
     quests,
     settings_page,
     startcheck,
@@ -316,6 +317,7 @@ class TwitchChannelPointsMiner(BaseMiner):
         export.STATE.follow_order = followers_order
         follows.start(self)
         thread_census.start()
+        pubsub_scope.start(self)
         health.start(self)
         streak_history.start(self)
         export.start(self)

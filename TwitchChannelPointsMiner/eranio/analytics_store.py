@@ -553,19 +553,21 @@ def import_status():
 
 
 def visible_rows(show_former=False, now=None):
-    """Rows of the channel list: channels with points history and followed or
-    configured ones, in the layout of ``/streamers``."""
+    """Rows of the channel list: channels with points history plus the
+    channels fixed in the config, in the layout of ``/streamers``.  Followed
+    channels without any points history are not listed."""
 
     from TwitchChannelPointsMiner.eranio import follows
 
     summaries = STATE.db.channel_summaries()
     wanted = follows.wanted_logins()
+    fixed = follows.configured_logins()
     hidden = set() if show_former else hidden_former(now)
     rows = {}
     for login, row in summaries.items():
         if login in hidden and login not in wanted:
             continue
-        if row["series_count"] > 0 or login in wanted:
+        if row["series_count"] > 0 or login in fixed:
             rows[login] = _row(login, row)
     if not STATE.import_complete:
         for login in wanted:
@@ -577,6 +579,8 @@ def visible_rows(show_former=False, now=None):
                 continue
             series = [e for e in (old.get("series") or []) if isinstance(e, dict)]
             series = [e for e in series if adb.is_number(e.get("x"))]
+            if not series and login not in fixed:
+                continue
             latest = max(series, key=lambda e: e["x"], default=None)
             streak = old.get("streak") or []
             days = (

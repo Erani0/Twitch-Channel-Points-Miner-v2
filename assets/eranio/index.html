@@ -15,7 +15,7 @@
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.4/css/all.min.css" rel="stylesheet" integrity="sha512-1ycn6IcaQQ40/MKBW2W4Rhis/DbILU74C1vSrLJxCq57o941Ym01SwNsOMqvEBFlcgUa6xLiPY/NS5R+E6ztJQ==" crossorigin="anonymous" referrerpolicy="no-referrer" />
     <link href="https://cdnjs.cloudflare.com/ajax/libs/bulma/0.6.1/css/bulma.css" rel="stylesheet" />
     <link href="{{url_for('static', filename='dashboard.css')}}?v={{asset_version}}" rel="stylesheet" />
-    <link href="{{url_for('static', filename='dark-theme.css')}}?v={{asset_version}}" rel="stylesheet" />
+    <link href="{{url_for('static', filename=('dark-theme.css' if dark else 'light-theme.css'))}}?v={{asset_version}}" rel="stylesheet" />
 
     <!-- External Scripts -->
     <script src="https://cdn.jsdelivr.net/npm/apexcharts@3.42.0"></script>
@@ -129,17 +129,9 @@
                     <span>Anmerkungen</span>
                 </label>
                 {% endif %}
-                <label class="hud-checkbox">
-                    <input type="checkbox" checked id="dark-mode">
-                    <span>Dunkles Design</span>
-                </label>
-                {% if guest_mode %}
+                {% if guest_mode and not guest %}
                 <div class="auth-box" id="auth-box">
-                    {% if guest %}
-                    <a class="button is-small" id="auth-login" href="/settings?zurueck=1"><span class="icon is-small"><i class="fas fa-sign-in-alt"></i></span><span>Anmelden</span></a>
-                    {% else %}
                     <button class="button is-small" id="auth-logout" type="button">Abmelden</button>
-                    {% endif %}
                 </div>
                 {% endif %}
             </div>
@@ -171,14 +163,13 @@
 
             <!-- Right Panel: Main Points Chart -->
             <main class="chart-container mobile-show" id="chart-panel">
-                <div class="box" id="chart" style="padding: 0.30rem;"></div>
-                {% if hide_channels %}<div class="chart-login-hint" id="chart-login-hint">Bitte anmelden, um die Kanäle zu sehen.</div>{% endif %}
-                <div class="chart-actions">
-                    <button class="button is-small" id="delete-streamer" style="display: none;">
-                        <span class="icon is-small"><i class="fas fa-trash"></i></span>
-                        <span>Daten löschen von <span id="delete-streamer-name"></span></span>
-                    </button>
+                <div class="chart-heading" id="chart-heading">
+                    <span class="chart-heading-title" id="chart-heading-title">Kanalpunkte</span>
+                    <span class="chart-heading-name" id="chart-heading-name"></span>
                 </div>
+                <div class="box" id="chart" style="padding: 0.30rem;"></div>
+                <div class="chart-note" id="chart-note" style="display: none;"></div>
+                {% if hide_channels %}<div class="chart-login-hint" id="chart-login-hint">Bitte anmelden, um die Kanäle zu sehen.</div>{% endif %}
             </main>
         </div>
 
@@ -237,37 +228,9 @@
         </nav>
     </div>
 
-    <!-- Delete confirmation -->
-    <div class="hud-modal" id="delete-dialog">
-        <div class="hud-modal-backdrop"></div>
-        <div class="hud-modal-card box">
-            <div class="hud-modal-title">Statistikdaten löschen</div>
-            <p>Alle gespeicherten Diagrammdaten von <b id="delete-dialog-name"></b> (Punkte, Streak-Verlauf, Anmerkungen) werden entfernt. Das kann nicht rückgängig gemacht werden.</p>
-            <p class="hud-modal-error" id="delete-error"></p>
-            <div class="hud-modal-buttons">
-                <button class="button" id="delete-cancel">Abbrechen</button>
-                <button class="button is-danger-hud" id="delete-confirm">Löschen</button>
-            </div>
-        </div>
-    </div>
-
     <!-- Initialization and dynamic bindings -->
     <script type="text/javascript">
-        function toggleDarkMode() {
-            var darkMode = $('#dark-mode').prop("checked");
-            $("link[href='{{url_for('static', filename='dark-theme.css')}}']").prop("disabled", !darkMode);
-            if (window.chart) {
-                chart.updateOptions({
-                    colors: darkMode === true ? ["#00ffaa"] : ['#008ffb'],
-                    chart: {
-                        foreColor: darkMode === true ? "#f1f3f9" : '#373d3f'
-                    },
-                    tooltip: {
-                        theme: darkMode === true ? "dark" : "light"
-                    }
-                });
-            }
-        }
+        var designDark = {{ 'true' if dark else 'false' }};
         var refresh = parseInt("{{ refresh }}");
         var daysAgo = parseInt("{{ daysAgo }}");
         var logPollInterval = parseInt("{{ logPollInterval }}");

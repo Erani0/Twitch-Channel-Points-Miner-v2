@@ -188,4 +188,5 @@ ERANIO_CONFIG = {
     "guest_show_streaks": False,
     "hide_unfollowed_after_days": 14,
     "trusted_proxies": None,
+    "design": "dark",
 }

@@ -1192,3 +1192,68 @@ body {
         min-width: 0;
     }
 }
+
+/* Diagrammtitel über dem Diagramm: bricht um, kein Überdecken der Werkzeugknöpfe */
+.chart-heading {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    margin: 0 0 0.5rem;
+    padding: 0 0.25rem;
+    min-width: 0;
+}
+
+.chart-heading-title {
+    font-family: var(--font-header);
+    font-size: 1.35rem;
+    font-weight: 700;
+    line-height: 1.15;
+}
+
+.chart-heading-name {
+    font-family: var(--font-header);
+    font-size: 1.05rem;
+    font-weight: 600;
+    color: var(--accent);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.chart-heading-name:empty {
+    display: none;
+}
+
+.chart-note {
+    margin-top: 0.5rem;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: var(--bg-secondary);
+}
+
+.chart-container,
+.hud-layout > * {
+    min-width: 0;
+}
+
+@media (max-width: 480px) {
+    .container {
+        padding: 0.5rem;
+        padding-bottom: 80px;
+    }
+
+    .hud-toolbar .toolbar-right {
+        flex-wrap: wrap;
+    }
+
+    .version-footer {
+        word-break: break-word;
+        padding: 0 0.5rem;
+    }
+
+    .streamers-sidebar #streamers-list a {
+        overflow-wrap: anywhere;
+    }
+}

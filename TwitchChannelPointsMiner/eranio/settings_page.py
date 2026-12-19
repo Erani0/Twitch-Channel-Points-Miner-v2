@@ -15,7 +15,7 @@ from TwitchChannelPointsMiner.config_editor import (
     NOTIFICATION_SCHEMAS,
     ConfigEditError,
 )
-from TwitchChannelPointsMiner.eranio import android, config_file, settings_model
+from TwitchChannelPointsMiner.eranio import android, config_file, dashboard, settings_model
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +163,7 @@ def install(app, server, password, miner_info=None):
 
     def asset_version():
         newest = 0
-        for name in ("settings.js", "settings.css", "dashboard.css", "dark-theme.css"):
+        for name in ("settings.js", "settings.css", "dashboard.css", "dark-theme.css", "light-theme.css"):
             try:
                 newest = max(newest, os.path.getmtime(ASSETS_DIR / name))
             except OSError:
@@ -177,6 +177,7 @@ def install(app, server, password, miner_info=None):
                 server_name=os.environ.get("SERVER_NAME", "Twitch Miner"),
                 asset_version=asset_version(),
                 insecure=not guest_module.secure_request(),
+                dark=dashboard.design_dark(),
             ),
             mimetype="text/html",
         )

@@ -1,8 +1,10 @@
 // https://apexcharts.com/javascript-chart-demos/line-charts/zoomable-timeseries/
 var options = {
     series: [],
+    theme: { mode: designDark ? 'dark' : 'light' },
     chart: {
         type: 'area',
+        background: 'transparent',
         stacked: false,
         height: 490,
         zoom: {
@@ -22,10 +24,10 @@ var options = {
                 reset: true
             }
         },
-        foreColor: '#7e839e'
+        foreColor: designDark ? '#7e839e' : '#5b6178'
     },
     grid: {
-        borderColor: '#1a1c2b',
+        borderColor: designDark ? '#1a1c2b' : '#d3d8e4',
         strokeDashArray: 3,
         xaxis: {
             lines: {
@@ -51,21 +53,12 @@ var options = {
             size: 6
         }
     },
+    // Der Titel steht als HTML (#chart-heading) über dem Diagramm und bricht um.
     title: {
-        text: 'Kanalpunkte',
-        align: 'left',
-        margin: 25,
-        offsetX: 15,
-        offsetY: 15,
-        style: {
-            fontFamily: 'Rajdhani, sans-serif',
-            fontSize: '1.35rem',
-            fontWeight: 700,
-            color: '#ffffff'
-        }
+        text: undefined
     },
     // Overridden per-view in getStreamerData() to match whichever single series is shown.
-    colors: ["#00ffaa"],
+    colors: [designDark ? "#00ffaa" : "#00875a"],
     fill: {
         type: 'gradient',
         gradient: {
@@ -100,7 +93,7 @@ var options = {
         }
     },
     tooltip: {
-        theme: 'dark',
+        theme: designDark ? 'dark' : 'light',
         shared: false,
         x: {
             show: true,
@@ -123,14 +116,14 @@ var options = {
             var extraRow = '';
             if (!isStreak) {
                 var reason = ((w.globals.seriesZ || [])[seriesIndex] || [])[dataPointIndex];
-                extraRow = `<br><span class="apexcharts-tooltip-text-label"><b>Grund</b>: <span style="color: #00f0ff;">${reason ? reason : 'Unbekannt'}</span></span>`;
+                extraRow = `<br><span class="apexcharts-tooltip-text-label"><b>Grund</b>: <span style="color: ${designDark ? '#00f0ff' : '#0077a8'};">${reason ? reason : 'Unbekannt'}</span></span>`;
             }
-            return (`<div class="apexcharts-active" style="padding: 10px; border-radius: 4px; border: 1px solid #222538;">
-                <div class="apexcharts-tooltip-title" style="font-weight: bold; color: #00ffaa; font-family: Rajdhani, sans-serif; margin-bottom: 5px;">${seriesName}</div>
+            return (`<div class="apexcharts-active" style="padding: 10px; border-radius: 4px; border: 1px solid ${designDark ? '#222538' : '#d3d8e4'};">
+                <div class="apexcharts-tooltip-title" style="font-weight: bold; color: ${designDark ? '#00ffaa' : '#00875a'}; font-family: Rajdhani, sans-serif; margin-bottom: 5px;">${seriesName}</div>
                 <div class="apexcharts-tooltip-series-group apexcharts-active" style="order: 1; display: flex; padding-bottom: 0px !important;">
                     <div class="apexcharts-tooltip-text">
                         <div class="apexcharts-tooltip-y-group" style="font-family: Inter, sans-serif;">
-                            <span class="apexcharts-tooltip-text-label">${hidePoints ? '<b>Verlauf</b> (relativ)' : '<b>' + label + '</b>: <span style="color: #fff;">' + value + '</span>'}</span>${extraRow}
+                            <span class="apexcharts-tooltip-text-label">${hidePoints ? '<b>Verlauf</b> (relativ)' : '<b>' + label + '</b>: <span style="color: ' + (designDark ? '#fff' : '#1d2233') + ';">' + value + '</span>'}</span>${extraRow}
                         </div>
                     </div>
                 </div>
@@ -252,25 +245,16 @@ $(document).ready(function () {
     chart.render();
 
     if (!localStorage.getItem("annotations")) localStorage.setItem("annotations", true);
-    if (!localStorage.getItem("dark-mode")) localStorage.setItem("dark-mode", true);
     if (!localStorage.getItem("sort-by")) localStorage.setItem("sort-by", "Name aufsteigend");
 
     // Restore settings from localStorage on page load
     $('#annotations').prop("checked", localStorage.getItem("annotations") === "true");
-    $('#dark-mode').prop("checked", localStorage.getItem("dark-mode") === "true");
 
     // Handle the annotation toggle click event
     $('#annotations').click(() => {
         var isChecked = $('#annotations').prop("checked");
         localStorage.setItem("annotations", isChecked);
         updateAnnotations();
-    });
-
-    // Handle the dark mode toggle click event
-    $('#dark-mode').click(() => {
-        var isChecked = $('#dark-mode').prop("checked");
-        localStorage.setItem("dark-mode", isChecked);
-        toggleDarkMode();
     });
 
     $('#startDate').val(formatDate(startDate));
@@ -283,7 +267,6 @@ $(document).ready(function () {
     getStreamers();
 
     updateAnnotations();
-    toggleDarkMode();
 
     // Retrieve log checkbox state from localStorage and update UI accordingly
     var logCheckboxState = localStorage.getItem('logCheckboxState');
@@ -325,7 +308,6 @@ function changeStreamer(streamer, index) {
     $("li").removeClass("is-active")
     $("li").eq(index - 1).addClass('is-active');
     currentStreamer = streamer;
-    updateDeleteButton();
 
     // Chart title is set in getStreamerData() - it depends on which series
     // (points vs streak) is currently being shown, not just the streamer name.
@@ -339,6 +321,25 @@ function changeStreamer(streamer, index) {
     if ($(window).width() <= 768) {
         switchMobileTab('chart', document.getElementById('btn-tab-chart'));
     }
+}
+
+var NO_DATA_TEXT = 'Noch keine Daten';
+
+function formatDateTime(ms) {
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return '';
+    var pad = function (n) { return n < 10 ? '0' + n : '' + n; };
+    return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function setChartNote(text) {
+    var note = $('#chart-note');
+    if (text) { note.text(text).show(); } else { note.hide().text(''); }
+}
+
+function setChartHeading(isStreakView, displayName) {
+    $('#chart-heading-title').text(isStreakView ? 'Watch Streak' : 'Kanalpunkte');
+    $('#chart-heading-name').text(displayName || '');
 }
 
 function getStreamerData(streamer) {
@@ -356,15 +357,19 @@ function getStreamerData(streamer) {
             // mixed/combo mode, which changes how tooltips are handled.
             var isStreakView = sortField === 'watch_streak_days';
             var displayName = streamer.replace(".json", "");
+            var data = isStreakView ? (response["streak"] || []) : (response["series"] || []);
+            var state = response["state"] || (data.length ? 'ok' : 'empty');
+            setChartHeading(isStreakView, displayName);
+            if (!isStreakView && state === 'stale') {
+                setChartNote('Keine neuen Daten im Zeitraum' + (response["last_x"] ? ', letzter Stand vom ' + formatDateTime(response["last_x"]) : ', letzter bekannter Stand'));
+            } else if (!data.length) {
+                setChartNote(isStreakView ? 'Noch keine Streak-Daten' : 'Noch keine Daten');
+            } else {
+                setChartNote('');
+            }
             chart.updateOptions({
-                series: isStreakView
-                    ? [{ name: 'Watch Streak', data: response["streak"] || [] }]
-                    : [{ name: displayName, data: response["series"] || [] }],
-                title: {
-                    text: isStreakView
-                        ? `${displayName}'s Watch Streak`
-                        : `${displayName}'s Kanalpunkte`
-                },
+                series: [{ name: isStreakView ? 'Watch Streak' : displayName, data: data }],
+                noData: { text: NO_DATA_TEXT },
                 yaxis: isStreakView
                     ? [{
                         min: 0,
@@ -375,14 +380,23 @@ function getStreamerData(streamer) {
                         title: { text: (typeof guestView !== 'undefined' && !guestView.points) ? 'Verlauf (relativ)' : 'Kanalpunkte', style: { color: '#7e839e' } },
                         labels: { show: !(typeof guestView !== 'undefined' && !guestView.points) }
                     }],
-                colors: isStreakView ? ['#ff9d45'] : ['#00ffaa']
+                colors: isStreakView ? ['#ff9d45'] : [designDark ? '#00ffaa' : '#00875a']
             });
             clearAnnotations();
-            annotations = response["annotations"];
+            annotations = response["annotations"] || [];
             updateAnnotations();
             setTimeout(function () {
                 getStreamerData(streamer);
             }, 300000); // 5 minutes
+        }).fail(function (xhr) {
+            // Ohne Antwort nicht endlos "Wird geladen" zeigen
+            setChartHeading(sortField === 'watch_streak_days', streamer.replace(".json", ""));
+            var text = xhr.status === 403 ? 'Bitte anmelden' : 'Daten nicht verfügbar';
+            setChartNote(text);
+            chart.updateOptions({ series: [], noData: { text: text } });
+            setTimeout(function () {
+                getStreamerData(streamer);
+            }, 60000);
         });
     }
 }
@@ -403,6 +417,9 @@ function getStreamers() {
         streamersList = response;
         sortStreamers();
         renderStreamers();
+        if (!streamersList.length && !(typeof guestHideChannels !== 'undefined' && guestHideChannels)) {
+            chart.updateOptions({ series: [], noData: { text: 'Noch keine Kanäle mit Daten' } });
+        }
     });
 }
 
@@ -506,9 +523,6 @@ function clearAnnotations() {
 // Toggle bindings
 $('#annotations').click(() => {
     updateAnnotations();
-});
-$('#dark-mode').click(() => {
-    toggleDarkMode();
 });
 
 $('.dropdown').click((e) => {
@@ -1131,39 +1145,6 @@ function showView(name) {
     if (name === 'drops') loadDrops();
 }
 
-function updateDeleteButton() {
-    var name = currentStreamer ? currentStreamer.replace('.json', '') : '';
-    $('#delete-streamer').toggle(!!name);
-    $('#delete-streamer-name').text(name);
-}
-
-function openDeleteDialog() {
-    if (!currentStreamer) return;
-    $('#delete-dialog-name').text(currentStreamer.replace('.json', ''));
-    $('#delete-error').text('');
-    $('#delete-dialog').addClass('is-active');
-}
-
-function closeDeleteDialog() {
-    $('#delete-dialog').removeClass('is-active');
-}
-
-function confirmDelete() {
-    var target = currentStreamer;
-    $.ajax({
-        url: '/streamers/' + encodeURIComponent(target),
-        method: 'DELETE'
-    }).done(function () {
-        closeDeleteDialog();
-        currentStreamer = null;
-        localStorage.removeItem('selectedStreamer');
-        chart.updateOptions({ series: [] });
-        getStreamers();
-    }).fail(function () {
-        $('#delete-error').text('Die Daten konnten nicht gelöscht werden.');
-    });
-}
-
 function checkUpdate() {
     $.getJSON('/update_info', function (info) {
         if (!info.available || !info.latest) return;
@@ -1177,10 +1158,6 @@ $(document).ready(function () {
     $('#switch-charts').click(function () { showView('charts'); });
     $('#switch-drops').click(function () { showView('drops'); });
     $('#log-pause').click(toggleLogPause);
-    $('#delete-streamer').click(openDeleteDialog);
-    $('#delete-cancel').click(closeDeleteDialog);
-    $('#delete-confirm').click(confirmDelete);
-    $('#delete-dialog .hud-modal-backdrop').click(closeDeleteDialog);
     $('#update-dismiss').click(function () {
         localStorage.setItem('updateDismissed', String($('#update-banner').data('version')));
         $('#update-banner').hide();

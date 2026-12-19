@@ -52,6 +52,11 @@ def wanted_logins():
         return set(STATE.followed) | set(STATE.configured)
 
 
+def configured_logins():
+    with STATE.lock:
+        return set(STATE.configured)
+
+
 def is_wanted(login):
     login = str(login or "").strip().lower()
     with STATE.lock:

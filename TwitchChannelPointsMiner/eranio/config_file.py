@@ -159,6 +159,7 @@ ERANIO_KEYS = (
     "guest_show_streaks",
     "hide_unfollowed_after_days",
     "trusted_proxies",
+    "design",
 )
 BLOCK_NAME = "ERANIO_CONFIG"
 NL = chr(10)

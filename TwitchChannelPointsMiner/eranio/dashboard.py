@@ -549,6 +549,30 @@ def logs_enabled():
     return option("show_logs", False)
 
 
+def design_dark():
+    """The design of the dashboard and the settings page (setting ``design``,
+    default dark), the same for every visitor."""
+
+    return choice_option("design", "dark", ("dark", "light")) == "dark"
+
+
+def mark_chart_state(payload, last_x=None):
+    """Adds ``state`` to chart data: ``empty`` (no data at all), ``stale``
+    (only the last known state, nothing inside the range, ``last_x`` is the
+    time of it) or ``ok``."""
+
+    series = payload.get("series") if isinstance(payload, dict) else None
+    if not series:
+        payload["state"] = "empty"
+    elif all(isinstance(e, dict) and e.get("z") == "No Stream" for e in series):
+        payload["state"] = "stale"
+        if last_x is not None:
+            payload["last_x"] = last_x
+    else:
+        payload["state"] = "ok"
+    return payload
+
+
 def hide_drops_for_guests():
     return option("hide_drops_for_guests", True)
 
@@ -636,7 +660,7 @@ def restrict_for_guest(data):
 
     view = guest_view()
     if not isinstance(data, dict):
-        return {"series": [], "streak": [], "annotations": []}
+        return mark_chart_state({"series": [], "streak": [], "annotations": []})
     start = time.time() * 1000 - view["range_ms"]
 
     def inside(entries):
@@ -649,6 +673,23 @@ def restrict_for_guest(data):
         ]
 
     series = inside(data.get("series"))
+    stale_x = None
+    if not series:
+        before = [
+            e
+            for e in data.get("series") or []
+            if isinstance(e, dict)
+            and isinstance(e.get("x"), (int, float))
+            and isinstance(e.get("y"), (int, float))
+            and e["x"] < start
+        ]
+        if before:
+            last = max(before, key=lambda e: (e["x"], e["y"]))
+            stale_x = last["x"]
+            series = [
+                {"x": int(start), "y": last["y"], "z": "No Stream"},
+                {"x": int(time.time() * 1000), "y": last["y"], "z": "No Stream"},
+            ]
     streak = inside(data.get("streak")) if view["streaks"] else []
     if not view["points"]:
         values = [e["y"] for e in series if isinstance(e.get("y"), (int, float))]
@@ -659,7 +700,9 @@ def restrict_for_guest(data):
                 entry["y"] = round((y - low) / (high - low) * 100, 1)
             else:
                 entry["y"] = 0
-    return {"series": series, "streak": streak, "annotations": []}
+    return mark_chart_state(
+        {"series": series, "streak": streak, "annotations": []}, stale_x
+    )
 
 
 def restrict_rows_for_guest(rows):
@@ -686,7 +729,7 @@ def guest_policy(path, method):
     | /streamers (list) | per guest_channel_list (off: empty, selection, full), no former channels |
     | /json/<name> | 403 with list off or a channel outside the guest's selection; range, points, streaks per guest view |
     | /json_all | always 403 |
-    | DELETE /streamers/<name> | always 403 |
+    | DELETE /streamers/<name> | 404 for everybody (archiving is done by the miner itself) |
     | /log | always 403 |
     | /config*, /settings* | their own login |
     """
@@ -746,7 +789,7 @@ def install(app, server):
 
     def asset_version():
         newest = 0
-        for name in ("dashboard.js", "dashboard.css", "dark-theme.css"):
+        for name in ("dashboard.js", "dashboard.css", "dark-theme.css", "light-theme.css"):
             try:
                 newest = max(newest, os.path.getmtime(ASSETS_DIR / name))
             except OSError:
@@ -774,6 +817,7 @@ def install(app, server):
             guest=guest.is_guest(),
             hide_drops=guest.is_guest() and hide_drops_for_guests(),
             hide_channels=is_guest and view["list"] == "off",
+            dark=design_dark(),
             guest_view={
                 "guest": is_guest,
                 "points": (not is_guest) or view["points"],
@@ -849,7 +893,12 @@ def install(app, server):
                 data = json.loads(original.get_data(as_text=True))
             return json_response(restrict_for_guest(data))
         if not analytics_store.reads_db():
-            return base.read_json(streamer)
+            original = base.read_json(streamer)
+            if original.status_code != 200:
+                return original
+            return json_response(
+                mark_chart_state(json.loads(original.get_data(as_text=True)))
+            )
         start_date = request.args.get("startDate", type=str)
         end_date = request.args.get("endDate", type=str)
         data = analytics_store.read_channel(
@@ -859,7 +908,17 @@ def install(app, server):
             message = f"File '{streamer}' not found."
             logger.error(message)
             return json_response({"error": message}, 404)
-        return json_response(base.filter_datas(start_date, end_date, data))
+        known = [
+            e["x"]
+            for e in data.get("series") or []
+            if isinstance(e, dict) and isinstance(e.get("x"), (int, float))
+        ]
+        return json_response(
+            mark_chart_state(
+                base.filter_datas(start_date, end_date, data),
+                max(known) if known else None,
+            )
+        )
 
     def json_all_view():
         if not analytics_store.reads_db():
@@ -883,57 +942,6 @@ def install(app, server):
         )
         base.response_cache.set("json_all", payload)
         return Response(payload, status=200, mimetype="application/json")
-
-    def delete_view(streamer):
-        if not analytics_store.reads_db():
-            return base.delete_streamer_analytics(streamer)
-        login = channel_name(streamer)
-        if not analytics_store.read_channel(login):
-            return json_response(
-                {"error": f"Analytics data for '{streamer}' not found."}, 404
-            )
-        history_unavailable = json_response(
-            {"error": "Unable to delete streamer history. Try again shortly."}, 503
-        )
-        result = {}
-
-        def archive_channel():
-            result["moved"] = analytics_store.delete_channel(login)
-
-        try:
-            from TwitchChannelPointsMiner.history import (
-                HistoryRefusedError,
-                delete_streamer_history,
-            )
-        except Exception:
-            logger.warning("Unable to load the optional History module", exc_info=True)
-            delete_streamer_history = None
-        if delete_streamer_history is None:
-            archive_channel()
-        else:
-            try:
-                delete_streamer_history(
-                    login,
-                    database_path=analytics_store.STATE.db.path,
-                    remove_source=archive_channel,
-                )
-            except HistoryRefusedError:
-                return json_response(
-                    {
-                        "error": "Unable to delete streamer history: its database "
-                        "was written by a newer version of the miner. Update "
-                        "the miner to delete this streamer."
-                    },
-                    503,
-                )
-            except Exception:
-                logger.warning(
-                    "Unable to delete optional streamer history", exc_info=True
-                )
-                return history_unavailable
-        logger.info("Analytics data of '%s' moved to the archive table", login)
-        base.response_cache.clear()
-        return Response(status=204)
 
     def static(filename):
         if os.path.splitext(filename)[1].lower() not in STATIC_EXTENSIONS:
@@ -978,7 +986,7 @@ def install(app, server):
     functions["streamers"] = streamers
     functions["json"] = json_view
     functions["json_all"] = json_all_view
-    functions["delete_streamer_analytics"] = delete_view
+    functions["delete_streamer_analytics"] = not_available
     functions["static"] = static
     functions["web_config"] = not_available
     functions["test_web_notification"] = not_available

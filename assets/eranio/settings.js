@@ -15,6 +15,7 @@
         health_stale_hours: 'Keine Punkte seit (Stunden) gilt als veraltet',
         show_logs: 'Logs im Dashboard anzeigen (nur angemeldet)',
         hide_drops_for_guests: 'Drops für Gäste ausblenden',
+        design: 'Design des Dashboards (für alle Besucher)',
         guest_channel_list: 'Kanalliste für Gäste',
         guest_channel_count: 'Anzahl Kanäle in der Auswahl',
         guest_channel_random: 'Auswahl zufällig (bei jedem Seitenaufruf neu)',
@@ -42,7 +43,7 @@
         badge_drop_streamer_limit: 'Abzeichen-Streamer', wildcard_category_limit: 'Wildcard-Kategorien',
         wildcard_category_streamer_limit: 'Streamer je Wildcard-Kategorie', wildcard_category_pin_active: 'Aktive Kategorie anheften'
     };
-    var GUEST_KEYS = ['guest_channel_list', 'guest_channel_count', 'guest_channel_random', 'guest_range_value', 'guest_range_unit', 'guest_show_points', 'guest_show_streaks'];
+    var GUEST_KEYS = ['design', 'guest_channel_list', 'guest_channel_count', 'guest_channel_random', 'guest_range_value', 'guest_range_unit', 'guest_show_points', 'guest_show_streaks'];
     var CHAT = { ALWAYS: 'Immer', NEVER: 'Nie', ONLINE: 'Wenn online', OFFLINE: 'Wenn offline' };
     var SORTS = {
         ORDER: 'Reihenfolge', VIEWERS_DESC: 'Zuschauer absteigend', VIEWERS_ASC: 'Zuschauer aufsteigend',
@@ -71,6 +72,7 @@
         ALWAYS: 'Immer', NEVER: 'Nie', ONLINE: 'Wenn online', OFFLINE: 'Wenn offline'
     };
     ENUM_LABELS.off = 'Aus (keine Liste)'; ENUM_LABELS.selection = 'Auswahl'; ENUM_LABELS.full = 'Vollständig';
+    ENUM_LABELS.dark = 'Dunkel'; ENUM_LABELS.light = 'Hell';
     ENUM_LABELS.hours = 'Stunden'; ENUM_LABELS.days = 'Tage';
     var PRIORITY_LABELS = {
         STREAK: 'Watch Streaks', DROPS: 'Drops', ORDER: 'Reihenfolge der Liste', FAVORITE: 'Favoriten',
@@ -825,8 +827,8 @@
     function guestSection(spec, settings) {
         var guestSpec = {};
         GUEST_KEYS.forEach(function (name) { guestSpec[name] = spec.update_eranio[name]; });
-        return groupSection('Gastansicht', 'live', 'update_eranio', guestSpec, settings.extras.eranio, null, null,
-            'Was Besucher ohne Anmeldung sehen. Ohne eigene Angabe: vollständige Kanalliste, keine Punktzahlen, nur die letzten 24 Stunden, keine Streaks. Drops, Anmerkungen und Logs sehen Gäste nie. Angemeldet (hier über die Einstellungsseite) ist alles vollständig. Bei Auswahl bekommt jeder Besucher bei jedem Seitenaufruf eine neue Auswahl.');
+        return groupSection('Gastansicht und Design', 'live', 'update_eranio', guestSpec, settings.extras.eranio, null, null,
+            'Das Design (dunkel oder hell) gilt für alle Besucher und die Einstellungsseite, es wirkt nach dem Neuladen der Seite. Gastansicht: Was Besucher ohne Anmeldung sehen. Ohne eigene Angabe: vollständige Kanalliste, keine Punktzahlen, nur die letzten 24 Stunden, keine Streaks. Drops, Anmerkungen und Logs sehen Gäste nie. Angemeldet (hier über die Einstellungsseite) ist alles vollständig. Bei Auswahl bekommt jeder Besucher bei jedem Seitenaufruf eine neue Auswahl.');
     }
 
     function tabContent(name, settings, spec) {
@@ -903,17 +905,6 @@
     document.getElementById('logout').addEventListener('click', function () {
         api('POST', '/settings/api/logout').then(showLogin);
     });
-
-    var dark = document.getElementById('dark-mode');
-    var stored = null;
-    try { stored = localStorage.getItem('dark-mode'); } catch (error) { stored = null; }
-    dark.checked = stored !== 'false';
-    function applyDark() { document.getElementById('dark-theme-link').disabled = !dark.checked; }
-    dark.addEventListener('change', function () {
-        try { localStorage.setItem('dark-mode', dark.checked); } catch (error) { }
-        applyDark();
-    });
-    applyDark();
 
     api('GET', '/settings/api/session').then(function (data) {
         if (data.authenticated) { showSettings(); } else { showLogin(); }

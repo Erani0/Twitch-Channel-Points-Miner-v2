@@ -271,6 +271,11 @@ class WebSocketsPool:
     """
 
     def submit(self, topic):
+        # Channel topics only for channels that need them (eranio/pubsub_scope.py).
+        from TwitchChannelPointsMiner.eranio import pubsub_scope
+
+        if topic.streamer is not None and not pubsub_scope.wants_topics(topic.streamer):
+            return
         with self.topic_lock:
             index = None
             available_index = None
@@ -291,37 +296,90 @@ class WebSocketsPool:
         if should_listen:
             self.__listen(websocket, topic)
 
-    def remove_streamer_topics(self, streamer):
-        """Unsubscribe and forget every PubSub topic owned by a streamer."""
+    def remove_streamer_topics(self, streamer, *more):
+        """Unsubscribe and forget every PubSub topic owned by the given
+        streamer(s), then close the sockets that became unnecessary."""
+        owners = {id(item) for item in (streamer, *more)}
         with self.topic_lock:
             removals = []
             for websocket in self.ws:
                 removed = [
-                    topic for topic in websocket.topics if topic.streamer is streamer
+                    topic
+                    for topic in websocket.topics
+                    if topic.streamer is not None and id(topic.streamer) in owners
                 ]
                 websocket.topics[:] = [
                     topic
                     for topic in websocket.topics
-                    if topic.streamer is not streamer
+                    if topic.streamer is None or id(topic.streamer) not in owners
                 ]
                 websocket.pending_topics[:] = [
                     topic
                     for topic in websocket.pending_topics
-                    if topic.streamer is not streamer
+                    if topic.streamer is None or id(topic.streamer) not in owners
                 ]
                 removals.append((websocket, removed))
-            retired = []
-            while self.ws and not self.ws[-1].topics:
-                websocket = self.ws.pop()
-                websocket.forced_close = True
-                retired.append(websocket)
+            retired, moves = self.__compact()
         for websocket, removed in removals:
             if websocket not in retired and websocket.is_opened and removed:
                 auth_token = self.twitch.twitch_login.get_auth_token()
                 for topic in removed:
                     websocket.unlisten(topic, auth_token)
+        for websocket, topic in moves:
+            self.__listen(websocket, topic)
         for websocket in retired:
             websocket.close()
+
+    def __compact(self):
+        """Under topic_lock: retire the last socket while the free slots of the
+        earlier ones can take its topics (#MINER-WS1). Without this only empty
+        trailing sockets were retired, so holes left by removed channels kept
+        their threads and connections for good. Returns (retired sockets,
+        [(socket, topic)] that must be listened to now)."""
+        retired = []
+        moves = []
+        while self.ws:
+            last = self.ws[-1]
+            free = sum(max(50 - len(w.topics), 0) for w in list(self.ws)[:-1])
+            if len(last.topics) > free:
+                break
+            self.ws.pop()
+            last.forced_close = True
+            retired.append(last)
+            for topic in list(last.topics):
+                target = next(
+                    (
+                        index
+                        for index, websocket in enumerate(self.ws)
+                        if topic not in websocket.topics and len(websocket.topics) < 50
+                    ),
+                    None,
+                )
+                if target is None:
+                    continue
+                websocket, should_listen = self.__register(target, topic)
+                if should_listen:
+                    moves.append((websocket, topic))
+        return retired, moves
+
+    def has_topics_for(self, streamer):
+        """Whether any socket holds a PubSub topic owned by ``streamer``."""
+        with self.topic_lock:
+            return any(
+                topic.streamer is streamer
+                for websocket in self.ws
+                for topic in websocket.topics
+            )
+
+    def streamers_with_topics(self):
+        """{id: streamer object} of the streamers that own at least one topic."""
+        with self.topic_lock:
+            return {
+                id(topic.streamer): topic.streamer
+                for websocket in self.ws
+                for topic in websocket.topics
+                if topic.streamer is not None
+            }
 
     def __submit(self, index, topic, replay=False, target=None):
         with self.topic_lock:
