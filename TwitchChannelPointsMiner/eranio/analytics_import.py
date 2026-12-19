@@ -307,6 +307,7 @@ class Importer:
             batch, rows = [], 0
             done = 0
             started = time.monotonic()
+            last_logged, last_log_time = 0, time.monotonic()
             for name, size, mtime in todo:
                 if self.stop.is_set():
                     logger.info("Statistik-Import: angehalten, wird später fortgesetzt")
@@ -318,7 +319,9 @@ class Importer:
                     batch, rows = [], 0
                     self.lock.touch()
                     self.progress = (done, total)
-                    if done % PROGRESS_EVERY < BATCH_FILES:
+                    now = time.monotonic()
+                    if done - last_logged >= PROGRESS_EVERY or now - last_log_time >= 30:
+                        last_logged, last_log_time = done, now
                         logger.info(
                             "Statistik-Import: %d von %d Dateien (%.0f s)",
                             done,
