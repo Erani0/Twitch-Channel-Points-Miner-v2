@@ -8758,7 +8758,9 @@ class Twitch(object):
     def update_raid(self, streamer, raid):
         if streamer.raid != raid:
             streamer.raid = raid
-            if streamer.is_watching is not True:
+            from TwitchChannelPointsMiner.eranio import raid as eranio_raid
+
+            if not eranio_raid.may_join(streamer):
                 return
             try:
                 self.gql.join_raid(raid.raid_id)

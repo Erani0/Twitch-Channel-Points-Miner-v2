@@ -99,6 +99,7 @@ TwitchChannelPointsMiner/eranio/points.py
 TwitchChannelPointsMiner/eranio/pubsub_scope.py
 TwitchChannelPointsMiner/eranio/quests.py
 TwitchChannelPointsMiner/eranio/quiet.py
+TwitchChannelPointsMiner/eranio/raid.py
 TwitchChannelPointsMiner/eranio/run_config_migration.py
 TwitchChannelPointsMiner/eranio/selfcheck.py
 TwitchChannelPointsMiner/eranio/settings_model.py
