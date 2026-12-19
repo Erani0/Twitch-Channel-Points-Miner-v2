@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 
+import contextlib
+import copy
 import json
 import logging
 import math
@@ -15,11 +17,13 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 from TwitchChannelPointsMiner import __version__
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence, ThreadChat
 from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
 from TwitchChannelPointsMiner.classes.DropBadgeCatalog import DropBadgeCatalog
+from TwitchChannelPointsMiner.classes.entities.Bet import BetSettings
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
     CampaignChannelScope,
     campaign_channel_scope,
@@ -30,10 +34,12 @@ from TwitchChannelPointsMiner.classes.entities.Streamer import (
     Streamer,
     StreamerSettings,
     discovery_sources,
+    stop_retired_chat,
 )
 from TwitchChannelPointsMiner.classes.Exceptions import (
     CategoryLookupFailedException,
     StreamerDoesNotExistException,
+    WrongCookiesException,
 )
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.gql.Integration import GQLFactory
@@ -45,13 +51,26 @@ from TwitchChannelPointsMiner.classes.Settings import (
     Settings,
     StreamerSource,
 )
-from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.classes.Twitch import (
+    FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS,
+    Twitch,
+)
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
-from TwitchChannelPointsMiner.constants import GITHUB_REPOSITORY_URL
+from TwitchChannelPointsMiner.constants import (
+    GITHUB_REPOSITORY_URL,
+    WATCH_STREAK_MAX_MINUTES_DEFAULT,
+    WATCH_STREAK_MAX_MINUTES_MAX,
+    WATCH_STREAK_MAX_MINUTES_MIN,
+)
 from TwitchChannelPointsMiner.data_migration import (
     DataMigrationError,
     migrate_analytics_directory,
 )
+from TwitchChannelPointsMiner.FinishedDropsState import (
+    read_finished_drops,
+    save_finished_drops,
+)
+from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.logger import (
     ANDROID_LOGIN_COLOR,
     LoggerSettings,
@@ -183,6 +202,37 @@ def _normalize_watch_status_interval_minutes(minutes):
     return 15.0
 
 
+def _normalize_watch_streak_max_minutes(minutes):
+    if isinstance(minutes, int) and not isinstance(minutes, bool):
+        # An int too large for a float would overflow below; any int past
+        # either bound clamps to it the same way.
+        minutes = min(
+            max(minutes, WATCH_STREAK_MAX_MINUTES_MIN - 1),
+            WATCH_STREAK_MAX_MINUTES_MAX + 1,
+        )
+    if (
+        not isinstance(minutes, (int, float))
+        or isinstance(minutes, bool)
+        or not math.isfinite(minutes)
+    ):
+        logger.error(
+            "watch_streak_max_minutes must be a number of minutes; "
+            f"using the default value {WATCH_STREAK_MAX_MINUTES_DEFAULT}"
+        )
+        return float(WATCH_STREAK_MAX_MINUTES_DEFAULT)
+    clamped = min(
+        max(float(minutes), WATCH_STREAK_MAX_MINUTES_MIN),
+        WATCH_STREAK_MAX_MINUTES_MAX,
+    )
+    if clamped != minutes:
+        logger.warning(
+            f"watch_streak_max_minutes must be between "
+            f"{WATCH_STREAK_MAX_MINUTES_MIN} and {WATCH_STREAK_MAX_MINUTES_MAX}; "
+            f"using {clamped:g}"
+        )
+    return clamped
+
+
 def _normalize_wildcard_category_positive_int(value, name, default):
     if type(value) is int and not isinstance(value, bool) and value > 0:
         return value
@@ -190,6 +240,17 @@ def _normalize_wildcard_category_positive_int(value, name, default):
         f"{name} must be a positive integer; using the default value {default}"
     )
     return default
+
+
+def _wildcard_discovery_scope(wildcard_categories, wildcard_quests):
+    """What a discovery's wildcard pass looks at: None when it is off,
+    "all" with wildcard_categories, "quests" with wildcard_quests alone (the
+    categories of quests outside `categories`)."""
+    if wildcard_categories is True:
+        return "all"
+    if wildcard_quests is True:
+        return "quests"
+    return None
 
 
 def _normalize_update_check_interval(interval):
@@ -202,6 +263,178 @@ def _normalize_update_check_interval(interval):
             "update_check_interval_hours must be a whole number from 3 to infinity"
         )
     return int(interval)
+
+
+def _followers_get_watch_streaks(miner):
+    # Decides only watch streaks for followed channels not in STREAMERS:
+    # MINE_CONFIG["followers"] decides whether followed channels load at
+    # all (and is what the Config tab's Followed channels switch shows).
+    # MINE_CONFIG["followers_watch_streak"] decides when it is set.
+    setting = getattr(miner, "followers_watch_streak", None)
+    if setting is not None:
+        return setting is True
+    # Without it, the older rule applies, so a config the migration
+    # couldn't update keeps its streaks: they stay on when
+    # streamer_source_priority isn't configured (the default order
+    # includes FOLLOWERS) or when the configured list still names
+    # FOLLOWERS. The normalized streamer_source_priority always contains
+    # every source, so it can't be used to detect a removal.
+    configured = getattr(miner, "configured_source_priority", None)
+    if not configured:
+        return True
+    return StreamerSource.FOLLOWERS in configured
+
+
+def _followed_watch_streak(miner):
+    """The watch streak setting startup gives a followed channel that isn't
+    in STREAMERS."""
+    if _followers_get_watch_streaks(miner) is False:
+        return False
+    defaults = getattr(Settings, "streamer_settings", None)
+    return getattr(defaults, "watch_streak", True)
+
+
+def _configured_watch_streak(configured):
+    """The watch streak setting startup gives a STREAMERS entry."""
+    settings = getattr(configured, "settings", None)
+    watch_streak = getattr(settings, "watch_streak", None)
+    if watch_streak is not None:
+        return watch_streak
+    defaults = getattr(Settings, "streamer_settings", None)
+    return getattr(defaults, "watch_streak", True)
+
+
+def _set_watch_streak(streamer, watch_streak):
+    """Change one tracked streamer's watch streak setting.
+
+    A channel kept from STREAMERS can share its StreamerSettings object with
+    other entries there, so it gets its own copy first.
+    """
+    settings = getattr(streamer, "settings", None)
+    if settings is None:
+        return
+    current = getattr(settings, "watch_streak", None)
+    # With its type: the streak checks read it with `is True`, so 1 isn't on.
+    if type(current) is type(watch_streak) and current == watch_streak:
+        return
+    settings = copy.deepcopy(settings)
+    settings.watch_streak = watch_streak
+    streamer.settings = settings
+
+
+# Per thread: the miners whose config_reload_lock the thread holds through
+# _config_reload_locked, each with the chats to retire once it is released.
+_chat_retirement_scopes = threading.local()
+
+
+@contextlib.contextmanager
+def _config_reload_locked(miner):
+    """Hold the miner's config_reload_lock, and retire the chats of the
+    streamers retired under it (_retire_chat_after_unlock) once it is
+    released.
+
+    Streamer.retire_chat waits up to 5 s for each live chat to stop, and
+    shutdown, scheduled category refreshes and other reloads wait for the
+    lock. A retired streamer is out of the lists by then, and its chat's
+    `retired` flag, set under the lock when its chat is queued, keeps an
+    online/offline update still in flight from joining it again; one that
+    joined it before is stopped by the retirement. Module-level, so the
+    reload tests that call these methods on a SimpleNamespace miner reach it
+    too.
+    """
+    scopes = getattr(_chat_retirement_scopes, "scopes", None)
+    if scopes is None:
+        scopes = _chat_retirement_scopes.scopes = []
+    # Reentrant (end() as a signal handler, a refresh inside a reload): the
+    # outermost hold retires them, once the lock is free.
+    outermost = all(owner is not miner for owner, _ in scopes)
+    retiring: list[ThreadChat] = []
+    if outermost:
+        scopes.append((miner, retiring))
+    try:
+        with miner.config_reload_lock:
+            yield
+    finally:
+        if outermost:
+            for index, (owner, _) in enumerate(scopes):
+                if owner is miner:
+                    del scopes[index]
+                    break
+            _retire_deferred_chats(miner, retiring)
+
+
+def _retire_chat_after_unlock(miner, streamer):
+    """Retire a streamer's chat, after config_reload_lock is released when
+    this thread holds it through _config_reload_locked (now otherwise).
+
+    The chat is marked retired at once and the chat object itself is queued,
+    not the streamer: a streamer added back before the queue runs gets a new
+    chat, which this retirement must not stop."""
+    for owner, retiring in getattr(_chat_retirement_scopes, "scopes", None) or ():
+        if owner is miner:
+            irc_chat = streamer.mark_chat_retired()
+            if irc_chat is None:
+                return
+            retiring.append(irc_chat)
+            # Also noted on the miner, under the lock, until it has stopped,
+            # so shutdown, which takes its snapshot under the lock, stops
+            # every chat a reload has not finished stopping.
+            pending = getattr(miner, "chats_to_retire", None)
+            if pending is None:
+                pending = miner.chats_to_retire = []
+            pending.append(irc_chat)
+            return
+    streamer.retire_chat()
+
+
+def _pending_chat_retirements(miner):
+    """The chats still waiting to stop, also those being stopped now; read
+    under config_reload_lock."""
+    return list(getattr(miner, "chats_to_retire", None) or ())
+
+
+def _chat_retirement_pending(miner, irc_chat):
+    return any(irc_chat is pending for pending in _pending_chat_retirements(miner))
+
+
+def _finish_chat_retirement(miner, irc_chat):
+    """Drop a chat that has stopped from the pending ones; under
+    config_reload_lock."""
+    pending = getattr(miner, "chats_to_retire", None)
+    if pending:
+        pending[:] = [chat for chat in pending if chat is not irc_chat]
+
+
+def _stop_pending_chat(miner, irc_chat, timeout=5):
+    """Stop and wait for a queued chat, then drop it from the pending ones.
+    Shutdown and the reload that queued it may both stop it: ThreadChat.stop
+    acts once and joining twice is harmless."""
+    try:
+        stop_retired_chat(irc_chat, timeout=timeout)
+    except Exception as error:
+        # Already out of the lists: the other chats still stop.
+        logger.warning(
+            f"Unable to leave the chat of {getattr(irc_chat, 'channel', None)}: "
+            f"{error}",
+            extra={"emoji": ":warning:"},
+        )
+    finally:
+        # A chat still running after the bounded join (or a failed stop)
+        # stays pending, so shutdown stops and waits for it again.
+        is_alive = getattr(irc_chat, "is_alive", None)
+        if not (callable(is_alive) and is_alive()):
+            lock = getattr(miner, "config_reload_lock", None)
+            with lock if lock is not None else contextlib.nullcontext():
+                _finish_chat_retirement(miner, irc_chat)
+
+
+def _retire_deferred_chats(miner, retiring):
+    for irc_chat in retiring:
+        with miner.config_reload_lock:
+            # Shutdown already stopped it and waited for it.
+            if not _chat_retirement_pending(miner, irc_chat):
+                continue
+        _stop_pending_chat(miner, irc_chat)
 
 
 def _exit_after_crash():
@@ -290,6 +523,9 @@ CATEGORY_LOOKUP_FAILURE_LIMIT = 3
 # minutes, which would retire a channel still earning a Drop during a brief
 # outage.
 BADGE_LOOKUP_FAILURE_LIMIT = 12
+# How often the main loop, waiting for its next pass, asks whether a reward
+# campaign has called for a category refresh meanwhile.
+MAIN_LOOP_REWARD_CHECK_SECONDS = 5
 
 
 def _load_daily_report_state(path):
@@ -401,6 +637,8 @@ def _recent_drop_progress(snapshot, now=None):
 class TwitchChannelPointsMiner:
     __slots__ = [
         "username",
+        "workers_stopping",
+        "workers_stopped",
         "category_lookup_failure_streaks",
         "twitch",
         "claim_drops_startup",
@@ -427,6 +665,11 @@ class TwitchChannelPointsMiner:
         "drop_badge_catalog",
         "drop_badge_catalog_thread",
         "drop_badge_catalog_stop_event",
+        "badge_check_lock",
+        "badge_check_thread",
+        "badge_check_threads",
+        "badge_check_threads_lock",
+        "chats_to_retire",
         "auto_mine_badge_drops",
         "badge_inventory_state",
         "badge_inventory_state_logged_at",
@@ -438,6 +681,13 @@ class TwitchChannelPointsMiner:
         "wildcard_category_limit",
         "wildcard_category_streamer_limit",
         "wildcard_category_pin_active",
+        "wildcard_quests",
+        "wildcard_discovery_scope",
+        "categories_enabled",
+        "followers_enabled",
+        "followers_watch_streak",
+        "followed_usernames",
+        "followers_generation",
         "watch_streak_cache",
         "daily_report_date",
         "daily_report_streamers",
@@ -448,8 +698,18 @@ class TwitchChannelPointsMiner:
         "daily_report_state_dirty",
         "daily_report_save_failing",
         "daily_report_balances_loaded",
+        "history_streamers_loaded",
         "daily_report_in_progress",
         "daily_report_state_path",
+        "finished_drops_state_path",
+        "finished_drops_save_failing",
+        "finished_drops_save_blocked",
+        "finished_drops_migration_unsaved",
+        "finished_drops_save_lock",
+        "finished_drops_saver",
+        "finished_drops_saver_lock",
+        "finished_drops_wake",
+        "finished_drops_saver_stopped",
         "update_check_enabled",
         "update_check_interval_seconds",
         "next_update_check_at",
@@ -555,14 +815,15 @@ class TwitchChannelPointsMiner:
             _migrate_analytics_data(Settings.analytics_path)
 
         self.username = username
-        self.category_lookup_failure_streaks = {}
+        self.category_lookup_failure_streaks: dict[str, dict[str, int]] = {}
 
         # Set as global config
         Settings.logger = logger_settings
 
         # Init as default all the missing values
         streamer_settings.default()
-        streamer_settings.bet.default()
+        # Never None here: default() just gave it BetSettings() if it was.
+        cast(BetSettings, streamer_settings.bet).default()
         Settings.streamer_settings = streamer_settings
 
         # user_agent = get_user_agent("FIREFOX")
@@ -588,33 +849,77 @@ class TwitchChannelPointsMiner:
         # Shared by reference with worker threads that read them without a
         # lock while retirement and reloads change them; see CopyOnWriteList.
         self.streamers: CopyOnWriteList = CopyOnWriteList()
-        self.events_predictions = {}
-        self.minute_watcher_thread = None
-        self.sync_campaigns_thread = None
-        self.ws_pool = None
+        self.events_predictions: dict = {}
+        self.minute_watcher_thread: threading.Thread | None = None
+        self.sync_campaigns_thread: threading.Thread | None = None
+        # None until run() creates it, never reset. The methods that run
+        # only after that (run()'s loop, and what reloads call once
+        # runner.py saw it set or after a ws_pool is None check) cast it.
+        self.ws_pool: WebSocketsPool | None = None
 
         self.session_id = str(uuid.uuid4())
         self.running = False
-        self.start_datetime = None
+        # Set when a thread starts stopping the workers, and when it is done.
+        self.workers_stopping = threading.Event()
+        self.workers_stopped = threading.Event()
+        self.start_datetime: datetime | None = None
         self.original_streamers = CopyOnWriteList()
         self.original_drop_progress = None
         # Reentrant: end() can run as a signal handler on the main thread while
         # that thread already holds it (e.g. mid category refresh).
         self.config_reload_lock = threading.RLock()
-        self.drop_badge_catalog = None
-        self.drop_badge_catalog_thread = None
+        self.drop_badge_catalog: DropBadgeCatalog | None = None
+        self.drop_badge_catalog_thread: threading.Thread | None = None
         self.drop_badge_catalog_stop_event = threading.Event()
+        # One badge Drop check at a time: the catalog thread's and the one a
+        # config reload starts when it turns Badge campaigns on.
+        self.badge_check_lock = threading.Lock()
+        # The latest check a reload started, and every one that may still
+        # run, for shutdown to wait for. The list is changed under
+        # badge_check_threads_lock, a leaf lock.
+        self.badge_check_thread: threading.Thread | None = None
+        self.badge_check_threads: list[threading.Thread] = []
+        self.badge_check_threads_lock = threading.Lock()
+        # Chats of streamers retired under config_reload_lock, marked retired
+        # and kept here until they have stopped once it is released
+        # (_retire_chat_after_unlock); under that lock.
+        self.chats_to_retire: list[ThreadChat] = []
         self.auto_mine_badge_drops = False
-        self.badge_inventory_state = None
-        self.badge_inventory_state_logged_at = None
+        self.badge_inventory_state: str | None = None
+        self.badge_inventory_state_logged_at: float | None = None
         self.badge_drop_streamer_limit = 1
         self.badge_drop_category_chat = None
         self.badge_drop_category_sort = "VIEWERS_DESC"
-        self.badge_drop_blacklist = set()
+        self.badge_drop_blacklist: set[str] = set()
         self.wildcard_categories = False
         self.wildcard_category_limit = 10
         self.wildcard_category_streamer_limit = 1
         self.wildcard_category_pin_active = True
+        # MINE_CONFIG["wildcard_quests"]: run the wildcard pass for the
+        # categories of quests outside `categories` even with
+        # wildcard_categories off (see _wildcard_pass_on).
+        self.wildcard_quests = False
+        # What the latest discovery's wildcard pass looked at: None (it was
+        # off), "all" (wildcard_categories) or "quests" (wildcard_quests
+        # alone). A refresh that narrows "all" to "quests" retires the
+        # wildcard channels even when its pass stands down, and records
+        # "quests" only when its wildcard reconcile left no category
+        # unevaluated; until then the scope stays "all", so the next
+        # refresh narrows again.
+        self.wildcard_discovery_scope = None
+        self.categories_enabled = True
+        self.followers_enabled = False
+        # None: MINE_CONFIG has no followers_watch_streak, so the configured
+        # streamer_source_priority decides (see _followers_source_enabled).
+        self.followers_watch_streak: bool | None = None
+        # The followed channels loaded at startup or by the latest reload of
+        # MINE_CONFIG["followers"], also those in STREAMERS (built as
+        # configured streamers, without from_followers).
+        self.followed_usernames: frozenset[str] = frozenset()
+        # Counts the Followers switch changes a reload applied, so a reload
+        # that loads followed channels without the lock sees another one
+        # turned the switch since.
+        self.followers_generation = 0
 
         if not hasattr(Settings, "config_path"):
             Settings.config_path = os.path.abspath(
@@ -653,6 +958,12 @@ class TwitchChannelPointsMiner:
             if daily_report_state is not None
             else None
         )
+        # The report's baseline, under the keys the restored rows get (see
+        # restore_drop_report_state), so the two still match drop for drop.
+        if isinstance(self.daily_report_drop_progress, dict):
+            self.daily_report_drop_progress = self.twitch.rekey_drop_report_snapshot(
+                self.daily_report_drop_progress
+            )
         self.daily_report_drop_progress_latest = _recent_drop_progress(
             daily_report_state["drop_progress_latest"]
             if daily_report_state is not None
@@ -674,8 +985,10 @@ class TwitchChannelPointsMiner:
         # Streamers hold 0 points until run() loads them; an exit before then
         # must not record those as their final balances.
         self.daily_report_balances_loaded = False
+        # The streamers have loaded: History may import their analytics JSON.
+        self.history_streamers_loaded = False
         # The thread sending a report, if any.
-        self.daily_report_in_progress = None
+        self.daily_report_in_progress: int | None = None
         # Drop progress lives in memory, so put back what was recorded since
         # the last report before run() scrapes the inventory and captures the
         # session baseline; otherwise a restart loses it from the next report.
@@ -683,6 +996,62 @@ class TwitchChannelPointsMiner:
             self.twitch.restore_drop_report_state(
                 self.daily_report_drop_progress_latest
             )
+        # Its captured rows say which drops are finished, with the daily
+        # report off too: all of them, past the report's 7 days, as each is
+        # kept until its own drop ends (and saved to the file below).
+        if daily_report_state is not None:
+            for snapshot in (
+                daily_report_state["drop_progress"],
+                daily_report_state["drop_progress_latest"],
+            ):
+                self.twitch.restore_captured_drops(snapshot)
+        # The drops finished in earlier sessions, whatever the logger
+        # settings: Twitch can stop listing a campaign once its last reward
+        # is claimed while channels still advertise it, which would make it
+        # look unwatched (#470).
+        self.finished_drops_state_path = os.path.join(
+            Path().absolute(),
+            "logs",
+            ".state",
+            f"finished_drops.{self.username.lower()}.json",
+        )
+        self.finished_drops_save_lock = threading.RLock()
+        loaded = read_finished_drops(self.finished_drops_state_path)
+        # A file that exists but can't be read now (locked by another
+        # program, say) isn't replaced until a read succeeds: every save
+        # retries it first (see save_finished_drops). Already warned.
+        self.finished_drops_save_blocked = not loaded.writable
+        self.finished_drops_save_failing = not loaded.writable
+        # Expired or malformed entries left out: rewritten without them.
+        self.twitch.restore_finished_drops(
+            loaded.drops,
+            changed=loaded.stale,
+            evidence=loaded.evidence,
+            repeats=loaded.repeats,
+        )
+        # The gist-match evidence of the captured rows restored above (#479).
+        self.sync_finished_drop_evidence()
+        # A drop recorded finished is saved at once, by a thread started on
+        # the first one, rather than at the main loop's next pass: a crash or
+        # a restart in between would lose it, and Twitch may no longer list
+        # its campaign. The main loop's pass retries a failed save.
+        self.finished_drops_saver: threading.Thread | None = None
+        # Reentrant, like the save lock: end() can run as a signal handler on
+        # a thread interrupted while holding either.
+        self.finished_drops_saver_lock = threading.RLock()
+        self.finished_drops_wake = threading.Event()
+        # A plain flag, not an Event: shutdown sets it, possibly as a signal
+        # handler on a thread interrupted inside an Event's own lock.
+        self.finished_drops_saver_stopped = False
+        self.twitch.finished_drops_listener = self._finished_drops_changed
+        # Now, before run() rewrites the daily-report state without the rows
+        # past its 7 days: the captured ones above may be the only copy, so
+        # that state isn't written until they are saved (see
+        # __save_daily_report_state).
+        self.finished_drops_migration_unsaved = (
+            self.twitch.finished_drops_to_save() is not None
+        )
+        self.save_finished_drops()
 
         if os.environ.pop("TCPM_LEGACY_CONFIG_NOTICE", None):
             logger.warning(
@@ -730,11 +1099,27 @@ class TwitchChannelPointsMiner:
         port: int = 5000,
         refresh: int = 5,
         days_ago: int = 7,
-        password: str = None,
+        password: str | None = None,
         log_poll_interval: int = 5,
+        trust_proxy_auth: bool = False,
+        allowed_hosts: list | None = None,
+        history_retention_days: int = 730,
+        history_import_analytics: bool = True,
     ):
         # Analytics switch
         if Settings.enable_analytics is True:
+            try:
+                from TwitchChannelPointsMiner.history import start_history
+
+                start_history(
+                    retention_days=history_retention_days,
+                    import_analytics=history_import_analytics,
+                )
+            except Exception:
+                logger.warning(
+                    "Unable to start the optional History tab", exc_info=True
+                )
+
             from TwitchChannelPointsMiner.classes.AnalyticsServer import AnalyticsServer
 
             days_ago = days_ago if days_ago <= 365 * 15 else 365 * 15
@@ -747,6 +1132,9 @@ class TwitchChannelPointsMiner:
                 password=password,
                 log_poll_interval=log_poll_interval,
                 logs_file=self.logs_file,
+                trust_proxy_auth=trust_proxy_auth,
+                allowed_hosts=allowed_hosts,
+                on_restart=lambda: self.twitch.restart_requested.set(),
             )
             http_server.daemon = True
             http_server.name = "Analytics Thread"
@@ -785,6 +1173,12 @@ class TwitchChannelPointsMiner:
         wildcard_category_limit: int = 10,
         wildcard_category_streamer_limit: int = 1,
         wildcard_category_pin_active: bool = True,
+        # Last, so existing positional calls keep their meaning.
+        watch_streak_max_minutes: float = WATCH_STREAK_MAX_MINUTES_DEFAULT,
+        streamers_enabled: bool = True,
+        categories_enabled: bool = True,
+        followers_watch_streak: bool | None = None,
+        wildcard_quests: bool = False,
     ):
         # run() refuses to start a second session on a running instance;
         # that refusal must not stop the session that is already running.
@@ -811,6 +1205,7 @@ class TwitchChannelPointsMiner:
                 drop_progress_stall_minutes=drop_progress_stall_minutes,
                 drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
                 watch_status_interval_minutes=watch_status_interval_minutes,
+                watch_streak_max_minutes=watch_streak_max_minutes,
                 category_drops_override_streamers=category_drops_override_streamers,
                 drop_badge_catalog=drop_badge_catalog,
                 drop_badge_refresh_interval_hours=drop_badge_refresh_interval_hours,
@@ -820,6 +1215,10 @@ class TwitchChannelPointsMiner:
                 wildcard_category_limit=wildcard_category_limit,
                 wildcard_category_streamer_limit=wildcard_category_streamer_limit,
                 wildcard_category_pin_active=wildcard_category_pin_active,
+                streamers_enabled=streamers_enabled,
+                categories_enabled=categories_enabled,
+                followers_watch_streak=followers_watch_streak,
+                wildcard_quests=wildcard_quests,
             )
         except Exception as error:
             # Without this, the worker threads (which are not daemons) kept the
@@ -829,10 +1228,22 @@ class TwitchChannelPointsMiner:
             # Mark the miner stopped first so a signal arriving mid-shutdown
             # makes end() a no-op instead of exiting 0 over this failure.
             self.running = self.twitch.running = False
+            login_failed = isinstance(error, WrongCookiesException)
+            if login_failed:
+                # A login failure already logged its cause; a traceback and
+                # "unexpected" would only hide it.
+                message = (
+                    f"The miner stopped because it couldn't log in: {error}. "
+                    "Fix the problem and start it again."
+                )
+            else:
+                message = (
+                    f"The miner stopped because of an unexpected error: {error!r}. "
+                    "Shutting down so it can be restarted."
+                )
             logger.error(
-                f"The miner stopped because of an unexpected error: {error!r}. "
-                "Shutting down so it can be restarted.",
-                exc_info=True,
+                message,
+                exc_info=not login_failed,
                 extra={
                     "emoji": ":warning:",
                     "event": Events.CONFIGURATION,
@@ -853,12 +1264,18 @@ class TwitchChannelPointsMiner:
             # to act on. A requested restart replaces the process, and end()
             # has already stopped them.
             restart_requested = getattr(self.twitch, "restart_requested", None)
-            if (
-                not already_running
-                and self.running
-                and not (restart_requested is not None and restart_requested.is_set())
-            ):
+            restarting = restart_requested is not None and restart_requested.is_set()
+            if not already_running and self.running and not restarting:
                 self.__stop_workers()
+            elif not already_running and not restarting:
+                # Another thread (the desktop app's window) is stopping the
+                # workers: return once it is done, so cleanup after mine()
+                # (ending History's journal run) never comes before it.
+                stopping = getattr(self, "workers_stopping", None)
+                stopped = getattr(self, "workers_stopped", None)
+                if stopping is not None and stopping.is_set() and stopped is not None:
+                    if not stopped.wait(timeout=600):
+                        logger.warning("Stopping the miner is taking over 10 minutes")
 
     def run(
         self,
@@ -891,6 +1308,12 @@ class TwitchChannelPointsMiner:
         wildcard_category_limit: int = 10,
         wildcard_category_streamer_limit: int = 1,
         wildcard_category_pin_active: bool = True,
+        # Last, so existing positional calls keep their meaning.
+        watch_streak_max_minutes: float = WATCH_STREAK_MAX_MINUTES_DEFAULT,
+        streamers_enabled: bool = True,
+        categories_enabled: bool = True,
+        followers_watch_streak: bool | None = None,
+        wildcard_quests: bool = False,
     ):
         if self.running:
             logger.error("You can't start multiple sessions of this instance!")
@@ -902,6 +1325,16 @@ class TwitchChannelPointsMiner:
             self.start_datetime = datetime.now()
 
             self.twitch.login()
+            restart_requested = getattr(self.twitch, "restart_requested", None)
+            if restart_requested is not None and restart_requested.is_set():
+                # Requested while the login waited for the user (for example
+                # from the dashboard's Restart now): nothing has started yet,
+                # so return and let the runner replace the process.
+                return
+            # Before the streamers load: checking them online already writes
+            # History records.
+            self.__start_history_journal()
+            self.__list_history_streamers()
             self.twitch.track_drop_item_art = drop_item_art
             self.twitch.scrape_drop_progress_on_load = scrape_drop_progress_on_load
             self.twitch.log_drop_checks = log_drop_checks
@@ -915,10 +1348,26 @@ class TwitchChannelPointsMiner:
             watch_status_interval_minutes = _normalize_watch_status_interval_minutes(
                 watch_status_interval_minutes
             )
+            watch_streak_max_minutes = _normalize_watch_streak_max_minutes(
+                watch_streak_max_minutes
+            )
             Settings.track_category_streamer_points = track_category_streamer_points
             self.twitch.category_drops_override_streamers = (
                 category_drops_override_streamers is True
             )
+            # The Categories source's own switch: off works like an empty
+            # MINE_CONFIG["categories"]. The list itself is kept, because the
+            # config watcher updates it in place and a reload can turn the
+            # source back on.
+            configured_categories = categories
+            self.categories_enabled = categories_enabled is True
+            categories = self._enabled_categories(configured_categories)
+            self.followers_watch_streak = (
+                None
+                if followers_watch_streak is None
+                else followers_watch_streak is True
+            )
+            self.followers_enabled = followers is True
             self.twitch.resolve_category_game_slugs(categories)
             self.twitch.configured_category_slugs = self.twitch.get_category_slugs(
                 categories
@@ -933,6 +1382,7 @@ class TwitchChannelPointsMiner:
                 str(username).lower().strip() for username in blacklist
             }
             self.wildcard_categories = wildcard_categories is True
+            self.wildcard_quests = wildcard_quests is True
             self.wildcard_category_limit = _normalize_wildcard_category_positive_int(
                 wildcard_category_limit, "wildcard_category_limit", 10
             )
@@ -945,7 +1395,7 @@ class TwitchChannelPointsMiner:
             )
             self.wildcard_category_pin_active = wildcard_category_pin_active is True
 
-            drop_badge_refresh_seconds = 0
+            drop_badge_refresh_seconds: float = 0
             if drop_badge_catalog is True:
                 self.drop_badge_catalog = DropBadgeCatalog(
                     self.twitch.twitch_login, Settings.config_path
@@ -986,6 +1436,24 @@ class TwitchChannelPointsMiner:
             follower_usernames = set()
             explicitly_configured_usernames = set()
 
+            if streamers_enabled is not True:
+                # The Explicit streamers source is off: STREAMERS stays in
+                # config.py but isn't mined.
+                if streamers:
+                    logger.info(
+                        f"Not mining the {len(streamers)} streamers in STREAMERS: "
+                        "MINE_CONFIG['streamers_enabled'] is off",
+                        extra={"emoji": ":pause_button:"},
+                    )
+                streamers = []
+            if not self.categories_enabled and configured_categories:
+                logger.info(
+                    f"Not mining the {len(configured_categories)} categories in "
+                    "MINE_CONFIG['categories']: "
+                    "MINE_CONFIG['categories_enabled'] is off",
+                    extra={"emoji": ":pause_button:"},
+                )
+
             for streamer in streamers:
                 username = (
                     streamer.username
@@ -1008,6 +1476,14 @@ class TwitchChannelPointsMiner:
                         streamers_name.append(username)
                         streamers_dict[username] = username.lower().strip()
                         follower_usernames.add(username)
+                # Followers aren't loaded again on reload, so a channel in
+                # STREAMERS that is also followed stays mined as a followed
+                # channel when STREAMERS stops listing it.
+                self.followed_usernames = frozenset(
+                    username.lower().strip()
+                    for username in followers_array
+                    if username not in blacklist
+                )
 
             # Fetch the drops inventory once and share it between the
             # preferred and wildcard passes below (both would otherwise
@@ -1016,12 +1492,12 @@ class TwitchChannelPointsMiner:
             # category_drops_enabled is False, so this never fetches
             # something neither pass would have needed.
             discovery_inventory = None
-            if category_drops_enabled and (categories or self.wildcard_categories):
+            if category_drops_enabled and (categories or self._wildcard_pass_on()):
                 discovery_inventory = self.twitch.get_drops_inventory()
 
             eligible_categories = []
             all_category_usernames = []
-            category_slugs_by_username = {}
+            category_slugs_by_username: dict[str, set[str]] = {}
             # Nothing is tracked yet, so an unevaluated category only means
             # its discovery is skipped until the first refresh; the flag below
             # stands the wildcard pass down the way the refresh does instead
@@ -1102,9 +1578,10 @@ class TwitchChannelPointsMiner:
             # cycle (e.g. the only eligible category has zero live streamers
             # right now). This is its own opt-in, lowest-default-priority
             # StreamerSource tier -- see streamer_source_priority -- not a
-            # silent extension of CATEGORIES.
+            # silent extension of CATEGORIES. With wildcard_quests alone it
+            # looks only in the categories of quests outside `categories`.
             if (
-                self.wildcard_categories
+                self._wildcard_pass_on()
                 and not all_category_usernames
                 and not discovery_unavailable
                 and not preferred_unevaluated_slugs
@@ -1121,6 +1598,7 @@ class TwitchChannelPointsMiner:
                         pin_active=self.wildcard_category_pin_active,
                         inventory=discovery_inventory,
                         refresh_external_catalog=True,
+                        quests_only=self._wildcard_quests_only(),
                     ),
                 )
                 (
@@ -1142,6 +1620,9 @@ class TwitchChannelPointsMiner:
                     if username not in streamers_dict and username not in blacklist:
                         streamers_name.append(username)
                         streamers_dict[username] = username.lower().strip()
+            self.wildcard_discovery_scope = _wildcard_discovery_scope(
+                self.wildcard_categories, getattr(self, "wildcard_quests", False)
+            )
 
             streamers_name = _unique_streamer_names(streamers_name)
             logger.info(
@@ -1277,6 +1758,10 @@ class TwitchChannelPointsMiner:
             # 3. DEACTIVATED: Check if the user is a moderator. (was used before the 5th of April 2021 to deactivate predictions)
             invalid_streamers = self.twitch.initialize_streamers_context(self.streamers)
             if invalid_streamers:
+                for streamer in self.streamers:
+                    if streamer.username in invalid_streamers:
+                        # It may already have been recorded live.
+                        history_journal.JOURNAL.retire(streamer)
                 self.streamers[:] = [
                     streamer
                     for streamer in self.streamers
@@ -1286,6 +1771,8 @@ class TwitchChannelPointsMiner:
             self.original_streamers[:] = [
                 streamer.channel_points for streamer in self.streamers
             ]
+            # History may now import these streamers' analytics JSON.
+            self.history_streamers_loaded = True
             if Settings.logger.daily_report is True and self.daily_report_date is None:
                 self.daily_report_streamers = {
                     streamer.username: streamer.channel_points
@@ -1315,10 +1802,13 @@ class TwitchChannelPointsMiner:
             )
 
             # If we have at least one streamer with settings = claim_drops True
-            # Spawn a thread for sync inventory and dashboard
-            if (
-                at_least_one_value_in_settings_is(self.streamers, "claim_drops", True)
-                is True
+            # Spawn a thread for sync inventory and dashboard. Also when
+            # finished drops were restored and category discovery tracks no
+            # channel (see __restored_drops_need_claim_worker).
+            if at_least_one_value_in_settings_is(
+                self.streamers, "claim_drops", True
+            ) is True or self.__restored_drops_need_claim_worker(
+                category_drops_enabled, categories, self._wildcard_pass_on()
             ):
                 self.sync_campaigns_thread = threading.Thread(
                     target=self.twitch.sync_campaigns,
@@ -1337,6 +1827,7 @@ class TwitchChannelPointsMiner:
                     "drop_progress_stall_minutes": drop_progress_stall_minutes,
                     "drop_pick_stickiness_minutes": drop_pick_stickiness_minutes,
                     "watch_status_interval_minutes": watch_status_interval_minutes,
+                    "watch_streak_max_minutes": watch_streak_max_minutes,
                 },
             )
             self.minute_watcher_thread.name = "Minute watcher"
@@ -1346,6 +1837,7 @@ class TwitchChannelPointsMiner:
                 twitch=self.twitch,
                 streamers=self.streamers,
                 events_predictions=self.events_predictions,
+                reload_lock=getattr(self, "config_reload_lock", None),
             )
 
             # Subscribe to community-points-user. Get update for points spent or gains
@@ -1413,6 +1905,10 @@ class TwitchChannelPointsMiner:
                 and category_refresh_interval_seconds > 0
                 else category_refresh_interval_seconds
             )
+            self.__note_channel_listing_refresh(
+                effective_category_refresh_seconds,
+                bool(categories or self._wildcard_pass_on()),
+            )
             next_category_refresh_at = (
                 time.time()
                 + effective_category_refresh_seconds
@@ -1429,11 +1925,28 @@ class TwitchChannelPointsMiner:
                     + 5,
                 )
             while self.running and self.twitch.running:
-                if self.twitch.restart_requested.wait(random.uniform(20, 60)):
+                if self.__wait_for_next_pass():
                     break
                 # One failed pass (e.g. a network error in the category refresh)
                 # must not end the main loop; log it and retry on the next pass.
+                try:
+                    # First: a repeat's window may have opened in its
+                    # campaign's last minutes, and the report state's write
+                    # to disk and the checks below can take that long.
+                    next_category_refresh_at = self.__refresh_for_opened_reward_window(
+                        next_category_refresh_at
+                    )
+                except Exception:
+                    logger.error(
+                        "Error in the main loop, retrying on the next pass",
+                        exc_info=True,
+                    )
                 self.__save_daily_report_state_safely()
+                self.sync_finished_drop_evidence()
+                self.save_finished_drops()
+                self.__start_claim_worker_for_late_restored_drops(
+                    category_drops_enabled, configured_categories
+                )
                 try:
                     self.__send_daily_report_if_due()
                     self.__check_for_update()
@@ -1443,36 +1956,27 @@ class TwitchChannelPointsMiner:
                         refresh_context = time.time()
                         self.__refresh_channel_points_context()
 
-                    next_category_refresh_at = self.__refresh_for_opened_reward_window(
-                        next_category_refresh_at
-                    )
+                    # Read each pass: a config reload can turn the Categories
+                    # source on or off. Read again under the lock below.
+                    categories = self._enabled_categories(configured_categories)
                     if (
-                        (categories or self.wildcard_categories)
+                        (categories or self._wildcard_pass_on())
                         and next_category_refresh_at is not None
                         and time.time() >= next_category_refresh_at
                     ):
                         # Reschedule even if the refresh fails, so a failing refresh
                         # waits for its next slot instead of retrying every pass.
                         try:
-                            with self.config_reload_lock:
-                                self.__refresh_category_streamers(
-                                    categories=categories,
-                                    blacklist=blacklist,
-                                    drops_enabled=category_drops_enabled,
-                                    limit=category_limit,
-                                    sort_by=category_sort,
-                                    campaign_order=category_campaign_order,
-                                    category_chat=category_chat,
-                                    category_log_level=category_log_level,
-                                    wildcard_categories=self.wildcard_categories,
-                                    wildcard_category_limit=self.wildcard_category_limit,
-                                    wildcard_category_streamer_limit=(
-                                        self.wildcard_category_streamer_limit
-                                    ),
-                                    wildcard_category_pin_active=(
-                                        self.wildcard_category_pin_active
-                                    ),
-                                )
+                            self.__refresh_scheduled_categories(
+                                configured_categories,
+                                blacklist=blacklist,
+                                drops_enabled=category_drops_enabled,
+                                limit=category_limit,
+                                sort_by=category_sort,
+                                campaign_order=category_campaign_order,
+                                category_chat=category_chat,
+                                category_log_level=category_log_level,
+                            )
                         finally:
                             # A refresh made for an opened reward window that
                             # evaluated nothing is made again before the
@@ -1482,6 +1986,10 @@ class TwitchChannelPointsMiner:
                                 min(category_refresh_interval_seconds, 5 * 60)
                                 if self.twitch.twitchdrops_app_campaigns
                                 else category_refresh_interval_seconds
+                            )
+                            self.__note_channel_listing_refresh(
+                                effective_category_refresh_seconds,
+                                bool(categories or self._wildcard_pass_on()),
                             )
                             next_category_refresh_at = (
                                 time.time()
@@ -1509,16 +2017,67 @@ class TwitchChannelPointsMiner:
             # A requested restart leaves through here without stopping the
             # workers, so keep what was recorded since the last pass.
             self.__save_daily_report_state_safely(retire_all=True)
+            self.save_finished_drops()
+
+    def __note_channel_listing_refresh(self, refresh_seconds, evaluates_categories):
+        """Tell Twitch the longest gap between two category evaluations,
+        each of which reads the campaign listings of the channels it checks:
+        the refresh interval plus its largest jitter, or None when no
+        evaluation repeats. It keeps a drop that waits for a game account
+        link counted finished until the next listing can confirm it (see
+        REWARD_GROUP_LINK_WAIT_SECONDS in classes/Twitch.py)."""
+        self.twitch.channel_listing_refresh_seconds = (
+            refresh_seconds + 5 * 60
+            if evaluates_categories and refresh_seconds > 0
+            else None
+        )
+
+    def __wait_for_next_pass(self) -> bool:
+        """Wait for the main loop's next pass, 20 to 60 seconds away.
+        Returns True when a restart was requested meanwhile.
+
+        The wait ends early once a reward campaign calls for the loop (see
+        __refresh_for_opened_reward_window): the window of a repeat has
+        opened, which can be noted while this waits. A call is noticed
+        within MAIN_LOOP_REWARD_CHECK_SECONDS.
+
+        A refused claim is not among those calls. The claim thread sends it
+        again itself, when it is due, whatever this loop is busy with. Only
+        when no thread could be started for it does the loop come into it:
+        as often as it looks for a call it has one started (see
+        Twitch.start_unattended_watch_reward_claims)."""
+        ends_at = time.monotonic() + random.uniform(20, 60)
+        while True:
+            try:
+                self.twitch.start_unattended_watch_reward_claims()
+            except Exception:
+                # As for a failed pass: it must not end the main loop.
+                logger.error(
+                    "Error looking for a reward campaign claim to send again",
+                    exc_info=True,
+                )
+            left = ends_at - time.monotonic()
+            if left <= 0 or self.twitch.watch_reward_start_due():
+                return False
+            if self.twitch.restart_requested.wait(
+                min(left, MAIN_LOOP_REWARD_CHECK_SECONDS)
+            ):
+                return True
 
     def __refresh_for_opened_reward_window(self, next_category_refresh_at):
         """When the next category refresh is due: as scheduled, or now when
         the window of a reward campaign's repeat has opened since the last
-        pass. The category was left when the repeat before was earned."""
+        pass. The category was left when the repeat before was earned.
+
+        No claim is sent for the moment: a refused one is sent again by the
+        claim thread (see Twitch.__retry_unaccepted_reward_claims). With
+        category refreshes off the moment is taken all the same, so that it
+        does not end every wait of the loop."""
+        if self.twitch.take_opened_watch_reward_start() is not True:
+            return next_category_refresh_at
         if next_category_refresh_at is None:
             return None
-        if self.twitch.take_opened_watch_reward_start():
-            return min(next_category_refresh_at, time.time())
-        return next_category_refresh_at
+        return min(next_category_refresh_at, time.time())
 
     def __subscribe_user_drop_events(self):
         # Claim drops as soon as Twitch reports them claimable. Only needed when
@@ -1531,14 +2090,16 @@ class TwitchChannelPointsMiner:
         user_id = self.twitch.twitch_login.get_user_id()
         if not user_id:
             return
-        self.ws_pool.submit(PubsubTopic("user-drop-events", user_id=user_id))
+        cast(WebSocketsPool, self.ws_pool).submit(
+            PubsubTopic("user-drop-events", user_id=user_id)
+        )
 
     # Both loops iterate snapshots: the badge Drop and category refresh threads
     # retire streamers (and their now-empty websockets) by shrinking these
     # lists in place, which made index-based loops overrun and crash run().
     def __check_websockets(self):
         # Do an external control for WebSocket. Check if the thread is running
-        for websocket in list(self.ws_pool.ws):
+        for websocket in list(cast(WebSocketsPool, self.ws_pool).ws):
             if (
                 websocket.is_reconnecting is False
                 and websocket.elapsed_last_ping() > 10
@@ -1721,6 +2282,15 @@ class TwitchChannelPointsMiner:
 
     def __save_daily_report_state(self):
         with self.daily_report_lock:
+            # Its captured rows may be the only copy of drops finished in
+            # earlier sessions until the finished Drops state is first saved
+            # (see __init__), and this write leaves out those past 7 days.
+            # Held, and retried with it, until that save succeeds.
+            if getattr(self, "finished_drops_migration_unsaved", False):
+                self.save_finished_drops()
+                if self.finished_drops_migration_unsaved:
+                    self.daily_report_state_dirty = True
+                    return
             # A failed write stays pending, so the main loop's next pass (or
             # the exit save) retries it; only the first failure in a row warns.
             saved = _save_daily_report_state(
@@ -1737,8 +2307,9 @@ class TwitchChannelPointsMiner:
     @staticmethod
     def _daily_report_enabled():
         # These run on every add, retirement and shutdown, including from
-        # callers that configure only part of the logger settings.
-        return getattr(Settings.logger, "daily_report", False) is True
+        # callers that configure only part of the logger settings, or none:
+        # Settings.logger is unset until __init__ assigns it.
+        return getattr(getattr(Settings, "logger", None), "daily_report", False) is True
 
     def _save_daily_report_state_if_changed(self):
         """Persist what changed since the last save, so a restart keeps it."""
@@ -1798,14 +2369,15 @@ class TwitchChannelPointsMiner:
             self.daily_report_state_dirty = True
 
     def __drop_badge_catalog_loop(self, refresh_seconds):
+        # Started only by run(), right after it set drop_badge_catalog,
+        # which nothing sets back to None.
         logger.info(
             "Starting Drop badge catalog check in the background: "
-            f"{self.drop_badge_catalog.path}",
+            f"{cast(DropBadgeCatalog, self.drop_badge_catalog).path}",
             extra={"emoji": ":card_index_dividers:", "category_log": True},
         )
         self.__sync_drop_badge_catalog(initial=True)
-        if self.auto_mine_badge_drops:
-            self.__auto_mine_badge_campaigns()
+        self.__run_badge_check()
         if refresh_seconds <= 0:
             return
         ownership_refresh_seconds = min(refresh_seconds, 5 * 60)
@@ -1817,8 +2389,86 @@ class TwitchChannelPointsMiner:
                 if time.monotonic() >= next_catalog_refresh:
                     self.__sync_drop_badge_catalog()
                     next_catalog_refresh = time.monotonic() + refresh_seconds
-                if self.auto_mine_badge_drops:
-                    self.__auto_mine_badge_campaigns()
+                self.__run_badge_check()
+
+    def _stopping(self):
+        """Whether the miner stopped or its shutdown began."""
+        stopping = getattr(self, "workers_stopping", None)
+        return getattr(self, "running", True) is False or (
+            stopping is not None and stopping.is_set()
+        )
+
+    def __badge_check_lock(self):
+        # Created lazily for miners built without __init__ (tests).
+        lock = getattr(self, "badge_check_lock", None)
+        if lock is None:
+            lock = self.badge_check_lock = threading.Lock()
+        return lock
+
+    def __run_badge_check(self):
+        """Run one badge Drop check while Badge campaigns is on.
+
+        The flag is read under the lock, so a check a config reload started
+        and the catalog thread's next check run one after the other, and a
+        check that waited for the other one sees a switch turned off, or the
+        miner stopped, since.
+        """
+        with self.__badge_check_lock():
+            if (
+                getattr(self, "running", False) is True
+                and not self._stopping()
+                and getattr(self, "auto_mine_badge_drops", False) is True
+            ):
+                self.__auto_mine_badge_campaigns()
+
+    def __start_badge_check(self):
+        """Check for badge Drops now, on its own thread, after a reload
+        turned Badge campaigns on: the catalog thread may check only every
+        few minutes, or (drop_badge_refresh_interval_hours 0) never again."""
+        if self.drop_badge_catalog is None or not self.running:
+            return
+
+        def check():
+            try:
+                self.__run_badge_check()
+            except Exception as error:
+                logger.warning(
+                    f"Unable to check for badge Drop campaigns: {error}",
+                    extra={"emoji": ":warning:", "category_log": True},
+                )
+
+        thread = threading.Thread(target=check, name="Badge Drop check", daemon=True)
+        with self.__badge_check_threads_lock():
+            # Every check still running, not only the latest: shutdown waits
+            # for all of them (a check started earlier can still be waiting
+            # for badge_check_lock, or doing its requests).
+            threads = getattr(self, "badge_check_threads", None)
+            if threads is None:
+                threads = self.badge_check_threads = []
+            threads[:] = [running for running in threads if running.is_alive()]
+            threads.append(thread)
+            self.badge_check_thread = thread
+            thread.start()
+
+    def __badge_check_threads_lock(self):
+        # Created lazily for miners built without __init__ (tests).
+        lock = getattr(self, "badge_check_threads_lock", None)
+        if lock is None:
+            lock = self.badge_check_threads_lock = threading.Lock()
+        return lock
+
+    def __join_badge_checks(self, timeout=30):
+        """Wait for every badge check a reload started, `timeout` seconds in
+        all."""
+        with self.__badge_check_threads_lock():
+            threads = list(getattr(self, "badge_check_threads", None) or ())
+        latest = getattr(self, "badge_check_thread", None)
+        if latest is not None and not any(latest is thread for thread in threads):
+            threads.append(latest)
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def __sync_drop_badge_catalog(self, initial=False):
         if self.drop_badge_catalog is None:
@@ -1936,7 +2586,7 @@ class TwitchChannelPointsMiner:
             return
 
         unrestricted_games = []
-        restricted_campaigns_by_game = {}
+        restricted_campaigns_by_game: dict[str, list] = {}
         for record in campaigns:
             game_slug = str(record.get("game_slug") or "").strip()
             campaign = record.get("campaign") or {}
@@ -1955,7 +2605,7 @@ class TwitchChannelPointsMiner:
         discovered_usernames = []
         # The badge game(s) each channel was found under, so a later failed
         # lookup keeps only that game's channels.
-        game_slugs_by_username = {}
+        game_slugs_by_username: dict[str, set[str]] = {}
         # Badge games whose lookup failed (with the Twitch game slug it
         # resolved to, when known): not evaluated this check.
         failed_game_slugs = set()
@@ -1974,6 +2624,14 @@ class TwitchChannelPointsMiner:
             # A lookup that failed part-way still reports what it found.
             record_found(game_slug, getattr(error, "usernames", None) or ())
 
+        def tracked_badge_channels(game_slug):
+            # A random sort keeps these while they stay admissible (#515).
+            return self.__tracked_discovery_usernames(
+                StreamerSource.BADGES,
+                {game_slug},
+                blacklist=self.badge_drop_blacklist,
+            )
+
         for game_slug in dict.fromkeys(unrestricted_games):
             try:
                 found = self.twitch.get_live_streamers_for_category(
@@ -1982,6 +2640,8 @@ class TwitchChannelPointsMiner:
                     limit=self.badge_drop_streamer_limit,
                     sort_by=self.badge_drop_category_sort,
                     respect_campaign_restrictions=False,
+                    include_watch_rewards=False,
+                    keep_usernames=tracked_badge_channels(game_slug),
                 )
             except Exception as error:
                 record_failure(game_slug, error)
@@ -2001,6 +2661,8 @@ class TwitchChannelPointsMiner:
                     limit=30,
                     sort_by=self.badge_drop_category_sort,
                     restricted_campaigns=restricted_campaigns,
+                    include_watch_rewards=False,
+                    keep_usernames=tracked_badge_channels(game_slug),
                 )
             except Exception as error:
                 record_failure(game_slug, error)
@@ -2018,7 +2680,17 @@ class TwitchChannelPointsMiner:
             and owned_badges.issuperset(previous_owned_badges)
             and owned_badges != previous_owned_badges
         )
-        with self.config_reload_lock:
+        with _config_reload_locked(self):
+            if (
+                getattr(self, "auto_mine_badge_drops", True) is not True
+                or self._stopping()
+            ):
+                # A config reload turned Badge campaigns off during this
+                # check and retired its channels, or shutdown began and
+                # retires the chats of the channels it finds tracked:
+                # adding the ones found would bring them back. (Unset only
+                # on stand-ins that run the check directly.)
+                return
             # Bounded like the category lookups: a game whose lookup never
             # recovers must not keep its stale channels forever.
             unevaluated_game_slugs = self.__expire_unevaluated_slugs(
@@ -2132,12 +2804,7 @@ class TwitchChannelPointsMiner:
                     )
 
             if added > 0 and self.sync_campaigns_thread is None:
-                self.sync_campaigns_thread = threading.Thread(
-                    target=self.twitch.sync_campaigns,
-                    args=(self.streamers,),
-                    name="Sync campaigns/inventory",
-                )
-                self.sync_campaigns_thread.start()
+                self.__start_campaign_sync_worker()
 
         badge_count = sum(len(record.get("eligible_drops", [])) for record in campaigns)
         logger.info(
@@ -2217,7 +2884,11 @@ class TwitchChannelPointsMiner:
         )
 
     def __reconcile_badge_campaign_streamers(
-        self, discovered_usernames, earned_badge_changed=True, unevaluated_game_slugs=()
+        self,
+        discovered_usernames,
+        earned_badge_changed=True,
+        unevaluated_game_slugs=(),
+        reason=None,
     ):
         """Retire badge-only channels absent from the latest badge discovery.
 
@@ -2255,36 +2926,42 @@ class TwitchChannelPointsMiner:
                 continue
 
             if streamer.explicitly_configured or streamer.from_followers:
-                streamer.from_badge_campaign = False
-                # from_category was only ever True because this was a badge
-                # campaign (see the badge-streamer construction site above) -
-                # not because it was discovered via category browsing. Reset
-                # it too, or a retained ex-badge streamer permanently
-                # misclassifies as a real category-discovery streamer in every
-                # from_category check from here on (streamer_source(),
-                # eligibility, the shared discovered-slot arbitration).
-                streamer.from_category = False
+                # A followed channel no longer discovered for Drops joins
+                # History.
+                with history_journal.JOURNAL.eligibility_change(streamer):
+                    streamer.from_badge_campaign = False
+                    # from_category was only ever True because this was a
+                    # badge campaign (see the badge-streamer construction site
+                    # above) - not because it was discovered via category
+                    # browsing. Reset it too, or a retained ex-badge streamer
+                    # permanently misclassifies as a real category-discovery
+                    # streamer in every from_category check from here on
+                    # (streamer_source(), eligibility, the shared
+                    # discovered-slot arbitration).
+                    streamer.from_category = False
                 retained.append(streamer)
                 retained_baselines.append(baseline)
                 continue
 
             # Leave a retiring streamer's badge flags alone: it stays in
-            # self.streamers until this loop finishes (stopping chats can take
-            # seconds), and the watch thread would classify a flagless
-            # badge-only streamer as a configured one and could watch it.
-            self.ws_pool.remove_streamer_topics(streamer)
-            streamer.retire_chat()
+            # self.streamers until this loop finishes, and the watch thread
+            # would classify a flagless badge-only streamer as a configured
+            # one and could watch it.
+            cast(WebSocketsPool, self.ws_pool).remove_streamer_topics(streamer)
+            # Stopping its chat can take seconds: done once the lock is free.
+            _retire_chat_after_unlock(self, streamer)
             removed.append(streamer.username)
 
         self._record_daily_report_retirements(retained)
         self.streamers[:] = retained
         self.original_streamers[:] = retained_baselines
         if removed:
-            reason = (
-                "Earned badge inventory changed"
-                if earned_badge_changed
-                else "Badge Drop check"
-            )
+            if reason is None:
+                reason = (
+                    "Earned badge inventory changed"
+                    if earned_badge_changed
+                    else "Badge Drop check"
+                )
             logger.info(
                 f"{reason}; retired badge Drop streamers: " + ", ".join(removed),
                 extra={"emoji": ":next_track_button:", "category_log": True},
@@ -2308,6 +2985,26 @@ class TwitchChannelPointsMiner:
         if not game_name:
             return False
         return self.twitch.get_game_name_slug(game_name) in category_slugs
+
+    def __tracked_discovery_usernames(self, source, category_slugs, blacklist=()):
+        """The tracked channels `source` (a StreamerSource discovery tier)
+        found under one of `category_slugs`, judged as its reconcile judges
+        them (__streamer_in_categories), less the blacklisted ones.
+
+        Passed to Twitch.get_live_streamers_for_category as keep_usernames,
+        so a RANDOM sort keeps them while they stay admissible instead of
+        retiring them for another draw (#515).
+        """
+        excluded = {str(username).lower().strip() for username in blacklist}
+        return tuple(
+            dict.fromkeys(
+                streamer.username
+                for streamer in list(self.streamers)
+                if source in discovery_sources(streamer)
+                and streamer.username not in excluded
+                and self.__streamer_in_categories(streamer, category_slugs)
+            )
+        )
 
     def __reconcile_category_streamers(
         self, discovered_usernames, wildcard=False, unevaluated_category_slugs=()
@@ -2355,18 +3052,20 @@ class TwitchChannelPointsMiner:
                 continue
 
             if streamer.explicitly_configured or streamer.from_followers:
-                streamer.from_category = False
-                streamer.from_wildcard_category = False
+                with history_journal.JOURNAL.eligibility_change(streamer):
+                    streamer.from_category = False
+                    streamer.from_wildcard_category = False
                 retained.append(streamer)
                 retained_baselines.append(baseline)
                 continue
 
             # Leave a retiring streamer's category flags alone: it stays in
-            # self.streamers until this loop finishes (stopping chats can take
-            # seconds), and the watch thread would classify a flagless
-            # category-only streamer as a configured one and could watch it.
-            self.ws_pool.remove_streamer_topics(streamer)
-            streamer.retire_chat()
+            # self.streamers until this loop finishes, and the watch thread
+            # would classify a flagless category-only streamer as a configured
+            # one and could watch it.
+            cast(WebSocketsPool, self.ws_pool).remove_streamer_topics(streamer)
+            # Stopping its chat can take seconds: done once the lock is free.
+            _retire_chat_after_unlock(self, streamer)
             removed.append(streamer.username)
 
         self._record_daily_report_retirements(retained)
@@ -2505,7 +3204,14 @@ class TwitchChannelPointsMiner:
         return set(self.twitch.unevaluated_category_slugs)
 
     def __discover_live_category_streamers(
-        self, categories, drops_enabled, limit, sort_by, tracking=True
+        self,
+        categories,
+        drops_enabled,
+        limit,
+        sort_by,
+        tracking=True,
+        wildcard=False,
+        blacklist=(),
     ):
         """Look up the live channels of each category in turn.
 
@@ -2518,19 +3224,34 @@ class TwitchChannelPointsMiner:
         returned in `usernames`. `category_slugs_by_username` records the
         configured slug each channel was discovered under, for the Streamer.
         `tracking` is False at startup, when nothing is tracked yet and a
-        failed category is simply skipped.
+        failed category is simply skipped. Otherwise the channels the
+        `wildcard` (or preferred) pass tracks for each category, less the
+        `blacklist`, are passed along, so a random sort keeps them (#515).
         """
         usernames = []
         unevaluated_category_slugs = set()
-        category_slugs_by_username = {}
+        category_slugs_by_username: dict[str, set[str]] = {}
+        source = (
+            StreamerSource.WILDCARD_CATEGORIES
+            if wildcard
+            else StreamerSource.CATEGORIES
+        )
         for category in categories:
             category_slugs = self.twitch.get_category_slugs([category])
+            keep_usernames = (
+                self.__tracked_discovery_usernames(
+                    source, category_slugs, blacklist=blacklist
+                )
+                if tracking
+                else ()
+            )
             try:
                 discovered = self.twitch.get_live_streamers_for_category(
                     category,
                     drops_enabled=drops_enabled,
                     limit=limit,
                     sort_by=sort_by,
+                    keep_usernames=keep_usernames,
                 )
             except CategoryLookupFailedException as error:
                 discovered = error.usernames
@@ -2573,7 +3294,16 @@ class TwitchChannelPointsMiner:
         category_chat,
         wildcard=False,
         category_slugs_by_username=None,
+        adopt=False,
     ):
+        """Track the discovered channels that aren't tracked yet.
+
+        A tracked channel the other pass owns is left to it, unless `adopt`
+        says that pass's reconcile in this refresh would retire it (its
+        source is off, or it found nothing): this pass then owns it, as
+        startup would load it, instead of it being dropped until the next
+        refresh.
+        """
         existing_streamers = {
             streamer.username: streamer for streamer in self.streamers
         }
@@ -2598,7 +3328,20 @@ class TwitchChannelPointsMiner:
                     if wildcard
                     else StreamerSource.CATEGORIES
                 )
-                if new_slugs and owner in discovery_sources(existing):
+                other = (
+                    StreamerSource.CATEGORIES
+                    if wildcard
+                    else StreamerSource.WILDCARD_CATEGORIES
+                )
+                sources = discovery_sources(existing)
+                if adopt and other in sources and StreamerSource.BADGES not in sources:
+                    with history_journal.JOURNAL.eligibility_change(existing):
+                        existing.from_category = True
+                        existing.from_wildcard_category = wildcard
+                    existing.discovery_category_slugs = (
+                        set(new_slugs) if new_slugs else None
+                    )
+                elif new_slugs and owner in sources:
                     existing.discovery_category_slugs = set(new_slugs)
                 continue
 
@@ -2636,21 +3379,23 @@ class TwitchChannelPointsMiner:
                 existing_streamers[username] = streamer
                 added += 1
 
-                self.ws_pool.submit(
+                cast(WebSocketsPool, self.ws_pool).submit(
                     PubsubTopic("video-playback-by-id", streamer=streamer)
                 )
                 if streamer.settings.follow_raid is True:
-                    self.ws_pool.submit(PubsubTopic("raid", streamer=streamer))
+                    cast(WebSocketsPool, self.ws_pool).submit(
+                        PubsubTopic("raid", streamer=streamer)
+                    )
                 if streamer.settings.make_predictions is True:
-                    self.ws_pool.submit(
+                    cast(WebSocketsPool, self.ws_pool).submit(
                         PubsubTopic("predictions-channel-v1", streamer=streamer)
                     )
                 if streamer.settings.claim_moments is True:
-                    self.ws_pool.submit(
+                    cast(WebSocketsPool, self.ws_pool).submit(
                         PubsubTopic("community-moments-channel-v1", streamer=streamer)
                     )
                 if streamer.settings.community_goals is True:
-                    self.ws_pool.submit(
+                    cast(WebSocketsPool, self.ws_pool).submit(
                         PubsubTopic("community-points-channel-v1", streamer=streamer)
                     )
                 self.__subscribe_user_drop_events()
@@ -2660,6 +3405,111 @@ class TwitchChannelPointsMiner:
                     extra={"emoji": ":cry:"},
                 )
         return added
+
+    def __restored_drops_need_claim_worker(
+        self, drops_enabled, categories, wildcard_categories
+    ):
+        """Whether finished drops restored from an earlier session start the
+        inventory claim worker while category discovery tracks no channel.
+
+        True when category Drops are on, categories or wildcard categories
+        are configured, the default streamer settings claim drops, at least
+        one finished drop was restored, and no channel found by category or
+        wildcard-category discovery is among the streamers (badge Drop
+        channels don't count: they claim drops and start the worker when
+        added). Restored finished drops can keep every category out of
+        discovery, leaving no channel to start that worker, and one of them
+        may be fully watched but unclaimed, its campaign missing from an
+        inventory read, which only that worker's claim pass claims. This
+        doesn't check that a restored drop is why discovery found no
+        channel, or that its campaign is still running. Claiming has to be
+        on by default, as category channels take that setting and the pass
+        claims for the whole account."""
+        return bool(
+            drops_enabled
+            and (categories or wildcard_categories)
+            and getattr(
+                getattr(Settings, "streamer_settings", None), "claim_drops", None
+            )
+            is True
+            and getattr(self.twitch, "restored_finished_drop_ids", None)
+            and not self.__discovery_channels_tracked()
+        )
+
+    def __discovery_channels_tracked(self):
+        """Whether a channel found by category or wildcard-category discovery
+        is among the streamers, whichever pass added it. Badge Drop channels
+        also carry from_category but aren't counted (see discovery_sources).
+        self.streamers is a CopyOnWriteList, so iterating it already reads
+        one snapshot and no lock is needed."""
+        return any(
+            StreamerSource.CATEGORIES in sources
+            or StreamerSource.WILDCARD_CATEGORIES in sources
+            for sources in map(discovery_sources, list(self.streamers))
+        )
+
+    def __start_claim_worker_for_late_restored_drops(
+        self, drops_enabled, configured_categories
+    ):
+        """Start the inventory claim worker for finished drops restored late.
+
+        A finished-drops file unreadable at startup restores its drops on a
+        later save, after startup and possibly every category refresh have
+        decided not to start that worker. Called from the main loop; the
+        config watcher's category refresh adds channels and starts it under
+        config_reload_lock, and a reload can turn the Categories source off,
+        so everything, the Categories switch included, is read again under
+        that lock before starting. Shutdown sets workers_stopping under the
+        same lock, so this doesn't start the worker once shutdown began."""
+        if not (
+            self.sync_campaigns_thread is None
+            and self.__restored_drops_need_claim_worker(
+                drops_enabled,
+                self._enabled_categories(configured_categories),
+                self._wildcard_pass_on(),
+            )
+        ):
+            return
+        with self.config_reload_lock:
+            if not (
+                self.sync_campaigns_thread is None
+                and not self._stopping()
+                and self.__restored_drops_need_claim_worker(
+                    drops_enabled,
+                    self._enabled_categories(configured_categories),
+                    self._wildcard_pass_on(),
+                )
+            ):
+                return
+            self.__start_campaign_sync_worker()
+
+    def __refresh_scheduled_categories(self, configured_categories, **options):
+        """The main loop's scheduled category refresh.
+
+        The Categories and Wildcard switches are read under
+        config_reload_lock: a reload that turned them off while this waited
+        for the lock has already retired their channels, and a refresh with
+        what was read before would add them back.
+        """
+        with _config_reload_locked(self):
+            if self._stopping():
+                # Shutdown took its snapshot under the lock and won't
+                # retire a channel discovered after it.
+                return
+            categories = self._enabled_categories(configured_categories)
+            if not (categories or self._wildcard_pass_on()):
+                return
+            self.__refresh_category_streamers(
+                categories=categories,
+                wildcard_categories=self.wildcard_categories,
+                wildcard_quests=getattr(self, "wildcard_quests", False),
+                wildcard_category_limit=self.wildcard_category_limit,
+                wildcard_category_streamer_limit=(
+                    self.wildcard_category_streamer_limit
+                ),
+                wildcard_category_pin_active=self.wildcard_category_pin_active,
+                **options,
+            )
 
     def __refresh_category_streamers(
         self,
@@ -2676,13 +3526,32 @@ class TwitchChannelPointsMiner:
         wildcard_category_streamer_limit=1,
         wildcard_category_pin_active=True,
         count_failures=True,
+        wildcard_quests=False,
     ):
         """Rediscover category streamers and retire stale ones.
 
         count_failures=False for a refresh a config change triggered: its
         lookup failures do not count toward CATEGORY_LOOKUP_FAILURE_LIMIT
         (see __expire_unevaluated_slugs).
+
+        The wildcard pass runs with either wildcard_categories (every
+        category) or wildcard_quests (only the categories of quests outside
+        `categories`, when wildcard_categories is off).
         """
+        wildcard_scope = _wildcard_discovery_scope(
+            bool(wildcard_categories), wildcard_quests is True
+        )
+        wildcard_pass_on = wildcard_scope is not None
+        # Narrowed from every category to quest categories since the last
+        # discovery: like turning wildcard_categories off, it retires the
+        # wildcard channels now, also when the pass stands down below. It
+        # stays a narrowing refresh until a wildcard reconcile retired them
+        # with no category left unevaluated (see wildcard_discovery_scope
+        # at the end).
+        wildcard_narrowed = (
+            getattr(self, "wildcard_discovery_scope", None) == "all"
+            and wildcard_scope == "quests"
+        )
         logger.log(
             category_log_level,
             "Refreshing configured categories and drop campaigns",
@@ -2700,7 +3569,7 @@ class TwitchChannelPointsMiner:
         # function's own early return when drops_enabled is False, so this
         # never fetches something neither pass would have needed.
         discovery_inventory = None
-        if drops_enabled and (categories or wildcard_categories):
+        if drops_enabled and (categories or wildcard_pass_on):
             discovery_inventory = self.twitch.get_drops_inventory()
         # A failed inventory load comes back empty, and both discovery passes
         # then skip and return no categories. That means "not evaluated this
@@ -2755,6 +3624,8 @@ class TwitchChannelPointsMiner:
             drops_enabled=drops_enabled,
             limit=limit,
             sort_by=sort_by,
+            wildcard=False,
+            blacklist=blacklist,
         )
         # Requested categories the campaign lookup could not evaluate (a
         # secondary source covered the others) are not stale either.
@@ -2770,6 +3641,10 @@ class TwitchChannelPointsMiner:
             category_chat,
             wildcard=False,
             category_slugs_by_username=category_slugs_by_username,
+            # With the wildcard pass off (or narrowed to quest categories),
+            # the wildcard reconcile below retires every wildcard channel,
+            # also one this pass found.
+            adopt=not wildcard_pass_on or wildcard_narrowed,
         )
 
         # Wildcard discovery only runs once the preferred pass leaves
@@ -2802,7 +3677,7 @@ class TwitchChannelPointsMiner:
         # added meanwhile would never be reconciled once it recovers and the
         # wildcard pass stands down again.
         wildcard_discovery_ran = (
-            wildcard_categories
+            wildcard_pass_on
             and not discovered_usernames
             and not discovery_unavailable
             and not unevaluated_category_slugs
@@ -2842,6 +3717,7 @@ class TwitchChannelPointsMiner:
                     inventory=discovery_inventory,
                     refresh_external_catalog=True,
                     tracked_category_slugs=tracked_wildcard_slugs,
+                    quests_only=wildcard_scope == "quests",
                 ),
                 track_failures=True,
                 count_failures=count_failures,
@@ -2857,13 +3733,20 @@ class TwitchChannelPointsMiner:
                 drops_enabled=drops_enabled,
                 limit=wildcard_category_streamer_limit,
                 sort_by=sort_by,
+                wildcard=True,
+                blacklist=blacklist,
             )
             unevaluated_wildcard_slugs |= wildcard_filter_unevaluated_slugs
             if wildcard_discovery_ran:
                 unevaluated_wildcard_slugs = self.__expire_unevaluated_slugs(
                     "wildcard", unevaluated_wildcard_slugs, count=count_failures
                 )
-        wildcard_standing_down = wildcard_categories and not wildcard_discovery_ran
+        # Narrowing to quest categories doesn't stand down: like turning
+        # the switch off, the wildcard reconcile below runs against the
+        # empty list and retires every wildcard channel.
+        wildcard_standing_down = (
+            wildcard_pass_on and not wildcard_discovery_ran and not wildcard_narrowed
+        )
 
         added += self.__add_discovered_category_streamers(
             wildcard_discovered_usernames,
@@ -2871,6 +3754,11 @@ class TwitchChannelPointsMiner:
             category_chat,
             wildcard=True,
             category_slugs_by_username=wildcard_slugs_by_username,
+            # The wildcard pass only runs when the preferred one found nothing
+            # with every category evaluated, so the preferred reconcile below
+            # retires every preferred channel, also one this pass found
+            # (Categories turned off, or the channel left its categories).
+            adopt=True,
         )
 
         # Keep the previous category set available while replacement channels
@@ -2893,14 +3781,33 @@ class TwitchChannelPointsMiner:
             self.__order_category_streamers(
                 wildcard_discovered_usernames, wildcard=True
             )
+        # A narrowing is done only once a wildcard reconcile has run for it
+        # with nothing exempt: one that kept a channel because its category
+        # went unevaluated keeps the scope "all", so the next refresh
+        # narrows again (and, should the pass stand down then, retires every
+        # wildcard channel as turning wildcard_categories off does) instead
+        # of keeping that channel through every later stand-down.
+        wildcard_reconciled_cleanly = (
+            not wildcard_standing_down and not unevaluated_wildcard_slugs
+        )
+        if not wildcard_narrowed or wildcard_reconciled_cleanly:
+            self.wildcard_discovery_scope = wildcard_scope
 
-        if added > 0 and self.sync_campaigns_thread is None:
-            self.sync_campaigns_thread = threading.Thread(
-                target=self.twitch.sync_campaigns,
-                args=(self.streamers,),
+        # Checked after the reconcile above: a channel an earlier pass added
+        # and this one kept is still tracked, and one it retired is not. Both
+        # callers hold config_reload_lock, under which shutdown sets
+        # workers_stopping, so no worker starts once shutdown began.
+        if (
+            (
+                added > 0
+                or self.__restored_drops_need_claim_worker(
+                    drops_enabled, categories, wildcard_pass_on
+                )
             )
-            self.sync_campaigns_thread.name = "Sync campaigns/inventory"
-            self.sync_campaigns_thread.start()
+            and self.sync_campaigns_thread is None
+            and not self._stopping()
+        ):
+            self.__start_campaign_sync_worker()
 
         if discovery_unavailable:
             # Replaces the summary below, which would read "0 active
@@ -2923,7 +3830,11 @@ class TwitchChannelPointsMiner:
             # Distinct from a genuine "0 discovered": nothing was evaluated.
             "wildcard pass stood down (drop campaign lookup failed)"
             if wildcard_lookup_failed
-            else f"{unique_wildcard_discovered} wildcard streamer(s) discovered"
+            else (
+                f"{unique_wildcard_discovered} wildcard quest streamer(s) discovered"
+                if wildcard_scope == "quests"
+                else f"{unique_wildcard_discovered} wildcard streamer(s) discovered"
+            )
         )
         logger.log(
             category_log_level,
@@ -2937,14 +3848,49 @@ class TwitchChannelPointsMiner:
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         with self.config_reload_lock:
-            self._add_streamers(streamers)
+            if self._stopping():
+                # Shutdown took its snapshot under the lock and won't
+                # retire a channel added after it.
+                return
+            tracked_before = {id(streamer) for streamer in self.streamers}
+            try:
+                self._add_streamers(streamers)
+            finally:
+                # As startup does when a loaded channel claims Drops: with
+                # every source off at startup no worker was started, and
+                # turning Explicit streamers on is the first chance. Only
+                # channels this call appended count (one already tracked
+                # was loaded by a source that started the worker if it
+                # needed one), including those appended before an error.
+                if any(
+                    id(streamer) not in tracked_before
+                    and streamer.settings.claim_drops is True
+                    for streamer in self.streamers
+                ):
+                    self.__start_campaign_sync_worker()
+
+    def __start_campaign_sync_worker(self):
+        """Start the Sync campaigns/inventory worker unless one exists.
+
+        Callers hold config_reload_lock and checked _stopping() under it:
+        shutdown sets workers_stopping under that lock, so no worker starts
+        once shutdown began."""
+        if getattr(self, "sync_campaigns_thread", None) is not None:
+            return
+        self.sync_campaigns_thread = threading.Thread(
+            target=self.twitch.sync_campaigns,
+            args=(self.streamers,),
+            name="Sync campaigns/inventory",
+        )
+        self.sync_campaigns_thread.start()
 
     def remove_streamers(self, usernames):
         """Remove explicit streamers from a running miner safely."""
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         requested = {str(username).lower().strip() for username in usernames}
-        with self.config_reload_lock:
+        followed: frozenset[str] = getattr(self, "followed_usernames", frozenset())
+        with _config_reload_locked(self):
             retained = []
             retained_baselines = []
             for index, streamer in enumerate(self.streamers):
@@ -2957,17 +3903,45 @@ class TwitchChannelPointsMiner:
                     retained.append(streamer)
                     retained_baselines.append(baseline)
                     continue
-                streamer.explicitly_configured = False
-                if (
+                # A followed channel in STREAMERS was built without
+                # from_followers (see mine()).
+                followed_only = (
+                    streamer.from_followers is not True
+                    and streamer.username in followed
+                )
+                kept = (
                     streamer.from_followers
+                    or followed_only
                     or streamer.from_category
                     or streamer.from_badge_campaign
-                ):
+                )
+                if kept:
+                    # A channel kept for Drops leaves History here.
+                    with history_journal.JOURNAL.eligibility_change(streamer):
+                        streamer.explicitly_configured = False
+                        if followed_only:
+                            # Its settings stay as STREAMERS gave them until
+                            # a restart, as for a channel kept for Drops.
+                            streamer.from_followers = True
+                    # Except its watch streak, which follows the source that
+                    # keeps it, as startup would build it.
+                    _set_watch_streak(
+                        streamer,
+                        (
+                            _followed_watch_streak(self)
+                            if streamer.from_followers is True
+                            else False
+                        ),
+                    )
                     retained.append(streamer)
                     retained_baselines.append(baseline)
                     continue
+                streamer.explicitly_configured = False
+                # Removed: this object records nothing more, even from a
+                # stream refresh or request still in flight.
+                history_journal.JOURNAL.retire(streamer)
                 self.ws_pool.remove_streamer_topics(streamer)
-                streamer.retire_chat()
+                _retire_chat_after_unlock(self, streamer)
                 logger.info(
                     f"Removed {streamer.username} from the reloaded configuration",
                     extra={"emoji": ":heavy_minus_sign:"},
@@ -2976,16 +3950,32 @@ class TwitchChannelPointsMiner:
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
 
+    def _enabled_categories(self, categories):
+        """The categories to mine: none while the Categories source is off."""
+        if getattr(self, "categories_enabled", True) is not True:
+            return []
+        return categories
+
+    def _wildcard_pass_on(self):
+        """Whether the wildcard-category pass runs at all: for every category
+        (wildcard_categories) or only for the categories of quests outside
+        `categories` (wildcard_quests alone, see _wildcard_quests_only)."""
+        return (
+            getattr(self, "wildcard_categories", False) is True
+            or getattr(self, "wildcard_quests", False) is True
+        )
+
+    def _wildcard_quests_only(self):
+        """Whether the wildcard pass is limited to quest categories:
+        wildcard_quests on and wildcard_categories off. With
+        wildcard_categories on, the full pass already includes them."""
+        return (
+            getattr(self, "wildcard_quests", False) is True
+            and getattr(self, "wildcard_categories", False) is not True
+        )
+
     def _followers_source_enabled(self):
-        # The Followed channels source is enabled when the option is not
-        # configured at all (the default order includes FOLLOWERS) or when the
-        # user's configured streamer_source_priority still lists it - matching
-        # the config editor's followers toggle. The normalized
-        # streamer_source_priority always contains every source, so it cannot
-        # be used to detect a removal.
-        if not self.configured_source_priority:
-            return True
-        return StreamerSource.FOLLOWERS in self.configured_source_priority
+        return _followers_get_watch_streaks(self)
 
     def _add_streamers(self, streamers):
         existing = {streamer.username for streamer in self.streamers}
@@ -3001,7 +3991,14 @@ class TwitchChannelPointsMiner:
                 # source does not retire a channel the user now lists.
                 for tracked in self.streamers:
                     if tracked.username == username:
-                        tracked.explicitly_configured = True
+                        # A Drops channel now listed joins History.
+                        with history_journal.JOURNAL.eligibility_change(tracked):
+                            tracked.explicitly_configured = True
+                        # Its other settings stay until a restart, but its
+                        # watch streak is the one STREAMERS gives it, as
+                        # startup would build it: the source it came from
+                        # may have turned it off.
+                        _set_watch_streak(tracked, _configured_watch_streak(configured))
                 continue
             try:
                 streamer = (
@@ -3010,6 +4007,11 @@ class TwitchChannelPointsMiner:
                     else Streamer(username)
                 )
                 streamer.explicitly_configured = True
+                # Tracked again: History records this object again, also
+                # one removed earlier and passed back in.
+                history_journal.JOURNAL.reinstate(streamer)
+                # Same durable streak state as streamers built at startup.
+                streamer.watch_streak_cache = getattr(self, "watch_streak_cache", None)
                 streamer.channel_id = self.twitch.get_channel_id(username)
                 streamer.settings = set_default_settings(
                     streamer.settings, Settings.streamer_settings
@@ -3025,25 +4027,30 @@ class TwitchChannelPointsMiner:
                     )
                 self.twitch.load_channel_points_context(streamer)
                 self.twitch.check_streamer_online(streamer)
+                # An object added back can still be online from before it was
+                # removed, with no transition for the check to record.
+                history_journal.JOURNAL.record_live(streamer)
                 self.streamers.append(streamer)
                 self.original_streamers.append(streamer.channel_points)
                 self._record_daily_report_streamers([streamer])
                 existing.add(username)
-                self.ws_pool.submit(
+                cast(WebSocketsPool, self.ws_pool).submit(
                     PubsubTopic("video-playback-by-id", streamer=streamer)
                 )
                 if streamer.settings.follow_raid is True:
-                    self.ws_pool.submit(PubsubTopic("raid", streamer=streamer))
+                    cast(WebSocketsPool, self.ws_pool).submit(
+                        PubsubTopic("raid", streamer=streamer)
+                    )
                 if streamer.settings.make_predictions is True:
-                    self.ws_pool.submit(
+                    cast(WebSocketsPool, self.ws_pool).submit(
                         PubsubTopic("predictions-channel-v1", streamer=streamer)
                     )
                 if streamer.settings.claim_moments is True:
-                    self.ws_pool.submit(
+                    cast(WebSocketsPool, self.ws_pool).submit(
                         PubsubTopic("community-moments-channel-v1", streamer=streamer)
                     )
                 if streamer.settings.community_goals is True:
-                    self.ws_pool.submit(
+                    cast(WebSocketsPool, self.ws_pool).submit(
                         PubsubTopic("community-points-channel-v1", streamer=streamer)
                     )
                 self.__subscribe_user_drop_events()
@@ -3059,17 +4066,27 @@ class TwitchChannelPointsMiner:
 
     def refresh_categories(self, mine_config):
         """Apply the current configured category list to a running miner."""
-        with self.config_reload_lock:
+        with _config_reload_locked(self):
+            if self._stopping():
+                # A reload the watcher applies after shutdown began (also
+                # one that waited for a deferred chat retirement): shutdown
+                # won't retire a channel discovered after its snapshot.
+                return
             self.twitch.category_drops_override_streamers = (
                 mine_config.get("category_drops_override_streamers", False) is True
             )
-            self.twitch.resolve_category_game_slugs(mine_config.get("categories", []))
+            self.categories_enabled = (
+                mine_config.get("categories_enabled", True) is True
+            )
+            categories = self._enabled_categories(mine_config.get("categories", []))
+            self.twitch.resolve_category_game_slugs(categories)
             self.twitch.configured_category_slugs = self.twitch.get_category_slugs(
-                mine_config.get("categories", [])
+                categories
             )
             self.wildcard_categories = (
                 mine_config.get("wildcard_categories", False) is True
             )
+            self.wildcard_quests = mine_config.get("wildcard_quests", False) is True
             self.wildcard_category_limit = _normalize_wildcard_category_positive_int(
                 mine_config.get("wildcard_category_limit", 10),
                 "wildcard_category_limit",
@@ -3086,7 +4103,7 @@ class TwitchChannelPointsMiner:
                 mine_config.get("wildcard_category_pin_active", True) is True
             )
             self.__refresh_category_streamers(
-                categories=mine_config.get("categories", []),
+                categories=categories,
                 blacklist=mine_config.get("blacklist", []),
                 drops_enabled=mine_config.get("category_drops_enabled", True),
                 limit=mine_config.get("category_limit", 30),
@@ -3094,7 +4111,7 @@ class TwitchChannelPointsMiner:
                 campaign_order=mine_config.get(
                     "category_campaign_order", CategoryCampaignOrder.ORDER
                 ),
-                category_chat=mine_config.get("category_chat"),
+                category_chat=mine_config.get("category_chat") or ChatPresence.NEVER,
                 category_log_level=mine_config.get("category_log_level", logging.INFO),
                 wildcard_categories=self.wildcard_categories,
                 wildcard_category_limit=self.wildcard_category_limit,
@@ -3103,7 +4120,363 @@ class TwitchChannelPointsMiner:
                 ),
                 wildcard_category_pin_active=self.wildcard_category_pin_active,
                 count_failures=False,
+                wildcard_quests=self.wildcard_quests,
             )
+
+    def refresh_followers(self, mine_config):
+        """Apply MINE_CONFIG["followers"] and ["followers_watch_streak"] to a
+        running miner, the way a restart with them loads followed channels.
+
+        Turned on, it loads the followed channels that aren't tracked yet and
+        marks the ones another source already loaded as followed. Turned off,
+        it retires the channels only Followers loaded; one another source
+        still loads stays under that source. Followed channels that aren't
+        in STREAMERS get their watch streak from the current setting.
+
+        Returns False when Followers was turned on but the follow list
+        couldn't be loaded: Followers stays off, with nothing loaded, so the
+        next reload tries again. True otherwise.
+        """
+        if not self.running or self.ws_pool is None:
+            raise RuntimeError("The miner is not ready for live configuration changes")
+        enabled = mine_config.get("followers", False) is True
+        # Only a change of the switch reloads the followed channels: a
+        # failed request returns none, which must not retire the followed
+        # channels when only followers_watch_streak changed.
+        switched = enabled != (getattr(self, "followers_enabled", False) is True)
+        applied = True
+        followed = []
+        if switched and enabled:
+            blacklist = {
+                str(username).lower().strip()
+                for username in mine_config.get("blacklist", []) or []
+            }
+            # A request to Twitch, so made before taking the lock.
+            followers_array = self.twitch.get_followers(
+                order=mine_config.get("followers_order", FollowersOrder.ASC),
+                none_on_error=True,
+            )
+            if followers_array is None:
+                # Unlike startup, which goes on with none: turned on with
+                # nothing loaded, the switch would show no change to the
+                # next reload, which then wouldn't load them either.
+                logger.warning(
+                    "Unable to load the followed channels; Followers stays off "
+                    "until the next config reload tries again",
+                    extra={"emoji": ":warning:"},
+                )
+                switched = applied = False
+            else:
+                logger.info(
+                    f"Load {len(followers_array)} followers from your profile!",
+                    extra={"emoji": ":clipboard:"},
+                )
+                followed = [
+                    username
+                    for username in dict.fromkeys(
+                        str(username).lower().strip() for username in followers_array
+                    )
+                    if username and username not in blacklist
+                ]
+        setting = mine_config.get("followers_watch_streak")
+        to_build = []
+        generation = None
+        with _config_reload_locked(self):
+            self.followers_watch_streak = None if setting is None else setting is True
+            if switched:
+                self.followers_enabled = enabled
+                self.followed_usernames = frozenset(followed)
+                generation = self.followers_generation = (
+                    getattr(self, "followers_generation", 0) + 1
+                )
+                if enabled:
+                    to_build = self.__adopt_followed_streamers(followed)
+                else:
+                    self.__retire_followed_streamers()
+            self.__apply_followed_watch_streaks()
+
+        if not to_build:
+            return applied
+        # The new channels are built without the lock (each makes requests to
+        # Twitch), then tracked under it if Followers is still on from this
+        # reload. A built channel isn't checked online until it is tracked,
+        # so one that isn't tracked is left without a chat, History record or
+        # websocket topic.
+        built = self.__build_followed_streamers(to_build, generation)
+        added = []
+        if built:
+            with _config_reload_locked(self):
+                added = self.__track_followed_streamers(built, generation)
+        self.__finish_followed_streamers(added)
+        return applied
+
+    def __apply_followed_watch_streaks(self):
+        """Give the followed channels not in STREAMERS the Followers watch
+        streak (under the lock)."""
+        watch_streak = _followed_watch_streak(self)
+        for streamer in self.streamers:
+            if (
+                streamer.from_followers is True
+                and streamer.explicitly_configured is not True
+            ):
+                _set_watch_streak(streamer, watch_streak)
+
+    def __followers_load_current(self, generation):
+        """Whether Followers is still on from the reload of `generation`."""
+        return (
+            getattr(self, "followers_enabled", False) is True
+            and getattr(self, "followers_generation", 0) == generation
+        )
+
+    def __retire_followed_streamers(self):
+        """Followers turned off: retire the channels only it loaded."""
+        retained = []
+        retained_baselines = []
+        removed = []
+        for index, streamer in enumerate(self.streamers):
+            baseline = (
+                self.original_streamers[index]
+                if index < len(self.original_streamers)
+                else streamer.channel_points
+            )
+            if streamer.from_followers is not True:
+                retained.append(streamer)
+                retained_baselines.append(baseline)
+                continue
+            if (
+                streamer.explicitly_configured
+                or streamer.from_category
+                or streamer.from_badge_campaign
+            ):
+                # Still loaded by another source: it stays under that one.
+                with history_journal.JOURNAL.eligibility_change(streamer):
+                    streamer.from_followers = False
+                if not streamer.explicitly_configured:
+                    # Startup builds discovered channels without streaks.
+                    _set_watch_streak(streamer, False)
+                retained.append(streamer)
+                retained_baselines.append(baseline)
+                continue
+            # Leave its from_followers alone while it is still in the list,
+            # as the other retirements do: a flagless channel would count as
+            # a configured one.
+            history_journal.JOURNAL.retire(streamer)
+            cast(WebSocketsPool, self.ws_pool).remove_streamer_topics(streamer)
+            _retire_chat_after_unlock(self, streamer)
+            removed.append(streamer.username)
+        self._record_daily_report_retirements(retained)
+        self.streamers[:] = retained
+        self.original_streamers[:] = retained_baselines
+        if removed:
+            logger.info(
+                "Followed channels turned off; removed: " + ", ".join(removed),
+                extra={"emoji": ":heavy_minus_sign:"},
+            )
+
+    def __adopt_followed_streamers(self, followed):
+        """Followers turned on (under the lock): mark the followed channels
+        another source loaded as followed, and return the others, to build."""
+        if self._stopping():
+            # Shutdown retires the chats of the channels it finds tracked.
+            return []
+        tracked = {streamer.username: streamer for streamer in self.streamers}
+        to_build = []
+        for username in followed:
+            streamer = tracked.get(username)
+            if streamer is None:
+                to_build.append(username)
+            else:
+                self.__adopt_followed_streamer(streamer)
+        return to_build
+
+    @staticmethod
+    def __adopt_followed_streamer(streamer):
+        if streamer.explicitly_configured or streamer.from_followers:
+            # Startup builds a followed channel in STREAMERS as a configured
+            # one; followed_usernames keeps it if it leaves STREAMERS.
+            return
+        # Loaded from a category or a badge campaign: now also followed, so a
+        # refresh of that source no longer retires it.
+        with history_journal.JOURNAL.eligibility_change(streamer):
+            streamer.from_followers = True
+
+    def __build_followed_streamers(self, usernames, generation):
+        """Build the followed channels to track, without the lock. Stops
+        once shutdown begins or another reload turns the switch."""
+        built = []
+        for username in usernames:
+            if self._stopping() or not self.__followers_load_current(generation):
+                break
+            streamer = self.__build_followed_streamer(username)
+            if streamer is not None:
+                built.append(streamer)
+        return built
+
+    def __track_followed_streamers(self, built, generation):
+        """Track the followed channels built for the reload of `generation`
+        (under the lock). Returns the ones tracked."""
+        if self._stopping() or not self.__followers_load_current(generation):
+            # Shutdown retires the chats of the channels it finds tracked,
+            # and a reload that turned Followers off has retired the followed
+            # ones: the channels built are dropped, with nothing to undo.
+            logger.debug(
+                f"Not tracking {len(built)} followed channels loaded: "
+                + (
+                    "the miner is stopping"
+                    if self._stopping()
+                    else "Followers was turned off meanwhile"
+                )
+            )
+            return []
+        tracked = {streamer.username: streamer for streamer in self.streamers}
+        added = []
+        for streamer in built:
+            existing = tracked.get(streamer.username)
+            if existing is not None:
+                # Loaded by another source while it was built: that one stays,
+                # now also followed.
+                self.__adopt_followed_streamer(existing)
+                continue
+            self.__track_streamer(streamer)
+            tracked[streamer.username] = streamer
+            added.append(streamer)
+        # followers_watch_streak may have changed while they were built.
+        self.__apply_followed_watch_streaks()
+        if added:
+            logger.info(
+                "Followed channels turned on; added: "
+                + ", ".join(streamer.username for streamer in added),
+                extra={"emoji": ":heavy_plus_sign:"},
+            )
+        if (
+            any(streamer.settings.claim_drops is True for streamer in added)
+            and getattr(self, "sync_campaigns_thread", None) is None
+        ):
+            # As startup does when a loaded channel claims Drops.
+            self.__start_campaign_sync_worker()
+        return added
+
+    def __finish_followed_streamers(self, added):
+        """Finish loading the channels Followers just tracked, without the
+        lock: claim a waiting bonus and check them online.
+
+        One a reload retired meanwhile is skipped. One retired while it is
+        checked records nothing in History (it is retired there first), and
+        its chat stays stopped: retirement sets the chat's retired flag, or
+        stops a chat this check started.
+        """
+        for streamer in added:
+            if self._stopping():
+                break
+            if not any(tracked is streamer for tracked in self.streamers):
+                continue
+            try:
+                # As startup loads it: claims a waiting bonus too.
+                self.twitch.load_channel_points_context(streamer)
+                self.twitch.check_streamer_online(streamer)
+            except Exception as error:
+                logger.warning(
+                    f"Unable to load followed channel {streamer.username}: {error}",
+                    extra={"emoji": ":warning:"},
+                )
+
+    def __build_followed_streamer(self, username):
+        """Load a followed channel as startup does, to be tracked.
+
+        Returns the streamer, or None when it couldn't be loaded. It is built
+        without config_reload_lock, and may then be dropped, so it is not
+        checked online here: that can join its chat and write History. The
+        check runs once it is tracked.
+        """
+        try:
+            streamer = Streamer(username, from_followers=True)
+            streamer.explicitly_configured = False
+            streamer.watch_streak_cache = getattr(self, "watch_streak_cache", None)
+            streamer.channel_id = self.twitch.get_channel_id(username)
+            streamer.settings = set_default_settings(
+                streamer.settings, Settings.streamer_settings
+            )
+            streamer.settings.bet = set_default_settings(
+                streamer.settings.bet, Settings.streamer_settings.bet
+            )
+            if streamer.settings.chat != ChatPresence.NEVER:
+                streamer.irc_chat = ThreadChat(
+                    self.username,
+                    self.twitch.twitch_login.get_auth_token(),
+                    streamer.username,
+                )
+            if _followed_watch_streak(self) is False:
+                streamer.settings.watch_streak = False
+            # Before it is tracked: its balance is the session's baseline.
+            # The bonus claim and goal contributions wait until it is.
+            self.twitch.load_channel_points_context(streamer, claim=False)
+            return streamer
+        except StreamerDoesNotExistException:
+            logger.info(
+                f"Streamer {username} does not exist",
+                extra={"emoji": ":cry:"},
+            )
+        except Exception as error:
+            logger.warning(
+                f"Unable to add followed channel {username}: {error}",
+                extra={"emoji": ":warning:"},
+            )
+        return None
+
+    def __track_streamer(self, streamer):
+        """Add a loaded streamer to the running miner (under the lock)."""
+        self.streamers.append(streamer)
+        self.original_streamers.append(streamer.channel_points)
+        self._record_daily_report_streamers([streamer])
+        history_journal.JOURNAL.record_live(streamer)
+        self.__subscribe_streamer_topics(streamer)
+
+    def __subscribe_streamer_topics(self, streamer):
+        cast(WebSocketsPool, self.ws_pool).submit(
+            PubsubTopic("video-playback-by-id", streamer=streamer)
+        )
+        if streamer.settings.follow_raid is True:
+            cast(WebSocketsPool, self.ws_pool).submit(
+                PubsubTopic("raid", streamer=streamer)
+            )
+        if streamer.settings.make_predictions is True:
+            cast(WebSocketsPool, self.ws_pool).submit(
+                PubsubTopic("predictions-channel-v1", streamer=streamer)
+            )
+        if streamer.settings.claim_moments is True:
+            cast(WebSocketsPool, self.ws_pool).submit(
+                PubsubTopic("community-moments-channel-v1", streamer=streamer)
+            )
+        if streamer.settings.community_goals is True:
+            cast(WebSocketsPool, self.ws_pool).submit(
+                PubsubTopic("community-points-channel-v1", streamer=streamer)
+            )
+        self.__subscribe_user_drop_events()
+
+    def refresh_badge_drops(self, mine_config, check=False):
+        """Apply MINE_CONFIG["auto_mine_badge_drops"] to a running miner.
+
+        Turned off, the channels only a badge campaign loaded are retired
+        and a check still running adds none. Turned on, a check runs now,
+        as one runs at startup. With `check`, a check also runs now while it
+        stays on: another source retired channels, and badge discovery skips
+        a channel another source has loaded without noting it, so startup
+        would load one of them as a badge channel.
+        """
+        if not self.running or self.ws_pool is None:
+            raise RuntimeError("The miner is not ready for live configuration changes")
+        enabled = mine_config.get("auto_mine_badge_drops", False) is True
+        with _config_reload_locked(self):
+            was_enabled = self.auto_mine_badge_drops is True
+            self.auto_mine_badge_drops = enabled
+            if was_enabled and not enabled:
+                self.__reconcile_badge_campaign_streamers(
+                    [],
+                    earned_badge_changed=False,
+                    reason="Badge campaigns turned off",
+                )
+        if enabled and (check or not was_enabled):
+            self.__start_badge_check()
 
     def end(self, signum, frame):
         if not self.running:
@@ -3120,9 +4493,43 @@ class TwitchChannelPointsMiner:
         sys.exit(0)
 
     def __stop_workers(self):
+        stopping = getattr(self, "workers_stopping", None)
+        if stopping is not None:
+            # Set under config_reload_lock: a path that checks _stopping()
+            # under that lock and then starts a worker or adds channels
+            # (e.g. the inventory claim worker) either finished before this,
+            # and shutdown below sees what it started, or sees the flag and
+            # starts nothing. __stop_workers_now waits for this lock anyway,
+            # and it is an RLock, so end() running as a signal handler on a
+            # thread that holds it doesn't deadlock. Held only for the set(),
+            # so no other lock is taken while it is held.
+            reload_lock = getattr(self, "config_reload_lock", None)
+            with reload_lock if reload_lock is not None else contextlib.nullcontext():
+                stopping.set()
+        try:
+            self.__stop_workers_now()
+        finally:
+            stopped = getattr(self, "workers_stopped", None)
+            if stopped is not None:
+                stopped.set()
+
+    def __stop_workers_now(self):
+        self.__stop_finished_drops_saver()
         self.__save_daily_report_state_safely(retire_all=True)
+        self.save_finished_drops()
         # Snapshot: the badge Drop thread may still be retiring streamers.
-        streamers = list(self.streamers)
+        # Taken under config_reload_lock, so a badge check or reload that is
+        # adding channels finishes first and is in it, and one that takes
+        # the lock later sees workers_stopping and adds none.
+        reload_lock = getattr(self, "config_reload_lock", None)
+        with reload_lock if reload_lock is not None else contextlib.nullcontext():
+            streamers = list(self.streamers)
+            # Retired by a reload that hasn't finished stopping them (it does
+            # that once it released the lock), also the one it is stopping
+            # now: stopped and waited for here as well.
+            retired_chats = _pending_chat_retirements(self)
+        for irc_chat in retired_chats:
+            _stop_pending_chat(self, irc_chat, timeout=10)
         for streamer in streamers:
             if (
                 streamer.irc_chat is not None
@@ -3135,6 +4542,10 @@ class TwitchChannelPointsMiner:
 
         self.running = self.twitch.running = False
         self.drop_badge_catalog_stop_event.set()
+        # Drop claim threads start no new claim and stop waiting to claim.
+        stop_claims = getattr(self.twitch, "stop_drop_claim_workers", None)
+        if stop_claims is not None:
+            stop_claims()
         if self.ws_pool is not None:
             self.ws_pool.end()
 
@@ -3170,11 +4581,25 @@ class TwitchChannelPointsMiner:
                     "Reward campaign claim thread did not stop in time, continuing shutdown anyway"
                 )
 
+        # Claims started by a PubSub drop-claim event or a drop that reached
+        # 100% (the threads above can start them, so waited for after them).
+        # A claim Twitch is still answering is finished and recorded before
+        # the History journal stops below.
+        join_claims = getattr(self.twitch, "join_drop_claim_workers", None)
+        if join_claims is not None:
+            still_running = join_claims(timeout=60)
+            if still_running:
+                logger.warning(
+                    "Drop claim threads did not stop in time, continuing shutdown "
+                    f"anyway: {', '.join(still_running)}"
+                )
+
         if (
             self.drop_badge_catalog_thread is not None
             and self.drop_badge_catalog_thread.is_alive()
         ):
             self.drop_badge_catalog_thread.join(timeout=30)
+        self.__join_badge_checks(timeout=30)
 
         # Check if all the mutex are unlocked.
         # Prevent breaks of .json file
@@ -3194,7 +4619,207 @@ class TwitchChannelPointsMiner:
                         "continuing shutdown anyway"
                     )
 
+        # The workers above no longer write History records: end the journal
+        # run (after a bet or goal contribution still being made, which
+        # end() above did not cancel), then let History import the rest.
+        self.__stop_history_journal()
+
         self.__save_daily_report_state_safely(retire_all=True)
+        self.save_finished_drops()
+
+    @staticmethod
+    def __start_history_journal():
+        try:
+            from TwitchChannelPointsMiner.history import start_journal
+
+            start_journal()
+        except Exception:
+            logger.warning("Unable to start the History journal", exc_info=True)
+
+    def __list_history_streamers(self):
+        """Tell History which streamers it records, for its import of the
+        analytics JSON."""
+
+        try:
+            from TwitchChannelPointsMiner.history import set_history_streamers
+
+            set_history_streamers(self.__history_streamer_names)
+        except Exception:
+            logger.warning("Unable to list the streamers for History", exc_info=True)
+
+    def __history_streamer_names(self):
+        """The usernames History records; called from the History thread.
+        None until the streamers have loaded."""
+
+        if not getattr(self, "history_streamers_loaded", False):
+            return None
+        return [
+            streamer.username
+            for streamer in list(self.streamers)
+            if history_journal.JOURNAL.eligible(streamer)
+        ]
+
+    @staticmethod
+    def __stop_history_journal():
+        try:
+            from TwitchChannelPointsMiner.history import stop_history, stop_journal
+
+            stop_journal()
+            stop_history()
+        except Exception:
+            logger.warning("Unable to stop History", exc_info=True)
+
+    def _finished_drops_changed(self):
+        """Wake the saver (starting it the first time). Called by Twitch with
+        its inventory or claim lock possibly held, so it never waits for a
+        save or for disk I/O: the saver saves on its own thread, and
+        finished_drops_saver_lock is held only here, to check the saver and
+        start it, so this waits at most for another caller doing the same
+        (and Thread.start for the new thread to begin). The wake is set
+        first, so a saver still running picks the change up either way.
+        Shutdown, which can run as a signal handler, never takes that lock:
+        it sets finished_drops_saver_stopped, which is checked first."""
+        wake = getattr(self, "finished_drops_wake", None)
+        if wake is None or getattr(self, "finished_drops_saver_stopped", True):
+            return
+        wake.set()
+        with self.finished_drops_saver_lock:
+            saver = getattr(self, "finished_drops_saver", None)
+            if saver is not None and saver.is_alive():
+                return
+            self.finished_drops_saver = threading.Thread(
+                target=self.__run_finished_drops_saver,
+                name="Finished Drops saver",
+                daemon=True,
+            )
+            self.finished_drops_saver.start()
+
+    def __run_finished_drops_saver(self):
+        while not self.finished_drops_saver_stopped:
+            self.finished_drops_wake.wait()
+            self.finished_drops_wake.clear()
+            if not self.finished_drops_saver_stopped:
+                # A worker thread, never a signal handler: it may wait for
+                # the drop report's lock, for a bounded time (a thread end()
+                # interrupted may hold it).
+                self.sync_finished_drop_evidence(
+                    timeout=FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS
+                )
+                self.save_finished_drops()
+
+    def __stop_finished_drops_saver(self):
+        # Shutdown saves itself once the workers have stopped. The saver is
+        # neither woken nor joined: it is a daemon, this can run as a signal
+        # handler on a thread interrupted inside the wake Event's lock, and
+        # a save the saver is in the middle of may be one that thread holds.
+        self.finished_drops_saver_stopped = True
+
+    def sync_finished_drop_evidence(self, timeout=None):
+        """Have Twitch take the gist-match evidence of the drops captured
+        since the last pass, for the save that follows (#479), waiting at
+        most timeout seconds for the drop report's lock when given. Not for
+        end(): it takes analytics_mutex. Never raises."""
+        twitch = getattr(self, "twitch", None)
+        sync = getattr(twitch, "sync_finished_drop_evidence", None)
+        if sync is None:
+            return
+        try:
+            if timeout is None:
+                sync()
+            else:
+                sync(timeout=timeout)
+        except Exception:
+            logger.debug("Unable to update the finished Drops evidence", exc_info=True)
+
+    def save_finished_drops(self):
+        """Write the finished drops recorded since the last save, outside
+        every Twitch lock. A failed write stays pending for the next pass,
+        and only the first failure in a row warns.
+
+        One save at a time: of two, the one with the older snapshot could
+        replace the file last. Reentrant, as end() saves as a signal handler
+        on the main thread, which may be in the middle of a save; the
+        interrupted save then puts an older version back, so a save repeats
+        while the record is newer than what it wrote.
+
+        While the file couldn't be read, it isn't written: replacing it would
+        lose the drops it holds. Each save reads it again first, and once it
+        reads, merges its drops into the record and saves both."""
+        try:
+            twitch = getattr(self, "twitch", None)
+            path = getattr(self, "finished_drops_state_path", None)
+            if twitch is None or path is None:
+                return
+            # Reading and marking the record's version take no Twitch lock,
+            # and merging a file read late waits for the record lock no longer
+            # than a change does, so a save holding this one never waits on
+            # another thread.
+            lock = getattr(self, "finished_drops_save_lock", None)
+            # Logged once the lock is released: a handler's lock may be held
+            # by a thread end() interrupted, and end() then waits for this one.
+            errors: list[Exception] = []
+            notices = []
+            warn = not getattr(self, "finished_drops_save_failing", False)
+            if lock is not None:
+                lock.acquire()
+            try:
+                if getattr(self, "finished_drops_save_blocked", False):
+                    loaded = read_finished_drops(path, warn=False)
+                    if not loaded.writable:
+                        # Pending until it reads; warned once in a row.
+                        if warn and loaded.warning:
+                            notices.append(loaded.warning)
+                        self.finished_drops_save_failing = True
+                    else:
+                        if loaded.warning:
+                            # Moved aside: worth a warning each time.
+                            notices.append(loaded.warning)
+                        if twitch.restore_finished_drops(
+                            loaded.drops,
+                            changed=loaded.stale,
+                            wait=False,
+                            evidence=loaded.evidence,
+                            repeats=loaded.repeats,
+                        ):
+                            self.finished_drops_save_blocked = False
+                            self.finished_drops_save_failing = False
+                            warn = True
+                for _attempt in range(3):
+                    if getattr(self, "finished_drops_save_blocked", False):
+                        break
+                    pending = twitch.finished_drops_to_save(
+                        with_evidence=True, with_repeats=True
+                    )
+                    if pending is None:
+                        break
+                    entries, version, evidence, repeats = pending
+                    saved = save_finished_drops(
+                        path,
+                        entries,
+                        warn=False,
+                        errors=errors,
+                        evidence=evidence,
+                        repeats=repeats,
+                    )
+                    self.finished_drops_save_failing = not saved
+                    if not saved:
+                        break
+                    twitch.finished_drops_saved(version)
+                    # Every save holds the whole record, so the rows migrated
+                    # from the daily-report state too.
+                    self.finished_drops_migration_unsaved = False
+            finally:
+                if lock is not None:
+                    lock.release()
+            for notice in notices:
+                logger.warning(notice)
+            if errors and warn:
+                logger.warning(
+                    f"Unable to save the finished Drops state to {path}: "
+                    f"{errors[-1]}"
+                )
+        except Exception:
+            logger.warning("Unable to save the finished Drops state", exc_info=True)
 
     def __save_daily_report_state_safely(self, retire_all=False):
         # Neither shutdown (including a crash before the state was loaded) nor
@@ -3236,7 +4861,9 @@ class TwitchChannelPointsMiner:
                 f"Logs file: {self.logs_file}", extra={"emoji": ":page_facing_up:"}
             )
         logger.info(
-            f"Duration {datetime.now() - self.start_datetime}",
+            # end() returns unless running, which run() sets just before
+            # start_datetime: only a signal between the two finds it None.
+            f"Duration {datetime.now() - self.start_datetime}",  # type: ignore[operator]
             extra={"emoji": ":hourglass:"},
         )
 

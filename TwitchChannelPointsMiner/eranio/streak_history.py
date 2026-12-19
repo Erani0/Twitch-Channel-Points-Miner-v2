@@ -3,7 +3,7 @@ import threading
 import time
 
 from TwitchChannelPointsMiner.classes.Settings import Settings
-from TwitchChannelPointsMiner.eranio import streak
+from TwitchChannelPointsMiner.eranio import follows, streak
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +36,17 @@ def current_days(login):
     return None
 
 
+def wants_history(streamer):
+    """Streak history only for channels the account follows or has in the
+    config (#MINER-SQLITE1); drop-only channels get none."""
+
+    return follows.wants(streamer)
+
+
 def record(streamer, days, now=None):
     if days is None or getattr(Settings, "enable_analytics", False) is not True:
+        return False
+    if not wants_history(streamer):
         return False
     if not getattr(Settings, "analytics_path", None):
         return False

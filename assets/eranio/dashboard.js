@@ -423,7 +423,7 @@ function getAllStreamersData() {
 }
 
 function getStreamers() {
-    $.getJSON('streamers', function (response) {
+    $.getJSON('streamers', {former: $('#show-former').is(':checked') ? 1 : 0}, function (response) {
         streamersList = response;
         sortStreamers();
         renderStreamers();
@@ -1196,4 +1196,46 @@ $(document).ready(function () {
     setInterval(function () {
         if ($('body').hasClass('view-drops') || $('#drops-panel').hasClass('mobile-show')) loadDrops();
     }, 60000);
+});
+
+$(document).on('change', '#show-former', function () { getStreamers(); });
+(function pollImport() {
+    $.getJSON('import_status', function (s) {
+        var box = $('#import-banner');
+        if (s.notice) { box.text(s.notice).show(); }
+        if (s.running) {
+            box.text('Statistik-Import läuft (' + s.done + ' von ' + s.total + ')').show();
+            setTimeout(pollImport, 5000);
+        } else {
+            if (box.is(':visible') && !s.notice) { box.hide(); getStreamers(); }
+            setTimeout(pollImport, 60000);
+        }
+    }).fail(function () { setTimeout(pollImport, 60000); });
+})();
+
+(function logCollapse() {
+    var key = 'logCollapsed';
+    function apply() { $('#log-content').toggle(localStorage.getItem(key) !== '1'); }
+    $(document).on('click', '#log-collapse', function () {
+        localStorage.setItem(key, localStorage.getItem(key) === '1' ? '0' : '1');
+        apply();
+    });
+    $(function () { apply(); });
+})();
+
+$(document).on('click', '#auth-login', function () {
+    $.ajax({
+        url: '/login', method: 'POST', contentType: 'application/json',
+        data: JSON.stringify({password: $('#auth-password').val()})
+    }).done(function () { location.reload(); })
+      .fail(function (xhr) {
+        var message = (xhr.responseJSON && xhr.responseJSON.error) || 'Anmeldung fehlgeschlagen.';
+        $('#auth-error').text(message);
+    });
+});
+$(document).on('keydown', '#auth-password', function (event) {
+    if (event.key === 'Enter') { $('#auth-login').click(); }
+});
+$(document).on('click', '#auth-logout', function () {
+    $.post('/logout').always(function () { location.reload(); });
 });

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-CONFIG_VERSION = 12
+CONFIG_VERSION = 15
 # Einstellungen des Miners. Sie lassen sich hier oder auf der Einstellungsseite ändern.
 
 import os
@@ -62,6 +62,15 @@ MINER_CONFIG = {
         daily_report=False,
         daily_report_time="00:00",
         username=None,
+        # telegram=Telegram(chat_id=123456789, token="TOKEN", events=[]),
+        # discord=Discord(webhook_api="https://discord.com/api/webhooks/...", events=[]),
+        # webhook=Webhook(endpoint="https://example.com/webhook", method="POST", events=[]),
+        # matrix=Matrix(username="USER", password="PASSWORD", homeserver="matrix.org", room_id="ROOM", events=[]),
+        # pushover=Pushover(userkey="USER_KEY", token="TOKEN", priority=0, sound="pushover", events=[]),
+        # gotify=Gotify(endpoint="https://example.com/message?token=TOKEN", priority=0, events=[]),
+        # email=Email(host="smtp.example.com", port=587, sender="miner@example.com", recipients=["you@example.com"], events=[]),
+        # ntfy=Ntfy(topic="YOUR_NTFY_TOPIC", events=[]),
+        # apprise=Apprise(urls=["discord://WEBHOOK_ID/WEBHOOK_TOKEN"], events=[]),
     ),
     "streamer_settings": StreamerSettings(
         make_predictions=False,
@@ -88,6 +97,7 @@ MINER_CONFIG = {
         community_goals=False,
         gift_sub_thanks=False,
         gift_sub_message=None,
+        streak_only=False,
     ),
     "streamer_source_priority": [
         StreamerSource.STREAMERS,
@@ -136,6 +146,11 @@ MINE_CONFIG = {
     "wildcard_category_limit": 10,
     "wildcard_category_streamer_limit": 1,
     "wildcard_category_pin_active": True,
+    'streamers_enabled': True,
+    'followers_watch_streak': True,
+    'categories_enabled': True,
+    'watch_streak_max_minutes': 20,
+    'wildcard_quests': False,
 }
 
 ANALYTICS_CONFIG = {
@@ -145,6 +160,10 @@ ANALYTICS_CONFIG = {
     "days_ago": 360,
     "password": None,
     "log_poll_interval": 5,
+    'trust_proxy_auth': False,
+    'allowed_hosts': None,
+    'history_retention_days': 730,
+    'history_import_analytics': True,
 }
 
 ERANIO_CONFIG = {
@@ -155,4 +174,11 @@ ERANIO_CONFIG = {
     "stop_watch_when_drops_completed": False,
     "watch_streak_max_parallel": 2,
     "use_hermes": True,
+    "storage": "sqlite",
+    "show_logs": False,
+    "health_check": False,
+    "health_stale_hours": 2,
+    "hide_drops_for_guests": True,
+    "hide_channels_for_guests": True,
+    "hide_unfollowed_after_days": 14,
 }

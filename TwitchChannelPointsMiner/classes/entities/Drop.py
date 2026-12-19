@@ -1,9 +1,14 @@
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, cast
 
 from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.utils import percentage
+
+# The key under which each drop of a converted watch-earned reward campaign
+# (see RewardCampaign.py, which imports it from here) keeps what the Drop
+# campaign shape cannot carry about its reward group.
+REWARD_GROUP_KEY = "_reward_group"
 
 
 def parse_datetime(datetime_str):
@@ -72,6 +77,7 @@ class Drop(object):
         "start_at",
         "dt_match",
         "is_printable",
+        "reward_lane",
     ]
 
     def __init__(self, dict):
@@ -102,6 +108,14 @@ class Drop(object):
         self.end_at = parse_datetime(dict["endAt"])
         self.start_at = parse_datetime(dict["startAt"])
         self.dt_match = self.start_at < utc_now() < self.end_at
+        # The lane a quest drop is on (see RewardCampaign._drop_lane), None
+        # for a drop on none. Carried by the drop itself, so every campaign
+        # and view that holds it judges it by its lane (see
+        # Campaign.without_unselected_lanes), however the drop got there.
+        reward_group = dict.get(REWARD_GROUP_KEY)
+        lane = reward_group.get("lane") if isinstance(reward_group, Mapping) else None
+        # ("dict" is the argument here, hence Mapping.)
+        self.reward_lane = lane if isinstance(lane, Mapping) else None
 
     def __extract_item_art_url(self, benefit_edges):
         for edge in benefit_edges:
@@ -136,6 +150,13 @@ class Drop(object):
             self.is_claimed is False and self.drop_instance_id is not None
         )
 
+    def set_window(self, start_at, end_at):
+        """Take the dates a later record gives the drop. A reward campaign's
+        repeat keeps its drop ID when its window closes short of its minutes
+        and the next one opens."""
+        self.start_at, self.end_at = parse_datetime(start_at), parse_datetime(end_at)
+        self.dt_match = self.start_at < utc_now() < self.end_at
+
     def update_minutes(self, current_minutes):
         """Update watch progress without changing inventory-only claim state."""
         updated_percentage = percentage(current_minutes, self.minutes_required)
@@ -162,7 +183,10 @@ class Drop(object):
     def needs_subscription(self) -> bool:
         """Whether the drop still needs a subscription the account has not
         made; False when Twitch did not say it needs one."""
-        return bool(self.subs_required) and self.current_subs < self.subs_required
+        # bool() is True only for a non-zero int, never for None.
+        return bool(self.subs_required) and self.current_subs < cast(
+            int, self.subs_required
+        )
 
     def __repr__(self):
         return f"Drop(id={self.id}, name={self.name}, benefit={self.benefit}, minutes_required={self.minutes_required}, subs_required={self.subs_required}, has_preconditions_met={self.has_preconditions_met}, current_minutes_watched={self.current_minutes_watched}, percentage_progress={self.percentage_progress}%, drop_instance_id={self.drop_instance_id}, is_claimed={self.is_claimed})"

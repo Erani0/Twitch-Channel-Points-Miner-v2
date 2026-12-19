@@ -10,6 +10,14 @@
         watch_streak_max_parallel: 'Streaks gleichzeitig',
         watch_streak_min_offline_seconds: 'Offline-Zeit für neuen Stream (Sekunden)',
         streams_watched: 'Streams gleichzeitig',
+        health_check: 'Gesundheitsprüfung für externe Überwachung',
+        health_token: 'Token der Gesundheitsprüfung (besser als Umgebungsvariable)',
+        health_stale_hours: 'Keine Punkte seit (Stunden) gilt als veraltet',
+        show_logs: 'Logs im Dashboard anzeigen (nur angemeldet)',
+        hide_drops_for_guests: 'Drops für Gäste ausblenden',
+        hide_channels_for_guests: 'Aktuell geschaute Kanäle für Gäste ausblenden',
+        storage: 'Statistik speichern (sqlite, json, both)',
+        hide_unfollowed_after_days: 'Entfolgte Kanäle ausblenden nach (Tagen)',
         priority: 'Reihenfolge der Auswahl',
         save: 'Log in Datei speichern', less: 'Kurze Ausgabe', console_username: 'Konto im Log zeigen',
         emoji: 'Symbole im Log', colored: 'Farbige Ausgabe', auto_clear: 'Alte Logs löschen',
@@ -516,13 +524,39 @@
         ], 'Nach einem Neustart aktiv. Ohne gespeicherte Anmeldung nicht einschalten.');
     }
 
+    function databaseSection() {
+        var box = el('div', { class: 'settings-note', text: 'Wird geladen ...' });
+        function mb(bytes) { return (bytes / 1048576).toFixed(1) + ' MB'; }
+        function show(info) {
+            box.textContent = '';
+            if (!info.active) { box.textContent = 'Die Datenbank ist nicht aktiv (Modus ' + info.mode + ').'; return; }
+            [
+                'Dateigröße: ' + mb(info.file_bytes),
+                'Kanäle: ' + info.channels + ', Punkte-Einträge: ' + info.points_entries + ', Streak-Einträge: ' + info.streak_entries,
+                'Archiv: ' + info.archive_rows + ' Einträge, alte Dateien gepackt: ' + mb(info.archive_files_bytes),
+                'Letzte Sicherung: ' + (info.last_export_day || 'noch keine'),
+                'Letzte Pflege: ' + (info.last_maintenance ? new Date(parseFloat(info.last_maintenance) * 1000).toLocaleString() + ' (' + (info.last_maintenance_result || '') + ')' : 'noch keine'),
+                'Import: ' + (info.import_complete ? 'abgeschlossen' : (info.import.running ? 'läuft (' + info.import.done + ' von ' + info.import.total + ')' : 'ausstehend'))
+            ].forEach(function (line) { box.appendChild(el('div', { text: line })); });
+        }
+        api('GET', '/settings/api/database').then(show).catch(function (error) { box.textContent = error.message; });
+        return section('Datenbank', 'live', [
+            box,
+            el('div', { class: 'settings-actions' }, [el('button', {
+                class: 'button', type: 'button', text: 'Jetzt pflegen (verkleinern und prüfen)', onclick: function () {
+                    api('POST', '/settings/api/database', {}).then(function (data) { toast(data.result.reason, !data.result.done); show(data.info); }).catch(function (error) { toast(error.message, true); });
+                }
+            })])
+        ], 'Die Pflege läuft einmal im Monat von selbst. Punkte bleiben vollständig erhalten.');
+    }
+
     function sourceBar() {
         var items = [
             el('div', { class: 'settings-section-title' }, [
                 el('span', { text: 'Wo die Werte stehen' }),
                 el('span', { class: 'settings-badge is-source', text: 'Quelle: ' + view.source })
             ]),
-            el('p', { class: 'settings-note', text: 'Die Werte stehen in ' + view.config_path + '. Ziel und Anschluss des Dashboards sowie das Passwort der Einstellungsseite stehen immer in der Startdatei.' }),
+            el('p', { class: 'settings-note', text: 'Die Werte stehen in ' + view.config_path + '. Ziel und Anschluss des Dashboards sowie das Passwort der Einstellungsseite (CONFIG_PASSWORD) werden im Panel gesetzt.' }),
             el('p', { class: 'settings-note', text: 'Sofort aktiv: ' + view.live.join(', ') + '. Alles andere gilt nach dem nächsten Neustart des Miners.' })
         ];
         if (view.readonly_reason) { items.push(el('p', { class: 'settings-warning', text: view.readonly_reason })); }
@@ -802,7 +836,7 @@
         if (name === 'bets') { return betSection(settings, spec); }
         if (name === 'notifications') { return [notificationSection(settings)]; }
         if (name === 'logging') { return loggingSection(settings, spec); }
-        if (name === 'account') { return [androidSection(settings)]; }
+        if (name === 'account') { return [androidSection(settings), databaseSection()]; }
         return [];
     }
 

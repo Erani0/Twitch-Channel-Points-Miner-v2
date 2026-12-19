@@ -37,6 +37,12 @@ from TwitchChannelPointsMiner.classes.gql.data.response.PlaybackAccessToken impo
 from TwitchChannelPointsMiner.classes.gql.data.response.Predictions import (
     MakePredictionResponse,
 )
+from TwitchChannelPointsMiner.classes.gql.data.response.RewardList import (
+    RewardListResponse,
+)
+from TwitchChannelPointsMiner.classes.gql.data.response.StreamLiveStatus import (
+    StreamLiveStatusResponse,
+)
 from TwitchChannelPointsMiner.classes.gql.data.response.VideoPlayerStreamInfoOverlayChannel import (
     VideoPlayerStreamInfoOverlayChannelResponse,
 )
@@ -174,6 +180,11 @@ DROP_SESSION_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
 # A failed ban check leaves the channel's state unknown and is retried a few
 # minutes later, so it doesn't hold up the minute watcher with retries.
 CHANNEL_BAN_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
+
+# The watch-streak milestone check runs on the minute watcher and is optional:
+# a failed check leaves the streak pending and is retried a few minutes later,
+# so it doesn't hold up minute-watched events with retries.
+WATCH_STREAK_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
 # Twitch rejects a whole batch of more than 35 operations
 # (BATCH_LIMIT_EXCEEDED); stay below that.
 CHANNEL_BAN_BATCH_SIZE = 30
@@ -216,6 +227,10 @@ class GQL:
         """Callback invoked when Twitch rejects the current authorization token."""
         self.raw_query_operations: set[str] = set()
         """Operations whose persisted query hash Twitch rejected; later requests send their raw query text."""
+        self.claims_cancelled: Callable[[], bool] | None = None
+        """Returns True once drop claims must stop (the miner is stopping): a failed claim is then not retried."""
+        self.claims_wait: Callable[[float], object] | None = None
+        """Waits between attempts of a drop claim, returning early once claims must stop."""
 
     @staticmethod
     def __default_post_request(url: str, json: dict | list, headers: dict[str, str]):
@@ -237,7 +252,10 @@ class GQL:
         return content
 
     def __post_gql_request(
-        self, request_json: dict | list, parse: Callable[[Any], T]
+        self,
+        request_json: dict | list,
+        parse: Callable[[Any], T],
+        before_send: Callable[[], object] | None = None,
     ) -> T | list[T]:
         operation_names = self.__operation_names(request_json)
         raw_request = None
@@ -246,6 +264,8 @@ class GQL:
         ):
             # Twitch already rejected these persisted hashes: send the raw query first
             raw_request = self.__to_raw_request(request_json)
+        if before_send is not None:
+            before_send()
         response_json = self.__post_json(
             request_json if raw_request is None else raw_request
         )
@@ -266,6 +286,10 @@ class GQL:
                     extra={"emoji": ":warning:"},
                 )
                 self.raw_query_operations.update(operation_names)
+                if before_send is not None:
+                    # The rejected request never ran: the answer comes from
+                    # this resend.
+                    before_send()
                 response_json = self.__post_json(raw_request)
         return self.__parse_response(request_json, response_json, parse)
 
@@ -340,7 +364,10 @@ class GQL:
 
         def convert(operation: Any) -> dict | None:
             query = (
-                GQLOperations.raw_queries.get(operation.get("operationName"))
+                # A missing or non-string name just finds no raw query.
+                GQLOperations.raw_queries.get(
+                    operation.get("operationName")  # type: ignore[arg-type]
+                )
                 if isinstance(operation, dict)
                 else None
             )
@@ -394,6 +421,9 @@ class GQL:
         request_json: dict,
         parse: Callable[[Any], T],
         attempt_strategy: AttemptStrategy | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        wait: Callable[[float], object] | None = None,
+        before_send: Callable[[], object] | None = None,
     ) -> T:
         """
         Posts the given GQL request. Handles automatic retries according to the `retry_strategy`.
@@ -401,14 +431,25 @@ class GQL:
         :param request_json: The data to send.
         :param parse: The function to use to parse the data.
         :param attempt_strategy: Overrides the shared strategy for this call only.
+        :param should_stop: Checked before each retry; True makes no further attempt.
+        :param wait: Waits between attempts in place of `time.sleep` (one a stop interrupts).
+        :param before_send: Called right before each request is sent, retries and the
+            raw-query resend included, so a caller can note when the answer it gets was
+            asked for.
         :return: The parsed response, either a single object or a list if the request was a list.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
+        stop: dict[str, Any] = (
+            {} if should_stop is None else {"should_stop": should_stop}
+        )
+        if wait is not None:
+            stop["wait"] = wait
         result = (attempt_strategy or self.attempt_strategy).make_attempts(
-            lambda: self.__post_gql_request(request_json, parse),
+            lambda: self.__post_gql_request(request_json, parse, before_send),
             validate_response,
             is_recoverable_error,
             error_context,
+            **stop,
         )
         return self.__handle_result(result, operation_name)
 
@@ -504,6 +545,41 @@ class GQL:
             GQLOperations.VideoPlayerStreamInfoOverlayChannel["operationName"],
             json_data,
             self.parser.parse_video_player_stream_info_overlay_channel_data,
+        )
+
+    def get_stream_live_status(self, channel_id: str) -> StreamLiveStatusResponse:
+        """
+        Gets the live status and broadcast creation time for the given channel.
+        :param channel_id: The numeric channel id.
+        :return: The live stream status.
+        :raises RetryError: If one or more errors occurred while attempting the request.
+        """
+        json_data = copy.deepcopy(GQLOperations.WithIsStreamLiveQuery)
+        json_data["variables"] = {"id": channel_id}
+        return self.post_gql_request_single(
+            GQLOperations.WithIsStreamLiveQuery["operationName"],
+            json_data,
+            self.parser.parse_stream_live_status_response,
+            attempt_strategy=WATCH_STREAK_ATTEMPT_STRATEGY,
+        )
+
+    def get_reward_list(self, channel_id: str) -> RewardListResponse:
+        """
+        Gets the viewer's rewards for the given channel, including watch streaks.
+        :param channel_id: The numeric channel id.
+        :return: The reward list response.
+        :raises RetryError: If one or more errors occurred while attempting the request.
+        """
+        json_data = copy.deepcopy(GQLOperations.RewardList)
+        json_data["variables"] = {
+            "channelID": channel_id,
+            "shouldIncludeAllSuspendedStreaks": False,
+        }
+        return self.post_gql_request_single(
+            GQLOperations.RewardList["operationName"],
+            json_data,
+            self.parser.parse_reward_list_response,
+            attempt_strategy=WATCH_STREAK_ATTEMPT_STRATEGY,
         )
 
     def get_id_from_login(self, streamer_username: str) -> GetIdFromLoginResponse:
@@ -702,12 +778,13 @@ class GQL:
         )
 
     def get_channel_drop_campaigns_progress(
-        self, channel_id: str
+        self, channel_id: str, before_send: Callable[[], object] | None = None
     ) -> DropsHighlightServiceAvailableDropsResponse:
         """
         Gets the drop campaigns of a channel from DropChannelCampaignsProgress,
         the first source of a channel's campaigns; get_available_drops is the fallback.
         :param channel_id: The id of the channel to check.
+        :param before_send: Called right before each send (see post_gql_request_single).
         :return: The response.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
@@ -717,7 +794,61 @@ class GQL:
             GQLOperations.DropChannelCampaignsProgress["operationName"],
             json_data,
             self.parser.parse_drop_channel_campaigns_progress,
+            before_send=before_send,
         )
+
+    def get_reward_track_selections(self, tracks: list[str]) -> dict[str, str]:
+        """
+        Reads which lane the account selected on each quest track, with the
+        hand-written RewardTrackSelections query. Only reads: the miner never
+        changes the account's selection.
+        :param tracks: The track IDs, as reward groups name them.
+        :return: {track: lane} for the tracks asked for that Twitch listed.
+            A track asked for that a good answer leaves out has no lane
+            selected. Entries for tracks not asked for are ignored.
+        :raises RetryError: If the request failed.
+        :raises InvalidJsonShapeException: If the answer carries errors, has
+            no trackSelections list, or an entry isn't an object with a
+            non-empty track and lane, or names a track twice with two lanes.
+            Any of these makes the whole answer unknown, not "no lane".
+        """
+        json_data = copy.deepcopy(GQLOperations.RewardTrackSelections)
+        json_data["variables"] = {"tracks": list(tracks)}
+        response = self.post_gql_request_raw(
+            GQLOperations.RewardTrackSelections["operationName"], json_data
+        )
+        if response.get("errors"):
+            # Partial data can leave out a track that has a selection.
+            raise InvalidJsonShapeException(
+                ["errors"], f"the answer carries errors: {response['errors']}"
+            )
+        data = response.get("data")
+        entries = data.get("trackSelections") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            raise InvalidJsonShapeException(
+                ["trackSelections", "data"], "list expected"
+            )
+        asked = set(tracks)
+        lanes: dict[str, str] = {}
+        for index, entry in enumerate(entries):
+            track = entry.get("track") if isinstance(entry, dict) else None
+            lane = entry.get("lane") if isinstance(entry, dict) else None
+            if not isinstance(track, str) or not track:
+                raise InvalidJsonShapeException(
+                    [index, "trackSelections", "data"], "entry without a track"
+                )
+            if not isinstance(lane, str) or not lane:
+                raise InvalidJsonShapeException(
+                    [index, "trackSelections", "data"], "entry without a lane"
+                )
+            if track not in asked:
+                continue
+            if lanes.setdefault(track, lane) != lane:
+                raise InvalidJsonShapeException(
+                    [index, "trackSelections", "data"],
+                    f"track {track} is named with two lanes",
+                )
+        return lanes
 
     def get_drop_current_session(self, channel_id: str) -> DropCurrentSessionResponse:
         """Get the account's current drop progress for a watched channel.
@@ -814,12 +945,37 @@ class GQL:
         :return: The response.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
+        return self.__claim_drop_rewards(
+            drop_instance_id, self.parser.parse_drop_page_claim_drop_rewards
+        )
+
+    def claim_reward_group_rewards(
+        self, drop_instance_id: str
+    ) -> DropsPageClaimDropsResponse:
+        """
+        Claims the rewards of a reward group (quest) with the given claim id.
+        The same request as claim_drop_rewards, but an answer whose
+        claimDropRewards payload has no status is returned (status None,
+        claim_present True) instead of failing as malformed.
+        :param drop_instance_id: The claim id of the reward group.
+        :return: The response.
+        :raises RetryError: If one or more errors occurred while attempting the request.
+        """
+        return self.__claim_drop_rewards(
+            drop_instance_id, self.parser.parse_reward_group_claim_drop_rewards
+        )
+
+    def __claim_drop_rewards(self, drop_instance_id: str, parse):
         json_data = copy.deepcopy(GQLOperations.DropsPage_ClaimDropRewards)
         json_data["variables"] = {"input": {"dropInstanceID": drop_instance_id}}
         return self.post_gql_request_single(
             GQLOperations.DropsPage_ClaimDropRewards["operationName"],
             json_data,
-            self.parser.parse_drop_page_claim_drop_rewards,
+            parse,
+            # A claim that failed is not sent again once the miner stops.
+            should_stop=getattr(self, "claims_cancelled", None),
+            # A stop also ends the wait before a retry.
+            wait=getattr(self, "claims_wait", None),
         )
 
     def get_user_points_contribution(

@@ -1,16 +1,24 @@
 import logging
 import os
+import sys
 from pathlib import Path
 
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.Settings import FollowersOrder, Priority, Settings
 from TwitchChannelPointsMiner.eranio import (
+    analytics_hooks,
+    analytics_store,
     android,
     config_file,
     drops,
     export,
+    follows,
+    guest,
+    health,
+    health,
     quests,
     settings_page,
+    startcheck,
     streak,
     streak_history,
 )
@@ -109,6 +117,13 @@ class TwitchChannelPointsMiner(BaseMiner):
         )
         use_hermes = block.get("use_hermes", use_hermes)
         priority = block.get("priority", priority)
+        if not isinstance(username, str) or username.strip() in (
+            "",
+            startcheck.PLACEHOLDER_USERNAME,
+        ):
+            username, failure = startcheck.resolve_username(username)
+            if failure is not None:
+                raise RuntimeError(failure)
         self.config_password = None
         self.watch_only_drops = bool(watch_only_drops)
         self.stop_watch_when_drops_completed = bool(stop_watch_when_drops_completed)
@@ -136,14 +151,16 @@ class TwitchChannelPointsMiner(BaseMiner):
         from TwitchChannelPointsMiner.eranio import quiet
 
         quiet.install()
-        super().__init__(
-            username,
-            claim_drops_startup=claim_drops_startup,
-            enable_analytics=enable_analytics,
-            disable_ssl_cert_verification=disable_ssl_cert_verification,
-            disable_at_in_nickname=disable_at_in_nickname,
-            **options,
-        )
+        analytics_hooks.install()
+        with analytics_hooks.migration_replaced(BaseMiner):
+            super().__init__(
+                username,
+                claim_drops_startup=claim_drops_startup,
+                enable_analytics=enable_analytics,
+                disable_ssl_cert_verification=disable_ssl_cert_verification,
+                disable_at_in_nickname=disable_at_in_nickname,
+                **options,
+            )
 
         android.configure(username, options.get("android_login") is True)
         if use_hermes:
@@ -183,10 +200,21 @@ class TwitchChannelPointsMiner(BaseMiner):
         password: str = None,
         log_poll_interval: int = 5,
         config_password: str = None,
+        trust_proxy_auth: bool = False,
+        allowed_hosts: list = None,
+        history_retention_days: int = 730,
+        history_import_analytics: bool = True,
     ):
         host, port, config_password = config_file.dashboard_overrides(
             host, port, config_password
         )
+        if startcheck.running_in_panel() and not os.environ.get("ERANIO_LEGACY_RUN"):
+            problem = startcheck.password_problem(
+                startcheck.effective_password(config_password)
+            )
+            if problem is not None:
+                print(problem, file=sys.stderr, flush=True)
+                raise SystemExit(1)
         if not Settings.enable_analytics:
             return super().analytics(
                 host=host,
@@ -195,8 +223,24 @@ class TwitchChannelPointsMiner(BaseMiner):
                 days_ago=days_ago,
                 password=None,
                 log_poll_interval=log_poll_interval,
+                trust_proxy_auth=trust_proxy_auth,
+                allowed_hosts=allowed_hosts,
+                history_retention_days=history_retention_days,
+                history_import_analytics=history_import_analytics,
             )
         from TwitchChannelPointsMiner.classes.AnalyticsServer import AnalyticsServer
+
+        try:
+            from TwitchChannelPointsMiner.history import start_history
+
+            start_history(
+                retention_days=history_retention_days,
+                import_analytics=history_import_analytics,
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Unable to start the optional History tab", exc_info=True
+            )
 
         http_server = AnalyticsServer(
             host="127.0.0.1",
@@ -207,6 +251,9 @@ class TwitchChannelPointsMiner(BaseMiner):
             password=None,
             log_poll_interval=log_poll_interval,
             logs_file=self.logs_file,
+            trust_proxy_auth=trust_proxy_auth,
+            allowed_hosts=allowed_hosts,
+            on_restart=lambda: self.twitch.restart_requested.set(),
         )
         http_server.host = host
         http_server.daemon = True
@@ -216,6 +263,9 @@ class TwitchChannelPointsMiner(BaseMiner):
             settings_page.install(
                 http_server.app, http_server, config_password, self.settings_info
             )
+            guest.configure(config_password)
+            guest.install(http_server.app)
+        health.install(http_server.app)
         http_server.start()
 
     def settings_info(self):
@@ -263,8 +313,10 @@ class TwitchChannelPointsMiner(BaseMiner):
         if stop_watch_when_drops_completed is not None:
             self.stop_watch_when_drops_completed = bool(stop_watch_when_drops_completed)
         android.offer()
-        streak_history.start(self)
         export.STATE.follow_order = followers_order
+        follows.start(self)
+        health.start(self)
+        streak_history.start(self)
         export.start(self)
         try:
             return super().mine(
@@ -277,3 +329,4 @@ class TwitchChannelPointsMiner(BaseMiner):
             )
         finally:
             export.finish(self)
+            analytics_store.shutdown()

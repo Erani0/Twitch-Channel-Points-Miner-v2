@@ -143,6 +143,14 @@ ERANIO_KEYS = (
     "watch_only_drops",
     "stop_watch_when_drops_completed",
     "use_hermes",
+    "storage",
+    "show_logs",
+    "health_check",
+    "health_token",
+    "health_stale_hours",
+    "hide_drops_for_guests",
+    "hide_channels_for_guests",
+    "hide_unfollowed_after_days",
 )
 BLOCK_NAME = "ERANIO_CONFIG"
 NL = chr(10)

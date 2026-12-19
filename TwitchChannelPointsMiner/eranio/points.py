@@ -6,6 +6,8 @@ import time
 
 import requests
 
+from TwitchChannelPointsMiner.eranio import analytics_store
+
 logger = logging.getLogger(__name__)
 
 GQL_URL = "https://gql.twitch.tv/gql"
@@ -49,12 +51,10 @@ def cache_path():
 def _load_locked(now):
     STATE.loaded = True
     path = cache_path()
-    if not path:
+    if not path and not analytics_store.uses_db():
         return
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+    data = analytics_store.read_doc("points_check", path, None)
+    if data is None:
         return
     channels = data.get("kanaele") if isinstance(data, dict) else None
     for login, entry in (channels if isinstance(channels, dict) else {}).items():
@@ -74,7 +74,7 @@ def _load_locked(now):
 
 def _save_locked(now):
     path = cache_path()
-    if not path:
+    if not path and not analytics_store.uses_db():
         return
     channels = {
         login: {"punkte": STATE.enabled[login], "geprueft": checked}
@@ -82,10 +82,9 @@ def _save_locked(now):
         if now - checked < KNOWN_SECONDS and login in STATE.enabled
     }
     try:
-        temporary = path + ".tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump({"version": 1, "kanaele": channels}, handle)
-        os.replace(temporary, path)
+        analytics_store.write_doc(
+            "points_check", path, {"version": 1, "kanaele": channels}
+        )
     except OSError:
         logger.debug("Kanalpunkte-Prüfung konnte nicht gespeichert werden.")
 

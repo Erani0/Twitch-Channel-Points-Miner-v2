@@ -17,7 +17,6 @@
 <body>
     <div class="container settings-page">
         <header class="settings-head">
-            <a href="/" class="header-banner"><img width="260" src="{{url_for('static', filename='banner.png')}}" alt="banner"></a>
             <div class="settings-head-actions">
                 <label class="hud-checkbox"><input type="checkbox" id="dark-mode" checked><span>Dunkles Design</span></label>
                 <a class="button is-small" href="/"><span class="icon is-small"><i class="fas fa-chart-area"></i></span><span>Dashboard</span></a>
@@ -27,7 +26,7 @@
 
         <section class="box settings-login" id="login-box" style="display: none;">
             <div class="settings-title">Einstellungen</div>
-            <p class="settings-note">Bitte das Passwort eingeben, das in der Startdatei hinterlegt ist.</p>
+            <p class="settings-note">Bitte das Passwort eingeben, das im Panel als Variable CONFIG_PASSWORD gesetzt ist.</p>
             <p class="settings-warning"><i class="fas fa-exclamation-triangle"></i> Diese Verbindung ist unverschlüsselt (http). Das Passwort wird im Klartext übertragen. Nur in vertrauenswürdigen Netzen verwenden.</p>
             <form id="login-form" class="settings-inline">
                 <input class="input" type="password" id="login-password" autocomplete="current-password" placeholder="Passwort" required>

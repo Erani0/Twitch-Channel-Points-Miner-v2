@@ -137,7 +137,11 @@ def install(app, server, password, miner_info=None):
         return request.remote_addr or "unbekannt"
 
     def authenticated():
-        return auth.valid(request.cookies.get(COOKIE_NAME))
+        from TwitchChannelPointsMiner.eranio import guest
+
+        return auth.valid(request.cookies.get(COOKIE_NAME)) or guest.cookie_valid(
+            request.cookies.get(guest.COOKIE_NAME)
+        )
 
     def require():
         if not authenticated():
@@ -288,6 +292,24 @@ def install(app, server, password, miner_info=None):
                 {"error": "Die Drop-Reihenfolge konnte nicht gespeichert werden."}, 500
             )
 
+    def database_view():
+        denied = require()
+        if denied:
+            return denied
+        from TwitchChannelPointsMiner.eranio import analytics_store
+
+        if request.method == "POST":
+            return json_response(
+                {"result": analytics_store.vacuum_now(), "info": analytics_store.db_info()}
+            )
+        return json_response(analytics_store.db_info())
+
+    app.add_url_rule(
+        "/settings/api/database",
+        "eranio_settings_database",
+        database_view,
+        methods=["GET", "POST"],
+    )
     app.add_url_rule(
         "/settings/api/drops",
         "eranio_settings_drops",

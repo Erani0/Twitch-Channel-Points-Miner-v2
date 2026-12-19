@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copy this template to config/config.py and review each setting before use.
 
-CONFIG_VERSION = 12
+CONFIG_VERSION = 15
 
 import logging
 from colorama import Fore
@@ -53,6 +53,7 @@ MINER_CONFIG = {
     "update_check_interval_hours": 24,  # Whole hours from 3 upward; use float("inf") to check only at startup
     "streams_watched": 2,  # Watch 1 stream to reduce concurrent sessions (which may help Twitch Turbo users avoid ads), or 2 for the default maximum
     "android_login": False,  # Log in as Twitch's Android app to get full Drops campaign data; see docs/settings.md#android-login
+    # Order only: which source wins a watch slot first. Each source is turned on or off with its own MINE_CONFIG setting (streamers_enabled, followers, categories_enabled, auto_mine_badge_drops, wildcard_categories). [] means this default order.
     "streamer_source_priority": [
         StreamerSource.STREAMERS,
         StreamerSource.FOLLOWERS,
@@ -185,6 +186,7 @@ MINER_CONFIG = {
         claim_drops=True,  # We can't filter rewards base on stream. Set to False for skip viewing counter increase and you will never obtain a drop reward from this script. Issue #21
         claim_moments=True,  # If set to True, https://help.twitch.tv/s/article/moments will be claimed when available
         watch_streak=True,  # If a streamer go online change the priority of streamers array and catch the watch screak. Issue #11
+        streak_only=False,  # Watch the channel only for its watch streak: at most ~10 minutes per broadcast (set an int to override the window), then leave it until the streak is claimed - no watch-time points are farmed there
         favorite=False,  # Prioritize this streamer when Priority.FAVORITE is configured
         points_limit=None,  # Stop watching after reaching this balance; pending watch streaks still take priority
         community_goals=False,  # If True, contributes the max channel points per stream to the streamers' community challenge goals
@@ -284,6 +286,7 @@ STREAMERS = [
             make_predictions=False,
             follow_raid=True,
             watch_streak=True,
+            streak_only=True,  # Farm this channel's watch streak only, leave it for everyone else
         ),
     ),
     Streamer(
@@ -315,8 +318,11 @@ STREAMERS = [
 ]
 
 MINE_CONFIG = {
-    "followers": False,
+    "streamers_enabled": True,  # Mine the channels in STREAMERS. False keeps the list but stops mining it (applied on config reload)
+    "followers": False,  # Mine the channels you follow
     "followers_order": FollowersOrder.ASC,
+    "followers_watch_streak": True,  # Catch watch streaks on followed channels that aren't in STREAMERS
+    "categories_enabled": True,  # Mine the categories below. False keeps the list but stops mining it (applied on config reload)
     "categories": [
         "rust",
         "gray-zone-warfare",
@@ -345,6 +351,7 @@ MINE_CONFIG = {
     "drop_progress_stall_minutes": 10,
     "drop_pick_stickiness_minutes": 15,
     "watch_status_interval_minutes": 15,  # Repeat an unchanged "Watching for points" line after this many minutes; 0 logs it only when it changes
+    "watch_streak_max_minutes": 20,  # Stop prioritizing a pending watch streak that Twitch hasn't confirmed after this many minutes in a watch slot per broadcast (11-60)
     "category_drops_override_streamers": False,  # Twitch counts Drops progress on only one channel at a time, so only one Drops stream is watched, chosen by streamer_source_priority. When True, a configured/followed streamer's Drops for a game NOT in 'categories' rank below category, wildcard, and badge Drops streams even if STREAMERS/FOLLOWERS rank higher.
     "drop_badge_catalog": True,
     "drop_badge_refresh_interval_hours": 1,
@@ -354,6 +361,7 @@ MINE_CONFIG = {
     "wildcard_category_limit": 10,  # Cap on distinct wildcard categories added per refresh cycle. With pinning on (below), already-tracked wildcard categories don't count against this cap, so the effective tracked total can exceed it -- that's expected, not a bug.
     "wildcard_category_streamer_limit": 1,  # Streamers pulled per wildcard category (kept small: this is best-effort filler, not a curated list).
     "wildcard_category_pin_active": True,  # Keep an already-tracked wildcard category even if it falls out of the top wildcard_category_limit on a re-sort, as long as its campaign is still active. Prevents needless streamer churn between refresh cycles.
+    "wildcard_quests": False,  # With wildcard_categories off: once the 'categories' pass leaves capacity idle, look for channels only in the categories of quests (reward campaigns earned by watching) outside 'categories', as wildcard channels with the wildcard limits above. Needs category_drops_enabled. Changes nothing while wildcard_categories is True.
 }
 
 # Leave disabled unless MINER_CONFIG['enable_analytics'] is also set to True.
@@ -365,5 +373,9 @@ ANALYTICS_CONFIG = None
 #     'refresh': 5,                             # Chart refresh interval in minutes
 #     'days_ago': 7,                            # Initial chart history range
 #     'password': None,                         # Required when binding to a non-loopback host
+#     'trust_proxy_auth': False,                # Set True only when an authenticating reverse proxy (Authelia, Traefik, oauth2-proxy, ...) is the only way to reach this port: disables Basic auth and enables the Config tab without a password
+#     'allowed_hosts': None,                    # Extra Host header names accepted by the loopback DNS-rebinding guard, e.g. ['miner.example.com']; required for a 127.0.0.1 bind behind a reverse proxy that preserves Host
 #     'log_poll_interval': 5,                   # Log viewer polling interval in seconds (1-180)
+#     'history_retention_days': 730,            # Keep raw History rows this long; 0 keeps them forever (daily totals are always kept)
+#     'history_import_analytics': True,         # Import the points and predictions in the analytics data from before History existed, once; when False, the Config tab's History box has a button for it
 # }

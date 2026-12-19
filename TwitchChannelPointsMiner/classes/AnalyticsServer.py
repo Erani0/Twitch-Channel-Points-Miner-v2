@@ -1,19 +1,28 @@
 import errno
+import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from datetime import datetime
 from pathlib import Path
-from threading import Lock, Thread
-from urllib.parse import urlsplit
+from threading import Lock, Thread, Timer
+from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
 
 from flask import Flask, Response, cli, g, render_template, request
 
-from TwitchChannelPointsMiner import __version__
-from TwitchChannelPointsMiner.classes.Settings import ANALYTICS_FILE_MUTEX, Settings
+from TwitchChannelPointsMiner import __version__, config_requests
+from TwitchChannelPointsMiner.classes.NotificationError import SendResult
+from TwitchChannelPointsMiner.classes.Settings import (
+    ANALYTICS_FILE_MUTEX,
+    DROPS_FILE_MUTEX,
+    Settings,
+)
 from TwitchChannelPointsMiner.config_editor import (
+    CONFIG_FILE_MUTEX,
     NOTIFICATION_SCHEMAS,
     ConfigEditError,
     read_managed_web_config,
@@ -27,6 +36,13 @@ logger = logging.getLogger(__name__)
 MAX_LOG_TAIL_BYTES = 1024 * 1024
 UPDATE_DISMISSAL_COOKIE = "tcpm_update_dismissed_version"
 RESPONSE_CACHE_TTL_SECONDS = 10.0
+# Grace for the restart response to flush to the client before the restart
+# event wakes the main loop: the restart execs the process once it lands, and
+# a connection reset on the request that triggered it would look like a failure.
+RESTART_REQUEST_DELAY_SECONDS = 0.5
+# Response header naming this server process. It changes when the miner
+# restarts, which is how the dashboard tells the new process from the old one.
+MINER_INSTANCE_HEADER = "X-Miner-Instance"
 
 # Extensions the static-file route serves without authentication (see
 # require_authentication() below) - the assets folder this route reads from
@@ -157,10 +173,117 @@ def _secret_matches(supplied, expected):
     )
 
 
+_IPV4_NUMBERS_RE = re.compile(r"(0x[0-9a-f]*|\d+)(\.(0x[0-9a-f]*|\d+)){0,3}\.?")
+_HOSTNAME_RE = re.compile(r"[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?\.?")
+
+
+def _parse_ipv4_numbers(hostname):
+    """Dotted IPv4 text for "192.168.257", "0300.0250.1.1" or "0x", else None.
+
+    The WHATWG URL rules browsers use: one to four numbers, each decimal,
+    0-prefixed octal or 0x hexadecimal ("0x" alone is 0), with the last number
+    filling the remaining bytes, and one trailing dot dropped.
+    """
+    parts = hostname.split(".")
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    if len(parts) > 4:
+        return None
+    numbers = []
+    for part in parts:
+        try:
+            if part[:2] in ("0x", "0X"):
+                numbers.append(int(part[2:] or "0", 16))
+            elif len(part) > 1 and part[0] == "0":
+                numbers.append(int(part, 8))
+            else:
+                numbers.append(int(part, 10))
+        except ValueError:
+            return None
+    if any(number > 255 for number in numbers[:-1]):
+        return None
+    if numbers[-1] >= 256 ** (5 - len(numbers)):
+        return None
+    value = numbers[-1]
+    for position, number in enumerate(numbers[:-1]):
+        value += number << (8 * (3 - position))
+    return str(ipaddress.IPv4Address(value))
+
+
+def _canonical_hostname(hostname):
+    """Lowercase host in one spelling: IP addresses compressed, names as IDNA.
+
+    Applied to both the configured entries and the request's Host header, so
+    "2001:db8:0:0:0:0:0:1" matches "[2001:db8::1]" and "münchen.example.com"
+    matches the "xn--mnchen-3ya.example.com" that HTTP clients send.
+    """
+    hostname = (hostname or "").lower()
+    if not hostname:
+        return ""
+    if not hostname.isascii():
+        try:
+            import idna
+
+            # UTS 46 mapping and Punycode as browsers do it (non-transitional,
+            # so "ß" stays), not the stdlib "idna" codec, which folds it
+            # into "ss" and would allow a different domain.
+            hostname = idna.encode(hostname, uts46=True, transitional=False).decode(
+                "ascii"
+            )
+        except (ImportError, UnicodeError):
+            # idna.IDNAError is a UnicodeError. Without the package (requests
+            # depends on it, so it is normally there) or for a name it
+            # refuses, give up: an approximate mapping could admit a
+            # different domain than the one configured.
+            return ""
+    try:
+        return str(ipaddress.ip_address(hostname))
+    except ValueError:
+        pass
+    if _IPV4_NUMBERS_RE.fullmatch(hostname):
+        # Browsers read "192.168.257" or "0300.0250.1.1" as an IPv4 address.
+        return _parse_ipv4_numbers(hostname) or hostname
+    return hostname
+
+
 def _request_hostname(host_header):
     """Hostname from a Host header, lowercased, without port or IPv6 brackets."""
     try:
-        return (urlsplit(f"//{host_header}").hostname or "").lower()
+        return _canonical_hostname(urlsplit(f"//{host_header}").hostname)
+    except ValueError:
+        return ""
+
+
+def _allowed_hostname(entry):
+    """Host name for one ANALYTICS_CONFIG["allowed_hosts"] entry, or "".
+
+    Accepts what users paste besides a bare name: a port, a full URL such as
+    "https://miner.example.com/", and a bare IPv6 address.
+    """
+    entry = str(entry).strip()
+    if "://" in entry:
+        if "\\" in re.split(r"[/?#]", entry.split("://", 1)[1], maxsplit=1)[0]:
+            # Browsers read a backslash as a slash, urlsplit does not, so the
+            # two would disagree about which host the URL names.
+            return ""
+        try:
+            # Clients percent-decode the host of a URL.
+            hostname = _canonical_hostname(
+                unquote(urlsplit(entry).hostname or "", errors="strict")
+            )
+        except ValueError:
+            return ""
+    else:
+        try:
+            # A bare IPv6 address has colons that urlsplit would take for a port.
+            return str(ipaddress.ip_address(entry))
+        except ValueError:
+            hostname = _request_hostname(entry)
+    # Anything else is no host name: spaces, "%", "@" and the like.
+    if _HOSTNAME_RE.fullmatch(hostname):
+        return hostname
+    try:
+        return str(ipaddress.ip_address(hostname))
     except ValueError:
         return ""
 
@@ -446,9 +569,13 @@ def drops_by_category():
         )
 
     try:
-        with open(drops_file, "r", encoding="utf-8") as file:
-            data = json.load(file)
-    except (json.JSONDecodeError, OSError) as error:
+        # Read under the lock the miner replaces the file under (Windows
+        # can't replace a file that is open here); parsed after.
+        with DROPS_FILE_MUTEX:
+            with open(drops_file, "rb") as file:
+                raw = file.read()
+        data = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
         logger.error("Unable to read analytics Drops file '%s': %s", drops_file, error)
         return Response(
             json.dumps({"categories": {}, "drops": []}),
@@ -457,7 +584,7 @@ def drops_by_category():
         )
 
     drops = data.get("drops", [])
-    grouped = {}
+    grouped: dict[str, list[Any]] = {}
     for drop in drops:
         category = drop.get("category", "Unknown")
         if category not in grouped:
@@ -543,11 +670,23 @@ def read_dashboard_prefs():
     }
 
 
-def index(refresh=5, days_ago=7, log_poll_interval=5):
+def index(refresh=5, days_ago=7, log_poll_interval=5, miner_instance=None):
     assets_folder = get_assets_folder()
+    asset_files = (
+        "script.js",
+        "style.css",
+        "dark-theme.css",
+        "history.js",
+        "history.css",
+        "history_settings.js",
+        "source_settings.js",
+        "config_edits.js",
+        "streamer_settings.js",
+    )
     asset_version = max(
         os.path.getmtime(os.path.join(assets_folder, filename))
-        for filename in ("script.js", "style.css", "dark-theme.css")
+        for filename in asset_files
+        if os.path.isfile(os.path.join(assets_folder, filename))
     )
     latest_version = getattr(Settings, "latest_release_version", None)
     dismissed_version = request.cookies.get(UPDATE_DISMISSAL_COOKIE)
@@ -568,6 +707,7 @@ def index(refresh=5, days_ago=7, log_poll_interval=5):
         updateDismissalCookie=UPDATE_DISMISSAL_COOKIE,
         dashboardPrefs=read_dashboard_prefs(),
         buildCommit=os.environ.get(BUILD_COMMIT_ENV_VAR),
+        minerInstance=miner_instance,
     )
 
 
@@ -656,39 +796,185 @@ def delete_streamer_analytics(streamer):
             mimetype="application/json",
         )
 
-    with ANALYTICS_FILE_MUTEX:
+    path = os.path.join(Settings.analytics_path, filename)
+    removal = {}
+
+    def remove_file():
+        # Runs with ANALYTICS_FILE_MUTEX held.
         try:
-            os.remove(os.path.join(Settings.analytics_path, filename))
-        except FileNotFoundError:
-            return Response(
-                json.dumps({"error": f"Analytics data for '{streamer}' not found."}),
-                status=404,
-                mimetype="application/json",
-            )
+            os.remove(path)
         except OSError as error:
-            logger.error(f"Unable to delete analytics data in '{filename}': {error}")
+            removal["error"] = error
+
+    # The optional History tab keeps its own copy of the streamer's points,
+    # watch time and streams, so "delete analytics data" clears that too.
+    # History is cleared first; if that fails the file is kept, so the delete
+    # can be retried instead of reporting success with History left behind.
+    history_unavailable = Response(
+        json.dumps({"error": "Unable to delete streamer history. Try again shortly."}),
+        status=503,
+        mimetype="application/json",
+    )
+    # Declared here so the None fallback below type-checks.
+    delete_streamer_history: Callable[..., Any] | None
+    try:
+        from TwitchChannelPointsMiner.history import (
+            HistoryRefusedError,
+            delete_streamer_history,
+        )
+    except Exception:
+        logger.warning("Unable to load the optional History module", exc_info=True)
+        delete_streamer_history = None
+    if delete_streamer_history is None:
+        if os.path.isfile(os.path.join(Settings.analytics_path, "history.sqlite3")):
+            return history_unavailable
+        with ANALYTICS_FILE_MUTEX:
+            remove_file()
+    else:
+        try:
+            delete_streamer_history(
+                filename[: -len(".json")],
+                database_path=os.path.join(Settings.analytics_path, "history.sqlite3"),
+                remove_source=remove_file,
+            )
+        except HistoryRefusedError:
+            # Off for the run, which History has already warned about once.
             return Response(
-                json.dumps({"error": "Unable to delete streamer analytics data."}),
-                status=500,
+                json.dumps(
+                    {
+                        "error": "Unable to delete streamer history: its database "
+                        "was written by a newer version of the miner. Update "
+                        "the miner to delete this streamer."
+                    }
+                ),
+                status=503,
                 mimetype="application/json",
             )
+        except Exception:
+            logger.warning("Unable to delete optional streamer history", exc_info=True)
+            return history_unavailable
+
+    error = removal.get("error")
+    if isinstance(error, FileNotFoundError):
+        return Response(
+            json.dumps({"error": f"Analytics data for '{streamer}' not found."}),
+            status=404,
+            mimetype="application/json",
+        )
+    if error is not None:
+        logger.error(f"Unable to delete analytics data in '{filename}': {error}")
+        return Response(
+            json.dumps({"error": "Unable to delete streamer analytics data."}),
+            status=500,
+            mimetype="application/json",
+        )
 
     logger.info(f"Deleted analytics data in '{filename}'")
     response_cache.clear()
     return Response(status=204)
 
 
+def _config_request_refused(status):
+    """The 409 for a POST whose request id a reload cancelled, or that an
+    earlier POST already used (config_requests.py)."""
+    if status == config_requests.CANCELLED:
+        message = (
+            "The dashboard stopped waiting for this change, so it was not "
+            "applied. Try again."
+        )
+    else:
+        message = "This change was already sent once, so it was not applied again."
+    logger.warning("Refused a dashboard configuration request: %s", message)
+    return Response(
+        json.dumps({"error": message}), status=409, mimetype="application/json"
+    )
+
+
+def _read_web_config_for(config_file, request_id):
+    """config.py's settings, plus the outcome of the write with request_id.
+
+    The reload after a save that got no answer names that save's id. It waits
+    for the write without holding CONFIG_FILE_MUTEX, which the write needs.
+    Then, under the mutex, a write that still hasn't finished is cancelled
+    (the write checks for that under the mutex before applying), and
+    config.py is read in the same hold: an applied write is in what this
+    returns, and any other never will be.
+    """
+    registry = config_requests.CONFIG_REQUESTS
+    registry.wait(request_id, config_requests.OUTCOME_WAIT_SECONDS)
+    with CONFIG_FILE_MUTEX:
+        outcome = registry.settle(request_id)
+        data = read_managed_web_config(config_file)
+    data["request"] = outcome
+    return data
+
+
+def _update_web_config_for(config_file, payload, request_id):
+    """Applies a POST with a request id, recording its outcome before
+    CONFIG_FILE_MUTEX is released. Returns None when a reload cancelled it.
+
+    A write that fails is recorded as failed before the mutex is released
+    too: a reload whose wait ran out could otherwise take the mutex first and
+    cancel it, reporting "not received in time" for a write that failed.
+    """
+    registry = config_requests.CONFIG_REQUESTS
+    with CONFIG_FILE_MUTEX:
+        if registry.cancelled(request_id):
+            return None
+        try:
+            data = update_managed_web_config(config_file, payload)
+        except ConfigEditError as error:
+            registry.finish(request_id, config_requests.REFUSED, str(error))
+            raise
+        except Exception:
+            registry.finish(
+                request_id,
+                config_requests.FAILED,
+                "Unable to access configuration.",
+            )
+            raise
+        registry.finish(request_id, config_requests.APPLIED)
+        return data
+
+
 def web_config():
     config_file = Path(Settings.config_path) / "config.py"
-    payload = {}
+    # Set by the dashboard on each save, and on the reload after a save that
+    # got no answer. Requests without one (older dashboards) work as before.
+    if request.method == "GET":
+        request_id = request.args.get(config_requests.REQUEST_ID_PARAM)
+    else:
+        request_id = request.headers.get(config_requests.REQUEST_ID_HEADER)
+    if request_id is not None and not config_requests.valid_request_id(request_id):
+        return Response(
+            json.dumps({"error": "Invalid configuration request id."}),
+            status=400,
+            mimetype="application/json",
+        )
+    tracked = request.method == "POST" and request_id is not None
+    if tracked:
+        # Recorded before waiting for CONFIG_FILE_MUTEX, so a reload knows
+        # this write is on its way.
+        earlier = config_requests.CONFIG_REQUESTS.receive(request_id)
+        if earlier is not None:
+            return _config_request_refused(earlier)
+    payload: dict[str, Any] = {}
     try:
         if request.method == "GET":
-            data = read_managed_web_config(config_file)
+            if request_id is None:
+                data = read_managed_web_config(config_file)
+            else:
+                data = _read_web_config_for(config_file, request_id)
         else:
             payload = request.get_json(silent=True) or {}
             if "action" not in payload and {"kind", "value"} <= set(payload):
                 payload["action"] = "add"
-            data = update_managed_web_config(config_file, payload)
+            if request_id is None:
+                data = update_managed_web_config(config_file, payload)
+            else:
+                data = _update_web_config_for(config_file, payload, request_id)
+                if data is None:
+                    return _config_request_refused(config_requests.CANCELLED)
     except ConfigEditError as error:
         logger.warning("Unable to update configuration from dashboard: %s", error)
         return Response(
@@ -701,6 +987,15 @@ def web_config():
             status=500,
             mimetype="application/json",
         )
+    finally:
+        if tracked:
+            # Any write that didn't finish above failed. Does nothing to an id
+            # that already has its outcome.
+            config_requests.CONFIG_REQUESTS.finish(
+                request_id,
+                config_requests.FAILED,
+                "Unable to access configuration.",
+            )
     if request.method == "POST":
         logger.info(
             "Applied %s configuration action from dashboard",
@@ -738,7 +1033,8 @@ def test_web_notification(provider):
         event_name = str(Events.CONFIGURATION)
         if event_name not in notification.events:
             notification.events.append(event_name)
-        result = notification.send(
+        # Notifiers return a SendResult; a bare False is still handled.
+        result: SendResult | bool = notification.send(
             "This is a test notification from Twitch Channel Points Miner.",
             Events.CONFIGURATION,
         )
@@ -779,7 +1075,6 @@ def test_web_notification(provider):
 
 def check_assets():
     required_files = [
-        "banner.png",
         "charts.html",
         "script.js",
         "style.css",
@@ -805,10 +1100,13 @@ class AnalyticsServer(Thread):
         port: int = 5000,
         refresh: int = 5,
         days_ago: int = 7,
-        username: str = None,
-        password: str = None,
+        username: str | None = None,
+        password: str | None = None,
         log_poll_interval: int = 5,
-        logs_file: str = None,
+        logs_file: str | None = None,
+        trust_proxy_auth: bool = False,
+        allowed_hosts: list | None = None,
+        on_restart=None,
     ):
         super(AnalyticsServer, self).__init__()
 
@@ -828,10 +1126,35 @@ class AnalyticsServer(Thread):
         self.username = username
         self.password = password
         self.logs_file = logs_file
+        self.trust_proxy_auth = trust_proxy_auth
+        if isinstance(allowed_hosts, str):
+            allowed_hosts = [allowed_hosts]
+        hostnames = set()
+        for position, entry in enumerate(allowed_hosts or []):
+            hostname = _allowed_hostname(entry)
+            if hostname:
+                hostnames.add(hostname)
+            else:
+                # Without this, a typo only shows up as a 403 on the proxy.
+                logger.warning(
+                    # The entry itself is not logged: a pasted URL can carry
+                    # a user name, password or token.
+                    "Ignoring entry %d of ANALYTICS_CONFIG['allowed_hosts']: "
+                    "it is not a host name.",
+                    position + 1,
+                    extra={"emoji": ":warning:"},
+                )
+        self.allowed_hosts = frozenset(hostnames)
+        self.on_restart = on_restart
         self.shell_bypass_token = os.environ.get(SHELL_BYPASS_TOKEN_ENV_VAR)
+        self.instance_id = secrets.token_hex(8)
 
-        if host not in LOOPBACK_HOSTS and not password:
-            raise ValueError("Analytics exposed beyond localhost requires a password")
+        if host not in LOOPBACK_HOSTS and not password and not trust_proxy_auth:
+            raise ValueError(
+                "Analytics exposed beyond localhost requires a password "
+                "(or trust_proxy_auth=True when an authenticating reverse "
+                "proxy is the only way to reach it)"
+            )
 
         def generate_log():
             if self.logs_file is None:
@@ -895,26 +1218,44 @@ class AnalyticsServer(Thread):
             static_folder=get_assets_folder(),
         )
 
+        try:
+            from TwitchChannelPointsMiner.history.web import register_history
+
+            register_history(self.app)
+        except Exception:
+            logger.warning("Unable to register the optional History API", exc_info=True)
+
         @self.app.before_request
         def require_authentication():
             # Without a password, a loopback-only dashboard is only reached as
             # localhost; any other Host name means DNS rebinding from a web
-            # page. With a password the rebound page can't authenticate, so
-            # other names (e.g. a reverse proxy keeping the original Host)
-            # are allowed.
+            # page. trust_proxy_auth does not disable this guard: a reverse
+            # proxy that keeps the browser's Host must list that name in
+            # allowed_hosts. With a password the rebound page can't
+            # authenticate, so other names (e.g. a reverse proxy keeping the
+            # original Host) are allowed.
             if (
                 self.password is None
                 and self.host in LOOPBACK_HOSTS
-                and _request_hostname(request.host) not in LOOPBACK_HOSTS
+                and _request_hostname(request.host)
+                not in LOOPBACK_HOSTS | self.allowed_hosts
             ):
                 return Response(
                     json.dumps(
                         {
                             "error": (
-                                "Unrecognized Host header. Set an analytics "
-                                "username and password to reach the dashboard "
-                                "under another host name."
-                            )
+                                "Unrecognized Host header. Use a loopback host "
+                                "name, add this host name to "
+                                "ANALYTICS_CONFIG['allowed_hosts'], or set an "
+                                "analytics username and password to reach the "
+                                "dashboard under another host name."
+                            ),
+                            # Already in this response's header; in the body
+                            # too so the restart probe behind a proxy that
+                            # drops the header still sees which process
+                            # refused it (allowed_hosts can change with a
+                            # restart).
+                            "miner_instance": self.instance_id,
                         }
                     ),
                     status=403,
@@ -926,6 +1267,14 @@ class AnalyticsServer(Thread):
                     status=403,
                     mimetype="application/json",
                 )
+            if request.endpoint == "miner_instance":
+                # The dashboard polls this during a restart to tell the new
+                # process from the old one. It returns only the instance ID
+                # that every response, unauthenticated assets included,
+                # already carries in its header, so it gives nothing away;
+                # and the restarted process may not accept the cookie the
+                # Windows shell's page was authenticated with.
+                return None
             if request.endpoint == "static" and (
                 os.path.splitext(request.path)[1].lower() in _STATIC_BYPASS_EXTENSIONS
             ):
@@ -947,7 +1296,7 @@ class AnalyticsServer(Thread):
                 # still go through the checks below like any other page.
                 return None
             if self.password is None:
-                if request.path.startswith("/config"):
+                if not self.trust_proxy_auth and request.path.startswith("/config"):
                     return Response(
                         json.dumps(
                             {
@@ -1003,6 +1352,44 @@ class AnalyticsServer(Thread):
                 )
             return response
 
+        @self.app.after_request
+        def add_miner_instance_header(response):
+            response.headers[MINER_INSTANCE_HEADER] = self.instance_id
+            return response
+
+        def request_miner_restart():
+            if self.on_restart is None:
+                return Response(
+                    json.dumps({"error": "Restart is unavailable."}),
+                    status=503,
+                    mimetype="application/json",
+                )
+            # Delayed so this response flushes before the restart lands: the
+            # main loop execs the process the moment the event is set.
+            Timer(RESTART_REQUEST_DELAY_SECONDS, self.on_restart).start()
+            logger.info(
+                "Miner restart requested from the dashboard",
+                extra={"emoji": ":repeat:"},
+            )
+            # The instance is in the body as well as the header, since a
+            # proxy may drop the header: the page then still knows which
+            # process is about to go away.
+            return Response(
+                json.dumps({"ok": True, "miner_instance": self.instance_id}),
+                status=202,
+                mimetype="application/json",
+            )
+
+        def miner_instance():
+            # In the body as well as the header: a proxy may drop unknown
+            # headers, but it passes the body through.
+            return Response(
+                json.dumps({"miner_instance": self.instance_id}),
+                status=200,
+                mimetype="application/json",
+                headers={"Cache-Control": "no-store"},
+            )
+
         self.app.add_url_rule(
             "/",
             "index",
@@ -1011,6 +1398,7 @@ class AnalyticsServer(Thread):
                 "refresh": refresh,
                 "days_ago": days_ago,
                 "log_poll_interval": log_poll_interval,
+                "miner_instance": self.instance_id,
             },
             methods=["GET"],
         )
@@ -1037,6 +1425,15 @@ class AnalyticsServer(Thread):
         self.app.add_url_rule("/log", "log", generate_log, methods=["GET"])
         self.app.add_url_rule(
             "/config", "web_config", web_config, methods=["GET", "POST"]
+        )
+        self.app.add_url_rule(
+            "/config/restart",
+            "restart_miner",
+            request_miner_restart,
+            methods=["POST"],
+        )
+        self.app.add_url_rule(
+            "/miner-instance", "miner_instance", miner_instance, methods=["GET"]
         )
         self.app.add_url_rule(
             "/config/notifications/<string:provider>/test",

@@ -1,3 +1,5 @@
+from typing import Any
+
 # Twitch endpoints
 URL = "https://www.twitch.tv"  # Browser, Apps
 # URL = "https://m.twitch.tv"               # Mobile Browser
@@ -27,6 +29,21 @@ DROP_ID = "c2542d6d-cd10-4532-919b-3d19f30a768b"
 # CLIENT_VERSION = "32d439b2-bd5b-4e35-b82a-fae10b04da70"  # Android App
 CLIENT_VERSION = "ef928475-9403-42f2-8a34-55784bd08e16"  # Browser
 
+# Twitch counts a broadcast that starts less than 30 minutes after the previous
+# one ended as the same stream for watch-streak purposes.
+WATCH_STREAK_STREAM_GAP_SECONDS = 30 * 60
+# How far the host clock may be from Twitch's (NTP keeps it well within this).
+# A gap between broadcasts is only trusted as a continuation when it is twice
+# this much under the line: its two ends can each be a local reading, taken
+# before and after a clock correction, so each can be off by this much in
+# opposite directions.
+WATCH_STREAK_CLOCK_SKEW_SECONDS = 2 * 60
+# watch_streak_max_minutes: how long a pending streak that Twitch never
+# confirms may hold a watch slot (and bypass points_limit) per broadcast.
+WATCH_STREAK_MAX_MINUTES_DEFAULT = 20
+WATCH_STREAK_MAX_MINUTES_MIN = 11
+WATCH_STREAK_MAX_MINUTES_MAX = 60
+
 USER_AGENTS = {
     "Windows": {
         "CHROME": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36",
@@ -52,7 +69,7 @@ GITHUB_LATEST_RELEASE_API = (
 class GQLOperations:
     url = "https://gql.twitch.tv/gql"
     integrity_url = "https://gql.twitch.tv/integrity"
-    WithIsStreamLiveQuery = {
+    WithIsStreamLiveQuery: dict[str, Any] = {
         "operationName": "WithIsStreamLiveQuery",
         "extensions": {
             "persistedQuery": {
@@ -61,7 +78,16 @@ class GQLOperations:
             }
         },
     }
-    PlaybackAccessToken = {
+    RewardList: dict[str, Any] = {
+        "operationName": "RewardList",
+        "extensions": {
+            "persistedQuery": {
+                "version": 1,
+                "sha256Hash": "0b1471876d7647993731b9e3c6a13bf304c67fb31d07f06a945d42286ee377c4",
+            }
+        },
+    }
+    PlaybackAccessToken: dict[str, Any] = {
         "operationName": "PlaybackAccessToken",
         "extensions": {
             "persistedQuery": {
@@ -70,7 +96,7 @@ class GQLOperations:
             }
         },
     }
-    VideoPlayerStreamInfoOverlayChannel = {
+    VideoPlayerStreamInfoOverlayChannel: dict[str, Any] = {
         "operationName": "VideoPlayerStreamInfoOverlayChannel",
         "extensions": {
             "persistedQuery": {
@@ -79,7 +105,7 @@ class GQLOperations:
             }
         },
     }
-    DirectoryPage_Game = {
+    DirectoryPage_Game: dict[str, Any] = {
         "operationName": "DirectoryPage_Game",
         "extensions": {
             "persistedQuery": {
@@ -88,7 +114,7 @@ class GQLOperations:
             }
         },
     }
-    ClaimCommunityPoints = {
+    ClaimCommunityPoints: dict[str, Any] = {
         "operationName": "ClaimCommunityPoints",
         "extensions": {
             "persistedQuery": {
@@ -97,7 +123,7 @@ class GQLOperations:
             }
         },
     }
-    CommunityMomentCallout_Claim = {
+    CommunityMomentCallout_Claim: dict[str, Any] = {
         "operationName": "CommunityMomentCallout_Claim",
         "query": (
             "mutation CommunityMomentCallout_Claim("
@@ -106,7 +132,7 @@ class GQLOperations:
             "}"
         ),
     }
-    DropsPage_ClaimDropRewards = {
+    DropsPage_ClaimDropRewards: dict[str, Any] = {
         "operationName": "DropsPage_ClaimDropRewards",
         "extensions": {
             "persistedQuery": {
@@ -115,7 +141,7 @@ class GQLOperations:
             }
         },
     }
-    ChannelPointsContext = {
+    ChannelPointsContext: dict[str, Any] = {
         "operationName": "ChannelPointsContext",
         "query": (
             "query ChannelPointsContext($channelLogin: String!) {"
@@ -133,7 +159,7 @@ class GQLOperations:
             "}"
         ),
     }
-    JoinRaid = {
+    JoinRaid: dict[str, Any] = {
         "operationName": "JoinRaid",
         "extensions": {
             "persistedQuery": {
@@ -142,7 +168,7 @@ class GQLOperations:
             }
         },
     }
-    ModViewChannelQuery = {
+    ModViewChannelQuery: dict[str, Any] = {
         "operationName": "ModViewChannelQuery",
         "query": (
             "query ModViewChannelQuery($channelLogin: String!) {"
@@ -152,7 +178,7 @@ class GQLOperations:
     }
     # Resolves under both the TV and the Android login. `banStatus` is null
     # when the account is not banned in the channel.
-    ChannelBanStatus = {
+    ChannelBanStatus: dict[str, Any] = {
         "operationName": "ChannelBanStatus",
         "query": (
             "query ChannelBanStatus($channelID: ID!) {"
@@ -160,11 +186,11 @@ class GQLOperations:
             "}"
         ),
     }
-    GameSlug = {
+    GameSlug: dict[str, Any] = {
         "operationName": "GameSlug",
         "query": "query GameSlug($id: ID!) { game(id: $id) { id slug } }",
     }
-    CategoryGame = {
+    CategoryGame: dict[str, Any] = {
         "operationName": "CategoryGame",
         "query": (
             "query CategoryGame($slug: String!) {"
@@ -175,7 +201,7 @@ class GQLOperations:
     # The reward groups of a sitewide reward campaign (a quest), which names
     # the categories it counts in. Hand-written: Twitch's web client only has
     # it as a fragment of campaign-specific operations.
-    RewardCampaignDetails = {
+    RewardCampaignDetails: dict[str, Any] = {
         "operationName": "RewardCampaignDetails",
         "query": (
             "query RewardCampaignDetails($id: ID!) {"
@@ -191,13 +217,25 @@ class GQLOperations:
             "} "
             "channels { id } categories { id displayName }"
             "} "
-            "rewards { id name distributionType thumbnailURL }"
+            "rewards { id name distributionType thumbnailURL "
+            "pool { rewards { id name thumbnailURL dropDetail { badge { id } } } } }"
             "}"
             "}"
             "}"
         ),
     }
-    DropCurrentSessionContext = {
+    # The lane the account selected on each quest track (as reward groups
+    # name it in rewardGroups.track). A track without a selection is left out
+    # of the answer. Hand-written, like RewardCampaignDetails. Only read: the
+    # miner never selects a lane.
+    RewardTrackSelections: dict[str, Any] = {
+        "operationName": "RewardTrackSelections",
+        "query": (
+            "query RewardTrackSelections($tracks: [ID!]!) { "
+            "trackSelections(tracks: $tracks) { id track lane } }"
+        ),
+    }
+    DropCurrentSessionContext: dict[str, Any] = {
         "operationName": "DropCurrentSessionContext",
         "variables": {"channelID": "", "channelLogin": ""},
         "extensions": {
@@ -207,7 +245,7 @@ class GQLOperations:
             }
         },
     }
-    Inventory = {
+    Inventory: dict[str, Any] = {
         "operationName": "Inventory",
         "variables": {"fetchRewardCampaigns": True},
         # "variables": {},
@@ -218,7 +256,7 @@ class GQLOperations:
             }
         },
     }
-    ViewerRewardDropInventory = {
+    ViewerRewardDropInventory: dict[str, Any] = {
         "operationName": "ViewerRewardDropInventory",
         "variables": {},
         "extensions": {
@@ -228,7 +266,7 @@ class GQLOperations:
             }
         },
     }
-    MakePrediction = {
+    MakePrediction: dict[str, Any] = {
         "operationName": "MakePrediction",
         "extensions": {
             "persistedQuery": {
@@ -237,7 +275,7 @@ class GQLOperations:
             }
         },
     }
-    ViewerDropsDashboard = {
+    ViewerDropsDashboard: dict[str, Any] = {
         "operationName": "ViewerDropsDashboard",
         # "variables": {},
         "variables": {"fetchRewardCampaigns": True},
@@ -248,7 +286,7 @@ class GQLOperations:
             }
         },
     }
-    DropsHighlightService_AvailableDrops = {
+    DropsHighlightService_AvailableDrops: dict[str, Any] = {
         "operationName": "DropsHighlightService_AvailableDrops",
         "variables": {"channelID": None},
         "extensions": {
@@ -258,7 +296,7 @@ class GQLOperations:
             }
         },
     }
-    DropChannelCampaignsProgress = {
+    DropChannelCampaignsProgress: dict[str, Any] = {
         "operationName": "DropChannelCampaignsProgress",
         "variables": {"channelID": None},
         "extensions": {
@@ -268,7 +306,7 @@ class GQLOperations:
             }
         },
     }
-    DropCampaignDetails = {
+    DropCampaignDetails: dict[str, Any] = {
         "operationName": "DropCampaignDetails",
         "extensions": {
             "persistedQuery": {
@@ -277,7 +315,7 @@ class GQLOperations:
             }
         },
     }
-    GetIDFromLogin = {
+    GetIDFromLogin: dict[str, Any] = {
         "operationName": "GetIDFromLogin",
         "variables": {"login": None},
         "extensions": {
@@ -287,7 +325,7 @@ class GQLOperations:
             }
         },
     }
-    ChannelFollows = {
+    ChannelFollows: dict[str, Any] = {
         "operationName": "ChannelFollows",
         "variables": {"limit": 100, "order": "ASC"},
         "extensions": {
@@ -297,7 +335,7 @@ class GQLOperations:
             }
         },
     }
-    UserPointsContribution = {
+    UserPointsContribution: dict[str, Any] = {
         "operationName": "UserPointsContribution",
         "extensions": {
             "persistedQuery": {
@@ -306,7 +344,7 @@ class GQLOperations:
             }
         },
     }
-    ContributeCommunityPointsCommunityGoal = {
+    ContributeCommunityPointsCommunityGoal: dict[str, Any] = {
         "operationName": "ContributeCommunityPointsCommunityGoal",
         "extensions": {
             "persistedQuery": {
@@ -317,7 +355,7 @@ class GQLOperations:
     }
     # Raw query text used when a persisted query hash is rejected
     # (PersistedQueryNotFound). Twitch ignores unused variables.
-    raw_queries = {
+    raw_queries: dict[str, str] = {
         "DropsPage_ClaimDropRewards": "mutation DropsPage_ClaimDropRewards($input: ClaimDropRewardsInput!) { claimDropRewards(input: $input) { status isUserAccountConnected } }",
         "Inventory": "query Inventory { currentUser { inventory { dropCampaignsInProgress { id name status startAt endAt allow { channels { id } } self { isAccountConnected } game { id name displayName } timeBasedDrops { id name requiredMinutesWatched requiredSubs startAt endAt benefitEdges { benefit { id name } } self { dropInstanceID isClaimed currentMinutesWatched currentSubs hasPreconditionsMet } } } completedRewardCampaigns { id name startsAt endsAt status game { id slug displayName } } gameEventDrops { id name imageURL lastAwardedAt } } } }",
         "ViewerDropsDashboard": "query ViewerDropsDashboard { currentUser { dropCampaigns { id name status startAt endAt game { id name displayName } } } }",

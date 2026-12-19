@@ -13,7 +13,7 @@ from flask import Response, abort, render_template_string, request, send_from_di
 
 from TwitchChannelPointsMiner import __version__
 from TwitchChannelPointsMiner.classes.Settings import Settings
-from TwitchChannelPointsMiner.eranio import drops, streak
+from TwitchChannelPointsMiner.eranio import analytics_store, drops, follows, guest, streak
 from TwitchChannelPointsMiner.utils.Utils import is_newer_version
 
 logger = logging.getLogger(__name__)
@@ -289,7 +289,7 @@ def remember_history(current):
         return {k: list(current.get(k) or [])[:HISTORY_LIMIT] for k in HISTORY_KINDS}
     path = os.path.join(analytics_path, HISTORY_FILE)
     with HISTORY_LOCK:
-        stored = read_json_file(path)
+        stored = analytics_store.read_doc("drop_history", path, None)
         entries = stored.get("eintraege") if isinstance(stored, dict) else None
         known = {}
         changed = False
@@ -333,10 +333,9 @@ def remember_history(current):
             changed = True
         if changed:
             try:
-                temporary = path + ".tmp"
-                with open(temporary, "w", encoding="utf-8") as handle:
-                    json.dump({"version": 1, "eintraege": ordered}, handle)
-                os.replace(temporary, path)
+                analytics_store.write_doc(
+                    "drop_history", path, {"version": 1, "eintraege": ordered}
+                )
             except OSError:
                 logger.warning("Der Drop-Verlauf konnte nicht gespeichert werden.")
     result = {kind: [] for kind in HISTORY_KINDS}
@@ -486,6 +485,105 @@ def update_info(now=None):
     return {"available": available, "latest": latest if available else None}
 
 
+_OPTIONS_CACHE = {"stamp": None, "value": {}}
+_OPTION_ENV = {
+    "show_logs": "ERANIO_SHOW_LOGS",
+    "hide_drops_for_guests": "ERANIO_HIDE_DROPS_FOR_GUESTS",
+    "hide_channels_for_guests": "ERANIO_HIDE_CHANNELS_FOR_GUESTS",
+}
+
+
+def option(name, default):
+    """A dashboard switch of ``ERANIO_CONFIG`` (settings page), read again
+    when the file changes; the environment variable of the switch wins."""
+
+    env = os.environ.get(_OPTION_ENV.get(name, ""))
+    if env is not None and env != "":
+        return env.strip().lower() in ("1", "true", "yes", "on")
+    from TwitchChannelPointsMiner.eranio import config_file
+
+    try:
+        path = config_file.config_path()
+        stamp = (str(path), os.path.getmtime(path))
+    except OSError:
+        return default
+    if _OPTIONS_CACHE["stamp"] != stamp:
+        try:
+            value = config_file.runtime_eranio_options()
+        except Exception:
+            value = {}
+        _OPTIONS_CACHE.update(stamp=stamp, value=value)
+    found = _OPTIONS_CACHE["value"].get(name)
+    return found if isinstance(found, bool) else default
+
+
+def logs_enabled():
+    """Logs are shown and served only with ``show_logs`` (default off)."""
+
+    return option("show_logs", False)
+
+
+def hide_drops_for_guests():
+    return option("hide_drops_for_guests", True)
+
+
+def hide_channels_for_guests():
+    return option("hide_channels_for_guests", True)
+
+
+def guest_policy(path, method):
+    """What a visitor without a session may get.  Returns a 403 response, or
+    None when the request may pass (the views filter their data themselves).
+
+    | route | guest |
+    | /, static, /session, /login, /update_info, /import_status | allowed (the page hides the sections) |
+    | /drops | 403 with hide_drops_for_guests |
+    | /watching, /now_watching | 403 with hide_channels_for_guests or hide_drops_for_guests |
+    | /streamers (list) | empty list with hide_channels_for_guests |
+    | /json/<name>, /json_all | 403 with hide_channels_for_guests |
+    | DELETE /streamers/<name> | always 403 |
+    | /log | always 403 |
+    | /config*, /settings* | their own login |
+    """
+
+    if not guest.is_guest():
+        return None
+    path = path.rstrip("/") or "/"
+    refused = json_response({"error": "Please sign in."}, 403)
+    if method == "DELETE" and path.startswith("/streamers/"):
+        return refused
+    if path == "/drops" and hide_drops_for_guests():
+        return refused
+    if path in ("/watching", "/now_watching") and (
+        hide_channels_for_guests() or hide_drops_for_guests()
+    ):
+        return refused
+    if (path == "/json_all" or path.startswith("/json/")) and hide_channels_for_guests():
+        return refused
+    return None
+
+
+def window_ms(start_date, end_date):
+    """The chart window of a request in milliseconds, for the database query.
+    Mirrors ``filter_datas``; a bad date means no window (it raises there)."""
+
+    try:
+        start = (
+            datetime.strptime(start_date, "%Y-%m-%d").timestamp() * 1000
+            if start_date is not None
+            else None
+        )
+        end = (
+            (datetime.strptime(end_date, "%Y-%m-%d") if end_date is not None else datetime.now())
+            .replace(hour=23, minute=59, second=59)
+            .timestamp()
+            * 1000
+        )
+    except ValueError:
+        return None, None
+    return (None if start is None else int(start)), int(end)
+
+
 def install(app, server):
     from TwitchChannelPointsMiner.classes import AnalyticsServer as base
 
@@ -500,7 +598,7 @@ def install(app, server):
                 pass
         return int(newest)
 
-    def index(refresh=5, days_ago=7, log_poll_interval=5):
+    def index(refresh=5, days_ago=7, log_poll_interval=5, miner_instance=None):
         source = template_path.read_text(encoding="utf-8")
         return render_template_string(
             source,
@@ -510,12 +608,29 @@ def install(app, server):
             server_name=os.environ.get("SERVER_NAME", "Twitch Miner"),
             asset_version=asset_version(),
             settings_enabled=getattr(server, "eranio_settings_enabled", False),
+            version_label=analytics_store.version_label(),
+            show_logs=logs_enabled() and not guest.is_guest(),
+            guest_mode=guest.STATE.enabled,
+            guest=guest.is_guest(),
+            hide_drops=guest.is_guest() and hide_drops_for_guests(),
+            hide_channels=guest.is_guest() and hide_channels_for_guests(),
         )
 
     def streamers():
-        cached = base.response_cache.get("streamers_eranio")
+        if guest.is_guest() and hide_channels_for_guests():
+            return json_response([])
+        cached = base.response_cache.get(
+            "streamers_eranio_former" if request.args.get("former") == "1" else "streamers_eranio"
+        )
         if cached is not None:
             return Response(cached, status=200, mimetype="application/json")
+        if analytics_store.reads_db():
+            former = request.args.get("former") == "1"
+            payload = json.dumps(analytics_store.visible_rows(former))
+            base.response_cache.set(
+                "streamers_eranio_former" if former else "streamers_eranio", payload
+            )
+            return Response(payload, status=200, mimetype="application/json")
         rows = []
         for name in sorted(base.streamers_available()):
             summary = base.get_streamer_summary(name)
@@ -532,6 +647,97 @@ def install(app, server):
         base.response_cache.set("streamers_eranio", payload)
         return Response(payload, status=200, mimetype="application/json")
 
+    def channel_name(streamer):
+        return str(streamer).removesuffix(".json").lower()
+
+    def json_view(streamer):
+        if not analytics_store.reads_db():
+            return base.read_json(streamer)
+        start_date = request.args.get("startDate", type=str)
+        end_date = request.args.get("endDate", type=str)
+        data = analytics_store.read_channel(
+            channel_name(streamer), *window_ms(start_date, end_date)
+        )
+        if data is None:
+            message = f"File '{streamer}' not found."
+            logger.error(message)
+            return json_response({"error": message}, 404)
+        return json_response(base.filter_datas(start_date, end_date, data))
+
+    def json_all_view():
+        if not analytics_store.reads_db():
+            return base.json_all()
+        cached = base.response_cache.get("json_all")
+        if cached is not None:
+            return Response(cached, status=200, mimetype="application/json")
+        payload = json.dumps(
+            [
+                {
+                    "name": row["name"].removesuffix(".json"),
+                    "data": base.filter_datas(
+                        None,
+                        None,
+                        analytics_store.read_channel(row["name"].removesuffix(".json"))
+                        or {},
+                    ),
+                }
+                for row in analytics_store.visible_rows()
+            ]
+        )
+        base.response_cache.set("json_all", payload)
+        return Response(payload, status=200, mimetype="application/json")
+
+    def delete_view(streamer):
+        if not analytics_store.reads_db():
+            return base.delete_streamer_analytics(streamer)
+        login = channel_name(streamer)
+        if not analytics_store.read_channel(login):
+            return json_response(
+                {"error": f"Analytics data for '{streamer}' not found."}, 404
+            )
+        history_unavailable = json_response(
+            {"error": "Unable to delete streamer history. Try again shortly."}, 503
+        )
+        result = {}
+
+        def archive_channel():
+            result["moved"] = analytics_store.delete_channel(login)
+
+        try:
+            from TwitchChannelPointsMiner.history import (
+                HistoryRefusedError,
+                delete_streamer_history,
+            )
+        except Exception:
+            logger.warning("Unable to load the optional History module", exc_info=True)
+            delete_streamer_history = None
+        if delete_streamer_history is None:
+            archive_channel()
+        else:
+            try:
+                delete_streamer_history(
+                    login,
+                    database_path=analytics_store.STATE.db.path,
+                    remove_source=archive_channel,
+                )
+            except HistoryRefusedError:
+                return json_response(
+                    {
+                        "error": "Unable to delete streamer history: its database "
+                        "was written by a newer version of the miner. Update "
+                        "the miner to delete this streamer."
+                    },
+                    503,
+                )
+            except Exception:
+                logger.warning(
+                    "Unable to delete optional streamer history", exc_info=True
+                )
+                return history_unavailable
+        logger.info("Analytics data of '%s' moved to the archive table", login)
+        base.response_cache.clear()
+        return Response(status=204)
+
     def static(filename):
         if os.path.splitext(filename)[1].lower() not in STATIC_EXTENSIONS:
             abort(404)
@@ -543,9 +749,17 @@ def install(app, server):
     def guard():
         if request.path.startswith("/config"):
             abort(404)
+        if request.path.rstrip("/") == "/log" and (
+            not logs_enabled() or guest.is_guest()
+        ):
+            return json_response({"error": "Logs are not shown in the dashboard."}, 403)
+        denied = guest_policy(request.path, request.method)
+        if denied is not None:
+            return denied
         if (
             server.host in base.LOOPBACK_HOSTS
-            and base._request_hostname(request.host) not in base.LOOPBACK_HOSTS
+            and base._request_hostname(request.host)
+            not in base.LOOPBACK_HOSTS | getattr(server, "allowed_hosts", frozenset())
         ):
             return json_response({"error": "Unrecognized Host header."}, 403)
         return None
@@ -559,8 +773,15 @@ def install(app, server):
     def update_view():
         return json_response(update_info())
 
+    def import_view():
+        return json_response(analytics_store.import_status())
+
+    app.add_url_rule("/import_status", "eranio_import_status", import_view, methods=["GET"])
     functions = app.view_functions
     functions["streamers"] = streamers
+    functions["json"] = json_view
+    functions["json_all"] = json_all_view
+    functions["delete_streamer_analytics"] = delete_view
     functions["static"] = static
     functions["web_config"] = not_available
     functions["test_web_notification"] = not_available

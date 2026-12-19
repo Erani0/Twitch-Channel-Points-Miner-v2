@@ -27,6 +27,16 @@ scripts:
       #!/bin/bash
       set -e
 
+      if [ -z "${CONFIG_PASSWORD}" ] || [ "${#CONFIG_PASSWORD}" -lt 8 ]; then
+        echo "============================================================"
+        echo "FEHLER: Das Passwort fuer die Einstellungsseite fehlt oder ist zu kurz."
+        echo "Setze im Panel unter Startup die Variable 'Passwort fuer die Einstellungsseite'"
+        echo "(CONFIG_PASSWORD) mit mindestens 8 Zeichen, speichere und installiere neu."
+        echo "Die Installation wurde abgebrochen."
+        echo "============================================================"
+        exit 1
+      fi
+
       echo "=== START DER INSTALLATION ==="
       apt-get update -y
       apt-get install -y git
@@ -80,13 +90,13 @@ variables:
   -
     sort: null
     name: 'Twitch Username'
-    description: 'Dein Twitch Benutzername'
+    description: 'Dein Twitch Benutzername. Wird nur für die erste Anmeldung gebraucht. Nach der Anmeldung (gespeicherte Anmeldung vorhanden) darf das Feld leer bleiben.'
     env_variable: TWITCH_USER
     default_value: ''
     user_viewable: true
     user_editable: true
     rules:
-      - required
+      - nullable
       - string
       - 'max:100'
   -
@@ -104,14 +114,15 @@ variables:
   -
     sort: null
     name: 'Passwort für die Einstellungsseite'
-    description: 'Optional. Mit Passwort ist die Einstellungsseite im Dashboard erreichbar, ohne Passwort gibt es sie nicht.'
+    description: 'Pflicht. Schützt die Einstellungsseite und das Dashboard. Mindestens 8 Zeichen. Ohne Passwort startet der Miner nicht.'
     env_variable: CONFIG_PASSWORD
     default_value: ''
     user_viewable: true
     user_editable: true
     rules:
-      - nullable
+      - required
       - string
+      - 'min:8'
       - 'max:100'
   -
     sort: null

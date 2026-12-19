@@ -1,4 +1,0 @@
--r requirements.txt
-black==26.10.1
-pytest==9.2.0
-pyyaml==6.0.3

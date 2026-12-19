@@ -6,9 +6,48 @@ from TwitchChannelPointsMiner.classes.entities.Drop import Drop, utc_now
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     REWARD_GROUP_KEY,
     campaign_from_reward_groups,
+    lane_is_selected,
     watch_reward_categories,
 )
 from TwitchChannelPointsMiner.classes.Settings import Settings
+
+# The reward group statuses that say the account has watched all a group
+# asks for: its reward is claimable, or already claimed.
+CLAIMABLE_GROUP_STATUS = "CLAIMABLE"
+CLAIMED_GROUP_STATUSES = frozenset(["CLAIMED", "FULFILLED"])
+FINISHED_GROUP_STATUSES = CLAIMED_GROUP_STATUSES | {CLAIMABLE_GROUP_STATUS}
+# The reward distribution types Twitch holds until a game account is linked.
+# A claimable reward of any other type that reports no linked account is
+# left to the inventory and its claim.
+LINK_GATED_DISTRIBUTION_TYPES = frozenset(["CODE"])
+# Marks a drop converted from such a group. Its value is a dict:
+# {"status": the group's status, "account_link_url": where to link the game
+# account when a claimable reward needs one that isn't linked, else None}.
+FINISHED_GROUP_KEY = "_reward_group_finished"
+# Marks a campaign converted from a channel's progress listing whose every
+# reward group, including the ones the conversion skips, reports a
+# CLAIMED_GROUP_STATUSES status. Its timeBasedDrops cannot say so: they leave
+# out the groups the miner does not model.
+CAMPAIGN_CLAIMED_KEY = "_every_reward_group_claimed"
+
+
+def _every_reward_group_claimed(groups) -> bool:
+    """Whether a progress listing's reward groups are all claimed for good.
+    A repeatable group can be earned again, so it never counts as claimed."""
+    if not isinstance(groups, list) or not groups:
+        return False
+    for group in groups:
+        if not isinstance(group, dict):
+            return False
+        criteria = group.get("progressCriteria")
+        if isinstance(criteria, dict) and criteria.get("isRepeatable") is True:
+            return False
+        group_self = group.get("self")
+        if not isinstance(group_self, dict):
+            return False
+        if group_self.get("status") not in CLAIMED_GROUP_STATUSES:
+            return False
+    return True
 
 
 def parse_datetime(datetime_str):
@@ -41,8 +80,10 @@ def _campaign_channel_entries(campaign: dict) -> list:
 def campaign_channel_logins(campaign: dict) -> list:
     """The campaign's allow-listed logins, lowercased and in allow-list order,
     from its own "channels" list or Twitch's allow block."""
-    logins = {}
+    logins: dict[str, None] = {}
     for channel in _campaign_channel_entries(campaign):
+        # Whatever the record holds until str() below.
+        login: object
         if isinstance(channel, str):
             login = channel
         elif isinstance(channel, dict):
@@ -109,7 +150,7 @@ def _int_or_zero(value) -> int:
     return 0
 
 
-def campaign_from_channel_progress(campaign) -> Optional[dict]:
+def campaign_from_channel_progress(campaign, track_selections=None) -> Optional[dict]:
     """Convert one item of Twitch's DropChannelCampaignsProgress
     data.channelDropCampaignsProgress list into the DropCampaignDetails /
     listing shape the rest of the miner reads.
@@ -120,17 +161,24 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
     WATCH nor SUB, are skipped: the miner does not model them.
     A group's "self" is not copied: its status is unreliable (unstarted
     campaigns report IN_PROGRESS with currentMinutesWatched null), and
-    inventory supplies progress elsewhere. Returns None when the campaign is
+    inventory supplies progress elsewhere. A status that says the group is
+    finished (FINISHED_GROUP_STATUSES) is the exception: the inventory never
+    lists some campaigns, such as one whose code reward waits for a game
+    account link, so the drop of such a group carries FINISHED_GROUP_KEY
+    instead. Returns None when the campaign is
     malformed or no reward group is kept.
 
     A campaign without a game that watching a category can earn is a sitewide
     reward campaign (a quest), which campaign_from_reward_groups converts
     instead: its repeatable groups are kept, and "self" is its only source of
-    progress."""
+    progress. track_selections, the lanes selected on the account (a
+    RewardCampaign.TrackSelections), are passed on to it."""
     if not isinstance(campaign, dict):
         return None
     if "game" in campaign and not campaign["game"]:
-        reward_campaign = campaign_from_reward_groups(campaign)
+        reward_campaign = campaign_from_reward_groups(
+            campaign, track_selections=track_selections
+        )
         if reward_campaign is not None:
             return reward_campaign
     campaign_id = campaign.get("id")
@@ -146,7 +194,7 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
     campaign_name = campaign.get("name")
 
     drops = []
-    allow_channels = {}
+    allow_channels: dict[str, None] = {}
     groups = campaign.get("rewardGroups")
     for group in groups if isinstance(groups, list) else []:
         if not isinstance(group, dict):
@@ -166,6 +214,31 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
         if not isinstance(requirements, dict):
             requirements = {}
         rewards = group.get("rewards")
+        rewards = rewards if isinstance(rewards, list) else []
+        drop_extra = {}
+        group_self = group.get("self")
+        group_status = (
+            group_self.get("status") if isinstance(group_self, dict) else None
+        )
+        if group_status in FINISHED_GROUP_STATUSES:
+            # Only a reward still to be claimed can be waiting for a link:
+            # Twitch reports claimed rewards, a delivered badge among them,
+            # as not connected too. And only one of a type Twitch holds for
+            # a link (LINK_GATED_DISTRIBUTION_TYPES).
+            link_urls = [
+                reward.get("accountLinkURL")
+                for reward in rewards
+                if group_status == CLAIMABLE_GROUP_STATUS
+                and isinstance(reward, dict)
+                and reward.get("distributionType") in LINK_GATED_DISTRIBUTION_TYPES
+                and reward.get("isAccountConnected") is False
+                and isinstance(reward.get("accountLinkURL"), str)
+                and reward.get("accountLinkURL")
+            ]
+            drop_extra[FINISHED_GROUP_KEY] = {
+                "status": group_status,
+                "account_link_url": link_urls[0] if link_urls else None,
+            }
         drops.append(
             {
                 "id": group.get("id"),
@@ -184,9 +257,10 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
                             "distributionType": reward.get("distributionType"),
                         }
                     }
-                    for reward in (rewards if isinstance(rewards, list) else [])
+                    for reward in rewards
                     if isinstance(reward, dict)
                 ],
+                **drop_extra,
             }
         )
         channels = criteria.get("channels")
@@ -213,6 +287,8 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
         },
         "timeBasedDrops": drops,
     }
+    if _every_reward_group_claimed(groups):
+        converted[CAMPAIGN_CLAIMED_KEY] = True
     # Twitch sends channels: null for channel-restricted campaigns too, so a
     # missing or empty list says nothing about who can earn the campaign.
     # Leave the allow block out, as a channel's listing does, so the campaign
@@ -317,7 +393,7 @@ class Campaign(object):
         both."""
         view = object.__new__(Campaign)
         for slot in Campaign.__slots__:
-            setattr(view, slot, getattr(self, slot))
+            setattr(view, slot, getattr(self, slot, None))
         view.game = category
         view.drops = [
             drop
@@ -326,19 +402,54 @@ class Campaign(object):
         ]
         return view
 
+    def without_unselected_lanes(self, track_selections):
+        """This reward campaign without the drops on a lane that is not the
+        one selected now (see RewardCampaign.lane_drop_selected), as a view
+        sharing the drops it keeps, like in_reward_category; itself when
+        none is left out. track_selections are the account's (a
+        TrackSelections or a snapshot of one; None when not read).
+
+        Never changes this campaign: the sync keeps every drop its record
+        has, so a lane picked again is watched for from the next view.
+
+        Each drop's lane is the one the drop carries (Drop.reward_lane), not
+        a map of the campaign's: a drop added to a campaign later (a repeat
+        opened between refreshes, say) is judged by its own lane, with
+        nothing to copy along with it."""
+        if not any(getattr(drop, "reward_lane", None) for drop in self.drops):
+            return self
+        selections = None if track_selections is None else track_selections.snapshot()
+        kept = [
+            drop
+            for drop in self.drops
+            if lane_is_selected(getattr(drop, "reward_lane", None), selections)
+        ]
+        if len(kept) == len(self.drops):
+            return self
+        view = object.__new__(Campaign)
+        for slot in Campaign.__slots__:
+            setattr(view, slot, getattr(self, slot, None))
+        view.drops = kept
+        return view
+
     def clear_drops(self):
         self.drops = list(
             filter(lambda x: x.dt_match is True and x.is_claimed is False, self.drops)
         )
 
-    def has_watchable_drops(self):
-        return any(
-            drop.dt_match is True
+    def watchable_drops(self):
+        """The drops watching can add minutes to now."""
+        return [
+            drop
+            for drop in self.drops
+            if drop.dt_match is True
             and drop.is_claimed is False
             and drop.current_minutes_watched < drop.minutes_required
             and drop.needs_subscription() is False
-            for drop in self.drops
-        )
+        ]
+
+    def has_watchable_drops(self):
+        return bool(self.watchable_drops())
 
     def __eq__(self, other):
         if isinstance(other, self.__class__):
@@ -355,6 +466,12 @@ class Campaign(object):
             for i in range(len(self.drops)):
                 current_id = self.drops[i].id
                 if drop["id"] == current_id:
+                    if REWARD_GROUP_KEY in drop:
+                        # A repeat whose window started over is listed
+                        # under the same ID with the new window's dates.
+                        # Left with the old ones, its progress would be
+                        # reported against a deadline already past.
+                        self.drops[i].set_window(drop["startAt"], drop["endAt"])
                     self.drops[i].update(drop["self"])
                     # If after update we all conditions are meet we can claim the drop
                     if self.drops[i].is_claimable is True:

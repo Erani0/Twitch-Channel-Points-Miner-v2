@@ -20,12 +20,12 @@ DROPS_GIST_URL = (
     "72433778ae596815f4c6ff5e1d278cd2/raw/twitch-drops.json"
 )
 # Point the miner at another copy of the scraper's output, for example a
-# self-hosted Twitch-Channel-Points-Miner-v3-Scraper or a mirror.
+# self-hosted copy or a mirror.
 DROPS_GIST_URL_ENV_VAR = "TCPM_DROPS_GIST_URL"
 
 
 # Major version of the scraper's gist format this miner understands. The
-# scraper (zarmstrong/Twitch-Channel-Points-Miner-v3-Scraper) asks consumers to
+# scraper asks consumers to
 # reject other major versions rather than misread a changed layout.
 SUPPORTED_GIST_VERSION = 1
 

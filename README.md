@@ -1,298 +1,50 @@
-![Twitch Channel Points Miner](https://raw.githubusercontent.com/zarmstrong/Twitch-Channel-Points-Miner-v3/master/assets/banner.png)
-<p align="center">
-<a href="https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/releases"><img alt="Latest Version" src="https://badgen.net/github/release/zarmstrong/Twitch-Channel-Points-Miner-v3?icon=github&iconColor=fff&color=white"></a>
-<a href="https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/stargazers"><img alt="GitHub Repo stars" src="https://badgen.net/github/stars/zarmstrong/Twitch-Channel-Points-Miner-v3?icon=github&iconColor=fff&color=32CD32"></a>
-<a href="https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/blob/master/LICENSE"><img alt="License" src="https://img.shields.io/github/license/zarmstrong/Twitch-Channel-Points-Miner-v3?style=flat&color=black&logo=unlicense&logoColor=white"></a>
-<a href="https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3"><img alt="GitHub last commit" src="https://badgen.net/github/last-commit/zarmstrong/Twitch-Channel-Points-Miner-v3?icon=github&iconColor=fff&color=FFFFE0"></a>
-</p>
+# Twitch Channel Points Miner
 
-<p align="center">
-<a href="https://hub.docker.com/r/zacharmstrong/twitch-channel-points-miner"><img alt="Docker Version" src="https://img.shields.io/docker/v/zacharmstrong/twitch-channel-points-miner?style=flat&color=white&logo=docker&logoColor=white&label=release"></a>
-<a href="https://hub.docker.com/r/zacharmstrong/twitch-channel-points-miner"><img alt="Docker Stars" src="https://img.shields.io/docker/stars/zacharmstrong/twitch-channel-points-miner?style=flat&color=limegreen&logo=docker&logoColor=white&label=stars"></a>
-<a href="https://hub.docker.com/r/zacharmstrong/twitch-channel-points-miner"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/zacharmstrong/twitch-channel-points-miner?style=flat&color=blue&logo=docker&logoColor=white&label=pulls"></a>
-<a href="https://hub.docker.com/r/zacharmstrong/twitch-channel-points-miner"><img alt="Docker Images Size AMD64" src="https://img.shields.io/docker/image-size/zacharmstrong/twitch-channel-points-miner/latest?arch=amd64&amp;label=AMD64%20image%20size&amp;style=flat&amp;color=purple&amp;logo=amd&amp;logoColor=white"></a>
-<a href="https://hub.docker.com/r/zacharmstrong/twitch-channel-points-miner"><img alt="Docker Images Size ARM64" src="https://img.shields.io/docker/image-size/zacharmstrong/twitch-channel-points-miner/latest?arch=arm64&amp;label=ARM64%20image%20size&amp;style=flat&amp;color=black&amp;logo=arm&amp;logoColor=white"></a>
-</p>
+Self-contained Twitch Channel Points Miner by Eranio. It collects channel points, keeps watch streaks alive, tracks drops and quests and shows everything in a web dashboard. Installation is done through a Pelican egg (see below). The rest of this page is in German.
 
-<h1 align="center">https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3</h1>
+## Funktionen
 
-**Credits**
-- Main idea: https://github.com/gottagofaster236/Twitch-Channel-Points-Miner
-- ~~Bet system (Selenium): https://github.com/ClementRoyer/TwitchAutoCollect-AutoBet~~
-- Based on: https://github.com/Tkd-Alex/Twitch-Channel-Points-Miner-v2
-- Previous maintainer: [Roman Davydov](https://github.com/rdavydov), whose [v2 fork](https://github.com/rdavydov/Twitch-Channel-Points-Miner-v2) this project builds upon
+- Kanalpunkte sammeln, Boni einsammeln, optional Vorhersagen
+- Watch-Streaks halten
+- Drops und Quests mit eigener Reihenfolge der Kategorien
+- Dashboard mit eigener Einstellungsseite, alle Einstellungen im Browser änderbar
+- Gastmodus: ohne Anmeldung sehen Besucher nur das, was freigegeben ist (Drops und Kanäle lassen sich ausblenden)
+- Statistik in einer SQLite-Datenbank mit Archiv und Export
+- Datenbank-Pflege (Aufräumen, Archivieren, Prüfen) direkt aus dem Miner
+- Pelican-Egg mit automatischer Installation und Updates
 
-> A simple script that will watch a stream for you and earn the channel points.
+## Installation über das Pelican-Egg
 
-> It can wait for a streamer to go live (+_450 points_ when the stream starts), it will automatically click the bonus button (_+50 points_), and it will follow raids (_+250 points_).
+1. Das Egg aus `egg-twitch-channel-points-miner/egg-twitch-channel-points-miner-python-auto--install.yaml` im Panel importieren.
+2. Einen Server mit diesem Egg anlegen und die Variablen setzen:
 
-Read more about the channel points [here](https://help.twitch.tv/s/article/channel-points-guide).
+| Variable | Bedeutung |
+|---|---|
+| `CONFIG_PASSWORD` | Pflicht, mindestens 8 Zeichen. Schützt Einstellungsseite und Dashboard. Ohne Passwort startet der Miner nicht. |
+| `TWITCH_USER` | Dein Twitch-Name. Nur für die erste Anmeldung nötig, danach darf das Feld leer bleiben. |
+| `TWITCH_ANDROID_LOGIN` | Optional. Rückgabe-Adresse der Android-Anmeldung, falls sie nicht in der Konsole eingegeben wird. |
+| `SERVER_NAME` | Titel, der im Dashboard angezeigt wird. |
 
-# README Contents
+3. Den Server starten. Bei der Installation werden Dateien geladen und eine schlanke `run.py` angelegt. Bei jedem Start prüft der Miner auf Updates.
 
-- [Community](#community)
-- [Features](#features)
-- [How to use](#how-to-use)
-  - [Install and start](#install-and-start)
-  - [Configuration file](#configuration-file)
-  - [Documentation](#documentation)
-  - [Limits](#limits)
-- [Disclaimer](#disclaimer)
+## Erste Anmeldung
 
-## Community
-If you want to help with this project, please leave a star 🌟 and share it with your friends! 😎
+Beim ersten Start zeigt die Konsole einen Aktivierungscode und eine Adresse. Den Code auf der Twitch-Seite eingeben und bestätigen. Die Anmeldung wird gespeichert, danach läuft der Miner ohne weitere Eingabe. Bei der Android-Anmeldung die Rückgabe-Adresse in der Konsole oder über `TWITCH_ANDROID_LOGIN` eintragen.
 
-If you want to support development, you can donate through Ko-fi or cryptocurrency:
+## Einstellungen
 
-[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/B0B61NBJ0)
+Das Dashboard hat eine eigene Einstellungsseite. Dort werden Streamer, Kategorien, Drops-Reihenfolge, Benachrichtigungen, Gastmodus und Datenbank-Pflege eingestellt. Änderungen werden gespeichert und beim nächsten Neustart bzw. Neuladen übernommen. Die Konfiguration liegt im Ordner `config`.
 
-| Currency | Wallet address |
-| --- | --- |
-| Bitcoin (BTC) | `bc1qdpg70u7u6fganwtddf9z3uwugkxkpltre4cva3` |
-| Ethereum (ETH) | `0x926fce1Eb65e867Af751a9cB75394DF001b58DF0` |
-| Dogecoin (DOGE) | `DHo26McxeVLFwQmRXdUH7LyHsdEUoVFvga` |
+## Sicherheit
 
-If you have any issues or you want to contribute, you are welcome! But please read the [CONTRIBUTING.md](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/blob/master/CONTRIBUTING.md) file. Contributors working on code can find setup, test commands, and suite conventions in the [testing guide](tests/README.md).
+- Setze ein langes, eigenes `CONFIG_PASSWORD`. Es schützt Einstellungen und Dashboard.
+- Betreibe das Dashboard öffentlich nur hinter HTTPS (zum Beispiel über einen Reverse Proxy), da Anmeldedaten sonst unverschlüsselt übertragen werden.
+- Der Ordner `config` und die gespeicherte Twitch-Anmeldung dürfen nicht weitergegeben werden.
 
-## Features
+## Lizenz
 
-- Automatically watches eligible channels and claims channel-point bonuses.
-- Waits for configured streamers to go live and follows eligible raids.
-- Prioritizes channels by watch streaks, Drops, subscriptions, configured order,
-  or channel-point balance.
-- Discovers live channels from configured game categories and active Drop
-  campaigns.
-- Tracks Drop progress and claims available Drop rewards and Moments.
-- Participates in channel-point predictions with configurable strategies,
-  spending limits, filters, and timing.
-- Supports per-streamer settings, follower imports, and blacklists.
-- Can join IRC chat and notify you when your username is mentioned.
-- Sends selected events through Telegram, Discord, Matrix, Pushover, Gotify,
-  email, or a generic webhook.
-- Provides colorized console logs, rotating log files, compact logging, and a
-  graceful-shutdown report.
-- Includes an optional analytics server for point history, Drops, and log viewing.
-- Supports persistent Docker configuration with automatic legacy-runner
-  conversion and limited live configuration reloads.
+GPL-3.0, siehe `LICENSE`.
 
-## How to use
+---
 
-Choose one of the three supported paths below. Each quick start takes you from
-installation through the first launch without requiring another section.
-
-### Install and start
-
-#### Docker quick start
-
-Docker is the best fit for servers, NAS devices, and unattended operation.
-Choose either Docker Compose or the plain Docker CLI. Both examples persist the
-configuration, authentication cookies, logs, and analytics in the current
-directory.
-
-##### Docker Compose
-
-Create an empty working directory containing this `compose.yml`:
-
-```yaml
-services:
-  miner:
-    image: zacharmstrong/twitch-channel-points-miner:latest
-    restart: "no"
-    stop_grace_period: 60s
-    stdin_open: true
-    tty: true
-    environment:
-      - TERM=xterm-256color
-      - TZ=America/Denver
-    volumes:
-      - ./analytics:/usr/src/app/analytics
-      - ./cookies:/usr/src/app/cookies
-      - ./logs:/usr/src/app/logs
-      - ./config:/usr/src/app/config
-    ports:
-      - "54455:54455"
-```
-
-Run `docker compose up`. On the first run, the container creates
-`config/config.py` and exits. Edit that file, replace the example account and
-streamers, disable unused notification providers, and change `restart: "no"` to
-`restart: unless-stopped`. Run `docker compose up` interactively to complete the
-first Twitch sign-in, then use `docker compose up -d` for later starts.
-
-##### Docker CLI
-
-Create the persistent directories, then run a temporary container once to seed
-the configuration:
-
-```sh
-mkdir -p analytics cookies logs config
-docker run --rm -it \
-    -e TERM=xterm-256color \
-    -e TZ=America/Denver \
-    -v "$(pwd)/analytics:/usr/src/app/analytics" \
-    -v "$(pwd)/cookies:/usr/src/app/cookies" \
-    -v "$(pwd)/logs:/usr/src/app/logs" \
-    -v "$(pwd)/config:/usr/src/app/config" \
-    -p 54455:54455 \
-    zacharmstrong/twitch-channel-points-miner:latest
-```
-
-The container creates `config/config.py` and exits. Edit that file, replace the
-example account and streamers, and disable unused notification providers. Then
-create the persistent miner container and complete Twitch authentication in its
-interactive terminal:
-
-```sh
-docker run --name twitch-miner -it \
-    --restart unless-stopped \
-    --stop-timeout 60 \
-    -e TERM=xterm-256color \
-    -e TZ=America/Denver \
-    -v "$(pwd)/analytics:/usr/src/app/analytics" \
-    -v "$(pwd)/cookies:/usr/src/app/cookies" \
-    -v "$(pwd)/logs:/usr/src/app/logs" \
-    -v "$(pwd)/config:/usr/src/app/config" \
-    -p 54455:54455 \
-    zacharmstrong/twitch-channel-points-miner:latest
-```
-
-After the initial login, manage the existing container with
-`docker stop twitch-miner` and `docker start twitch-miner`; do not run the
-creation command again. On Windows, replace each `$(pwd)` expression with an
-absolute host path, such as `C:\TwitchMiner\config`.
-
-The later [Docker reference](docs/docker.md#docker) covers multiple accounts, Portainer, time
-zones, and graceful shutdown behavior in more detail.
-
-#### Windows quick start
-
-The Windows executable does not require Python or Git. Two distributions are
-published on every release: `TwitchChannelPointsMiner-<version>-Setup.exe`
-(installer, recommended) and `TwitchChannelPointsMiner-Portable-<version>.zip`
-(portable, no installation). They differ only in where configuration, login
-cookies, analytics, and logs are stored - the installer keeps them in your
-Windows user profile, separate from the program itself, while the portable
-build keeps everything beside the executable so the whole thing can be moved
-or run from removable media. See [Windows](docs/windows.md#windows) for the full comparison.
-
-1. Download `TwitchChannelPointsMiner-<version>-Setup.exe` from the official
-   [Releases page](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/releases)
-   and run it. The steps below describe the installer; see
-   [Windows](docs/windows.md#windows) for the portable ZIP instead.
-2. Let the installer finish and launch the app. It creates a configuration
-   file and opens a desktop window directly on the **Config** tab.
-3. Fill in your Twitch username and the channels to watch, or edit the
-   configuration file directly as described below.
-4. Follow the Twitch sign-in instructions shown in the window's Console tab.
-
-The later [Windows reference](docs/windows.md#windows) covers both distributions, updates,
-and troubleshooting in detail.
-
-#### Source checkout quick start
-
-Use a source checkout when you want to inspect, develop, or modify the project.
-Python 3.11 through 3.14 is supported.
-
-```sh
-git clone https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3
-cd Twitch-Channel-Points-Miner-v3
-python3 -m venv venv
-source venv/bin/activate  # Windows PowerShell: .\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-mkdir -p config
-cp config.example.py config/config.py
-```
-
-To use the optional [Apprise](docs/notifications.md#apprise) notifier, also run
-`pip install -r requirements-optional.txt`.
-
-Edit `config/config.py`, then start the stable runner:
-
-```sh
-python -m TwitchChannelPointsMiner.runner --config-dir ./config
-```
-
-For unattended source checkouts, see the
-[optional supervisor](docs/configuration.md#supervisor-optional).
-
-For every method, keep the populated configuration private: never commit or
-share account names, passwords, webhook URLs, or notification credentials.
-Portainer is a Docker deployment. The [Termux](docs/other-platforms.md#termux) instructions are
-outdated and unsupported, and there is no maintained [Replit](docs/other-platforms.md#replit)
-deployment.
-
-### Configuration file
-
-All run methods use `config/config.py`. Docker and source-checkout users edit the
-file created or copied during their quick start; the Windows executable creates
-the same file beside the executable.
-
-A minimal configuration looks like this:
-
-```python
-from TwitchChannelPointsMiner.classes.Settings import FollowersOrder
-
-MINER_CONFIG = {
-    "username": "your-twitch-username",
-    "enable_analytics": False,
-}
-
-STREAMERS = ["streamer1", "streamer2"]
-
-MINE_CONFIG = {
-    "followers": False,
-    "followers_order": FollowersOrder.ASC,
-    "blacklist": [],
-    "categories": [],
-}
-
-# Set to a dictionary to start the analytics server, or leave as None.
-ANALYTICS_CONFIG = None
-```
-
-The file is normal Python, so import any enums or settings classes used by its
-values. See [config.example.py](config.example.py) for the complete annotated
-configuration, including logger integrations, per-streamer settings, predictions,
-categories, and analytics.
-
-### Documentation
-
-| Guide | Covers |
-| :-- | :-- |
-| [Configuration](docs/configuration.md) | `MINER_CONFIG`, `STREAMERS`, `MINE_CONFIG`, `ANALYTICS_CONFIG`, runner behavior and live reloads |
-| [Supervisor](docs/configuration.md#supervisor-optional) | Optional source-checkout supervision, installation, health checks and alerts |
-| [Category-based Drops](docs/categories-and-drops.md) | Category discovery, campaign filtering, wildcard fallback, examples and troubleshooting |
-| [Settings](docs/settings.md) | Android login, `LoggerSettings`, color palette, `StreamerSettings` |
-| [Notifications](docs/notifications.md) | Telegram, Discord, webhook, ntfy, Apprise, Matrix, Pushover, Gotify, email, events |
-| [Predictions](docs/predictions.md) | `BetSettings`, bet strategies, `FilterCondition`, `DelayMode` |
-| [Analytics](docs/analytics.md) | The analytics server, HTTPS reverse proxy, analytics storage |
-| [Logs](docs/logs.md) | Full and compact log formats, the graceful-shutdown report |
-| [Docker](docs/docker.md) | Docker Hub images, graceful shutdowns, Portainer |
-| [Windows](docs/windows.md) | Standard and portable builds, setup, updates, troubleshooting |
-| [Other platforms](docs/other-platforms.md) | Termux on Android, Replit |
-| [Migration](docs/migration.md) | Migrating from `run.py`, persisted data versions, legacy cookies |
-
-### Limits
-_**Twitch has a limit - you can't watch more than two channels at one time. Set
-`streams_watched` to `1` or `2` in `MINER_CONFIG` to control how many are watched
-concurrently; the default is `2`. The highest-priority streamers are selected.**_
-
-The `streams_watched` option exists because each mined channel creates viewing
-activity on the account. Twitch Turbo users have reported that running two mined
-streams continuously, especially while also watching Twitch normally, may result
-in ads being served ([upstream issue #787](https://github.com/rdavydov/Twitch-Channel-Points-Miner-v2/issues/787)).
-Setting the option to `1` reduces the miner's concurrent viewing activity. It is
-a mitigation rather than a guarantee, because Twitch does not document this
-behavior.
-
-Make sure to write the streamers array in order of priority from left to right. If you use `followers=True` you can choose to download the followers sorted by follow date (ASC or DESC).
-
-Since October 2026 Twitch only credits time-based Drop progress while a
-stream's media segments are actually being requested, so the miner polls the
-HLS playlist of each watched stream that has Drops to earn and sends a
-lightweight `HEAD` request for every new segment. No stream audio or video is
-downloaded, and streams watched only for channel points are skipped. This runs
-automatically in the background and needs no configuration.
-
-## Disclaimer
-This project comes with no guarantee or warranty. You are responsible for whatever happens from using this project. It is possible to get soft or hard banned by using this project if you are not careful. This is a personal project and is in no way affiliated with Twitch.
+Eigenständige Weiterentwicklung von Eranio. Ursprünglich basierend auf dem Twitch Channel Points Miner (GPL-3.0).

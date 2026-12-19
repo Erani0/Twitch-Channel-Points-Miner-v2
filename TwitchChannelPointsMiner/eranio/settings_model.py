@@ -59,6 +59,14 @@ ERANIO_SPEC = {
     "watch_streak_max_parallel": ("int", 1, 20, None),
     "watch_streak_min_offline_seconds": ("int", 0, 604800, 1800),
     "priority": ("enumlist", "Priority", ["ORDER"]),
+    "storage": ("choice", ("sqlite", "json", "both"), "sqlite"),
+    "show_logs": ("bool", False),
+    "health_check": ("bool", False),
+    "health_token": ("text", None),
+    "health_stale_hours": ("int", 1, 72, 2),
+    "hide_drops_for_guests": ("bool", True),
+    "hide_channels_for_guests": ("bool", True),
+    "hide_unfollowed_after_days": ("int", 0, 3650, 14),
 }
 ERANIO_BLOCK = "ERANIO_CONFIG"
 BACKUP_SUFFIX = ".eranio.bak"

@@ -16,7 +16,7 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from TwitchChannelPointsMiner.classes.Settings import FollowersOrder, Settings
 from TwitchChannelPointsMiner.constants import GQLOperations
-from TwitchChannelPointsMiner.eranio import streak, streak_history
+from TwitchChannelPointsMiner.eranio import analytics_store, follows, streak, streak_history
 from TwitchChannelPointsMiner.utils import _millify
 
 logger = logging.getLogger(__name__)
@@ -332,6 +332,11 @@ def reset_baseline_if_needed():
         STATE.baseline_dirty = True
 
 
+def baseline_doc():
+    name = os.path.basename(STATE.baseline_path or "")
+    return name.removesuffix(".json") or analytics_store.DOC_BASELINE
+
+
 def load_baseline():
     today = datetime.now().strftime("%Y-%m-%d")
     STATE.day_key = today
@@ -341,7 +346,7 @@ def load_baseline():
     STATE.baseline_dirty = False
     if not STATE.baseline_path:
         return
-    payload = load_json(STATE.baseline_path, {})
+    payload = analytics_store.read_doc(baseline_doc(), STATE.baseline_path, {})
     if not isinstance(payload, dict) or payload.get("day_key") != today:
         return
     stored = payload.get("points_gained")
@@ -360,14 +365,19 @@ def load_baseline():
 def save_baseline_if_dirty():
     if not STATE.baseline_dirty or not STATE.baseline_path:
         return
-    dump_json(
-        STATE.baseline_path,
-        {
-            "schema_version": 2,
-            "day_key": STATE.day_key,
-            "points_gained": STATE.snapshot,
-        },
-    )
+    try:
+        analytics_store.write_doc(
+            baseline_doc(),
+            STATE.baseline_path,
+            {
+                "schema_version": 2,
+                "day_key": STATE.day_key,
+                "points_gained": STATE.snapshot,
+            },
+            indent=2,
+        )
+    except Exception:
+        logger.debug("Could not write %s", STATE.baseline_path, exc_info=True)
     STATE.baseline_dirty = False
 
 
@@ -462,6 +472,9 @@ def chat_banned(miner, streamer):
 def watch_streak_days(miner, streamer):
     login = streamer.username
     days = streak_history.current_days(login)
+    if not streak_history.wants_history(streamer):
+        # Not followed and not in the config: no request to Twitch.
+        return days if days is not None else 0
     if days is None and login not in STATE.streak_lookup_attempted:
         STATE.streak_lookup_attempted.add(login)
         channel_id = getattr(streamer, "channel_id", None)
@@ -479,6 +492,21 @@ def watch_streak_days(miner, streamer):
     return days if days is not None else 0
 
 
+def listed(streamer):
+    """The list shows followed and configured channels and channels with
+    real points history (not the drop-only channels in the miner's list)."""
+
+    if not follows.STATE.enabled or follows.wants(streamer):
+        return True
+    if streamer.username.lower() in analytics_store.hidden_former():
+        return False
+    history = analytics_store.has_points_history(streamer.username)
+    if history is not None:
+        return history
+    points = streamer.channel_points
+    return isinstance(points, (int, float)) and points > 0
+
+
 def build_rows(miner):
     def sort_key(streamer):
         points = streamer.channel_points
@@ -486,6 +514,8 @@ def build_rows(miner):
 
     rows = []
     for streamer in sorted(list(miner.streamers), key=sort_key, reverse=True):
+        if not listed(streamer):
+            continue
         points = streamer.channel_points
         points_value = points if isinstance(points, (int, float)) else 0
         days = watch_streak_days(miner, streamer)

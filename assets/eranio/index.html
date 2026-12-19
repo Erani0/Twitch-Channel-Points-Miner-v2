@@ -58,15 +58,6 @@
     </div>
     <div class="container">
         
-        <!-- Header HUD -->
-        <header class="columns is-vcentered" id="header">
-            <div class="column has-text-centered-mobile">
-                <a href="#" class="header-banner">
-                    <img width="380" src="{{url_for('static', filename='banner.png')}}" alt="banner">
-                </a>
-            </div>
-        </header>
-
         <!-- Control Toolbar HUD -->
         <section class="hud-toolbar">
             <div class="toolbar-left">
@@ -120,10 +111,12 @@
                 {% if settings_enabled %}
                 <a class="button is-small" href="/settings"><span class="icon is-small"><i class="fas fa-cog"></i></span><span>Einstellungen</span></a>
                 {% endif %}
+                {% if show_logs %}
                 <label class="hud-checkbox" id="toggle-log-label">
                     <input type="checkbox" id="log">
                     <span>Logs</span>
                 </label>
+                {% endif %}
                 <label class="hud-checkbox">
                     <input type="checkbox" checked id="annotations">
                     <span>Annotations</span>
@@ -140,17 +133,34 @@
         </section>
 
         <!-- Now watching -->
+        {% if not hide_channels and not hide_drops %}
         <section class="box" id="watching-box">
             <div class="watching-title">Now watching</div>
             <div id="watching-list" class="watching-list"></div>
             <div id="watching-note" class="watching-note" style="display: none;"></div>
         </section>
+        {% endif %}
 
         <!-- Main HUD Layout Grid -->
         <div class="hud-layout">
             <!-- Left Panel: Streamers List -->
             <aside class="streamers-sidebar" id="streamers-sidebar-panel">
                 <div class="tabs">
+                    {% if guest_mode %}
+                    <div id="auth-box" style="font-size:12px;margin:4px 0">
+                        {% if guest %}
+                        <input type="password" id="auth-password" placeholder="Passwort" style="width:60%">
+                        <button class="button is-small" id="auth-login" type="button">Anmelden</button>
+                        <div id="auth-error" style="color:#ff6b6b"></div>
+                        {% else %}
+                        <button class="button is-small" id="auth-logout" type="button">Abmelden</button>
+                        {% endif %}
+                    </div>
+                    {% endif %}
+                    <div id="version-label" style="font-size:11px;opacity:.7">{{version_label}}</div>
+                    <div id="import-banner" style="display:none;font-size:12px;margin:4px 0"></div>
+                    <label style="font-size:12px;display:block;margin:4px 0"><input type="checkbox" id="show-former"> Ehemals gefolgte anzeigen</label>
+                    {% if hide_channels %}<div style="font-size:12px;opacity:.8">Bitte anmelden, um die Kanäle zu sehen.</div>{% endif %}
                     <ul id="streamers-list"></ul>
                 </div>
             </aside>
@@ -168,11 +178,14 @@
         </div>
 
         <!-- Drops -->
+        {% if not hide_drops %}
         <section class="drops-section" id="drops-panel">
             <div id="drops-content"></div>
         </section>
+        {% endif %}
 
         <!-- Terminal Live Log Output Panel -->
+        {% if show_logs %}
         <section class="log-section" id="log-panel">
             <div class="box" id="log-box" style="display: none;">
                 <div class="log-tools">
@@ -180,10 +193,15 @@
                         <span class="icon is-small"><i class="fas fa-pause log-pause-icon"></i></span>
                         <span class="log-pause-label">Pause</span>
                     </button>
+                    <button class="button is-small" id="log-collapse" type="button">
+                        <span class="icon is-small"><i class="fas fa-chevron-up"></i></span>
+                        <span>Ein-/Ausklappen</span>
+                    </button>
                 </div>
                 <pre id="log-content">In your run.py file set save=True in logger_settings to save logs to a file.&#10;&#13;</pre>
             </div>
         </section>
+        {% endif %}
 
         <!-- Sticky Bottom Tab bar for Mobile Handys -->
         <nav class="mobile-nav-tabs">
@@ -195,14 +213,18 @@
                 <i class="fas fa-user-friends"></i>
                 <span>Streamers</span>
             </button>
+            {% if not hide_drops %}
             <button class="mobile-nav-btn" id="btn-tab-drops" onclick="switchMobileTab('drops', this)">
                 <i class="fas fa-gift"></i>
                 <span>Drops</span>
             </button>
+            {% endif %}
+            {% if show_logs %}
             <button class="mobile-nav-btn" id="btn-tab-logs" onclick="switchMobileTab('logs', this)">
                 <i class="fas fa-terminal"></i>
                 <span>Logs</span>
             </button>
+            {% endif %}
         </nav>
     </div>
 

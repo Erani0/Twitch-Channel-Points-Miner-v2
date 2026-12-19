@@ -3,6 +3,8 @@
 """Stable application runner and Docker configuration compatibility layer."""
 
 import argparse
+import dis
+import gc
 import hashlib
 import logging
 import math
@@ -14,11 +16,22 @@ import time
 import types
 from pathlib import Path
 
-from TwitchChannelPointsMiner.config_editor import ConfigEditError, migrate_web_config
+from TwitchChannelPointsMiner.config_editor import (
+    CONFIG_FILE_MUTEX,
+    WEB_CONFIG_FILENAME,
+    ConfigEditError,
+    migrate_web_config,
+)
 from TwitchChannelPointsMiner.config_migration import (
+    ConfigChangedError,
     ConfigMigrationError,
     convert_runner,
+    late_import_repair,
+    late_imports_backup,
     migrate_config,
+    reads_text,
+    update_current_version_backup,
+    write_config,
 )
 
 DEFAULT_CONFIG_DIR = Path("/usr/src/app/config")
@@ -27,7 +40,15 @@ DEFAULT_CONFIG_TEMPLATE = Path("/usr/src/app/config.example.py")
 logger = logging.getLogger(__name__)
 
 
-def _load_config(path):
+def _load_config(path: Path, attempts: int = 3) -> types.ModuleType:
+    # The dashboard writes config.py under this lock, and so does a repair
+    # below: migrate and read it under it too, so neither a migration nor
+    # this read sees a write in progress.
+    with CONFIG_FILE_MUTEX:
+        return _load_config_locked(path, attempts)
+
+
+def _load_config_locked(path: Path, attempts: int) -> types.ModuleType:
     try:
         migrated = migrate_config(path)
     except (ConfigMigrationError, OSError) as error:
@@ -49,34 +70,75 @@ def _load_config(path):
         ) from error
     if migrated_dashboard:
         logger.info("Migrated dashboard configuration into %s", path)
-    source = path.read_text(encoding="utf-8")
-    module = types.ModuleType("twitch_miner_user_config")
-    module.__file__ = str(path)
-    # Configs generated before StreamerSource was added to the migration output
-    # can already contain streamer_source_priority without its import. The audit
-    # marker lets us support those generated files without masking mistakes in
-    # user-authored configs.
-    if path.with_name(".converted-from-run-py").is_file():
-        from TwitchChannelPointsMiner.classes.Settings import StreamerSource
-
-        module.StreamerSource = StreamerSource
-    try:
-        exec(compile(source, str(path), "exec"), module.__dict__)
-    except NameError as error:
-        traceback = error.__traceback__
-        while traceback.tb_next is not None:
-            traceback = traceback.tb_next
-        if traceback.tb_frame.f_code.co_filename != str(path):
-            raise
-        name = getattr(error, "name", None) or "A name"
-        raise RuntimeError(
-            f"Configuration error in {path}: {name} is used but not defined. "
-            "Add or correct the required import."
-        ) from error
+    raw = path.read_bytes()
+    # Decoded as read_text() would, with universal newlines.
+    original_source = source = (
+        raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    )
+    # Each repair moves one import the config's own load showed is read
+    # before it runs, so there is at most one per name the migration imports.
+    moved: list[str | None] = []
+    while True:
+        if moved:
+            # Free the failed run's module and frames first (its functions
+            # and globals reference each other), so what it holds, such as an
+            # open file or a lock, is released before the config runs again.
+            gc.collect()
+        try:
+            module = _exec_config(path, source)
+            break
+        except NameError as error:
+            traceback = error.__traceback__
+            # Not None: a caught exception holds the traceback of the frames
+            # it was raised through, this one included.
+            assert traceback is not None
+            while traceback.tb_next is not None:
+                traceback = traceback.tb_next
+            if traceback.tb_frame.f_code.co_filename != str(path):
+                raise
+            name = getattr(error, "name", None)
+            # UnboundLocalError and an unset free variable come from a
+            # function's own binding, which a module import can't supply.
+            repaired = (
+                late_import_repair(original_source, [*moved, name], path.name)
+                if type(error) is NameError
+                and name
+                and name not in moved
+                and _reads_a_global(traceback, name)
+                else None
+            )
+            if repaired is None:
+                raise RuntimeError(
+                    f"Configuration error in {path}: {name or 'A name'} is used "
+                    "but not defined. Add or correct the required import."
+                ) from error
+            moved.append(name)
+            source = repaired
+            traceback = None
     required = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
     missing = [name for name in required if not hasattr(module, name)]
     if missing:
         raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
+    # The bytes this module ran, so the watcher takes neither them nor the
+    # repair saved below for an edit, and still sees one saved meanwhile.
+    loaded_digest = hashlib.sha256(raw).digest()
+    if moved:
+        loaded_digest = _save_late_import_repair(
+            path, original_source, source, moved, loaded_digest
+        )
+        if loaded_digest is None:
+            # The file changed while it loaded: load the newer one instead,
+            # so the miner doesn't start with settings the file no longer has.
+            if attempts > 1:
+                # Release what the discarded run holds before the newer runs.
+                del module
+                gc.collect()
+                return _load_config_locked(path, attempts - 1)
+            raise RuntimeError(
+                f"{path} kept changing while it loaded. Start again once it is "
+                "saved."
+            )
+    module.__loaded_digest__ = loaded_digest
     # Schema migration removes conventional password entries from disk. Keep
     # the runtime guard for dynamically assembled dictionaries that cannot be
     # rewritten safely without executing user configuration first.
@@ -86,6 +148,113 @@ def _load_config(path):
             "authentication uses the TV activation flow."
         )
     return module
+
+
+# The instructions that look a name up in the module (or a class body, then
+# the module); a module import supplies the name for these only.
+_GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
+
+
+def _reads_a_global(traceback, name):
+    """Whether the NameError at traceback came from a module-level lookup
+    (in a function, a class body or the module), rather than an enclosing
+    function's variable that isn't set yet."""
+    code = traceback.tb_frame.f_code
+    for instruction in dis.get_instructions(code):
+        if instruction.offset == traceback.tb_lasti:
+            return instruction.opname in _GLOBAL_LOADS
+    return name not in code.co_freevars
+
+
+def _exec_config(path, source):
+    module = types.ModuleType("twitch_miner_user_config")
+    module.__file__ = str(path)
+    # Configs generated before StreamerSource was added to the migration output
+    # can already contain streamer_source_priority without its import. The audit
+    # marker lets us support those generated files without masking mistakes in
+    # user-authored configs.
+    if path.with_name(".converted-from-run-py").is_file():
+        from TwitchChannelPointsMiner.classes.Settings import StreamerSource
+
+        # A module takes any attribute; typeshed's ModuleType declares none
+        # beyond its own.
+        module.StreamerSource = StreamerSource  # type: ignore[attr-defined]
+    exec(compile(source, str(path), "exec"), module.__dict__)
+    return module
+
+
+def _save_late_import_repair(path, original_source, source, moved, loaded_digest):
+    """Save the imports _load_config moved to the top of config.py.
+
+    Returns the digest of what config.py holds for the loaded module: the
+    saved repair, or loaded_digest when it wasn't saved. Returns None when
+    config.py no longer holds original_source, and leaves it as it is.
+    """
+    imports = "imports" if len(moved) > 1 else "import"
+    loaded = (
+        f"{path} used {', '.join(moved)} above the {imports} an earlier "
+        f"migration placed below that use, so loading it added the {imports} "
+        "at the top of the file. Its top-level code ran "
+        f"{len(moved) + 1} times while loading."
+    )
+    # Not config.py.v<N>.bak: the next schema upgrade keeps the repaired file
+    # under that name, and would refuse to replace a backup that differs.
+    backup = late_imports_backup(path)
+    changed = (
+        "%s The file changed while it loaded, so the repair wasn't saved and "
+        "the newer file is loaded instead."
+    )
+    try:
+        # The dashboard writes config.py under this lock. Hold it and save
+        # only over the text that was loaded, so a newer edit isn't lost.
+        with CONFIG_FILE_MUTEX:
+            if not reads_text(path, original_source):
+                logger.warning(changed, loaded)
+                return None
+            # Not in place when the file can't be replaced, as on a Docker
+            # bind mount of the file itself: a write that fails part way
+            # there could leave it damaged, while the repair runs anyway.
+            written = write_config(
+                path,
+                original_source,
+                source,
+                backup,
+                expected=original_source,
+                in_place=False,
+            )
+            # The late-imports backup holds the replaced text now. A copy of
+            # it a password removal kept gets the repair too, so the next
+            # schema upgrade can reuse it. When that fails, the copy stays:
+            # recovery can still use it, and the upgrade replaces it.
+            stale = update_current_version_backup(path, original_source, source)
+    except ConfigChangedError:
+        logger.warning(changed, loaded)
+        return None
+    except (ConfigMigrationError, OSError, ValueError) as error:
+        if not reads_text(path, original_source):
+            logger.warning(changed, loaded)
+            return None
+        logger.warning(
+            "%s This start uses the repaired copy, but it couldn't be saved "
+            "(%s): add the import near the top of %s yourself.",
+            loaded,
+            error,
+            path.name,
+        )
+        return loaded_digest
+    logger.warning("%s The original is kept as %s.", loaded, backup.name)
+    if stale is not None:
+        logger.warning(
+            "%s couldn't be updated with the repair, so it still holds the "
+            "text from before it, like %s. The next schema upgrade replaces "
+            "it while %s is kept.",
+            stale.name,
+            backup.name,
+            backup.name,
+        )
+    # What was saved, not what the file holds by now: an edit saved since
+    # hasn't been loaded.
+    return hashlib.sha256(written).digest()
 
 
 def _streamer_username(streamer):
@@ -98,7 +267,10 @@ def _config_digest(path):
 
 
 def _freeze(value):
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if isinstance(value, bool):
+        # Apart from 1 and 0, which the miner doesn't read as on and off.
+        return ("bool", value)
+    if value is None or isinstance(value, (int, float, str)):
         return value
     if isinstance(value, dict):
         return tuple(sorted((key, _freeze(item)) for key, item in value.items()))
@@ -123,32 +295,69 @@ def _streamer_settings_snapshot(streamer):
     return _freeze(getattr(streamer, "settings", None))
 
 
+def _mined_streamers(config):
+    """STREAMERS, or none while the Explicit streamers source is off."""
+    if config.MINE_CONFIG.get("streamers_enabled", True) is not True:
+        return []
+    return list(config.STREAMERS)
+
+
+def _settings(mine_config, defaults):
+    """The settings' values with their types: the miner turns a switch on
+    only when it `is True`, so 1 -> True is a change although 1 == True."""
+    return tuple(
+        (type(value), value)
+        for value in (
+            mine_config.get(key, default) for key, default in defaults.items()
+        )
+    )
+
+
+def _switch_on(settings):
+    """Whether the first of _settings' values turns its switch on."""
+    return settings[0][1] is True
+
+
 def _watch_config(path, miner, initial_config, interval):
     from TwitchChannelPointsMiner.classes.Settings import Events
 
-    digest = _config_digest(path)
-    known_streamers = {
-        _streamer_username(streamer) for streamer in initial_config.STREAMERS
-    }
+    # What the initial load ran: an edit saved since then is still new.
+    digest = getattr(initial_config, "__loaded_digest__", None) or _config_digest(path)
+    initial_streamers = _mined_streamers(initial_config)
+    known_streamers = {_streamer_username(streamer) for streamer in initial_streamers}
     streamer_snapshot = {
         _streamer_username(streamer): _streamer_settings_snapshot(streamer)
-        for streamer in initial_config.STREAMERS
+        for streamer in initial_streamers
     }
     live_categories = initial_config.MINE_CONFIG.setdefault("categories", [])
-    hot_reload_mine_defaults = {
+    hot_reload_mine_defaults: dict[str, object] = {
+        "categories_enabled": True,
         "wildcard_categories": False,
         "wildcard_category_limit": 10,
         "wildcard_category_streamer_limit": 1,
         "wildcard_category_pin_active": True,
+        "wildcard_quests": False,
         "category_drops_override_streamers": False,
     }
     for key, default in hot_reload_mine_defaults.items():
         initial_config.MINE_CONFIG.setdefault(key, default)
-    hot_reload_mine_keys = ("categories", *hot_reload_mine_defaults)
-    live_hot_reload_settings = tuple(
-        initial_config.MINE_CONFIG.get(key, default)
-        for key, default in hot_reload_mine_defaults.items()
+    # The Followers and Badge campaigns switches, applied by the miner's
+    # refresh_followers and refresh_badge_drops.
+    followers_defaults = {"followers": False, "followers_watch_streak": None}
+    badge_defaults = {"auto_mine_badge_drops": False}
+    # streamers_enabled applies through the STREAMERS additions and removals.
+    hot_reload_mine_keys = (
+        "categories",
+        "streamers_enabled",
+        *hot_reload_mine_defaults,
+        *followers_defaults,
+        *badge_defaults,
     )
+    live_hot_reload_settings = _settings(
+        initial_config.MINE_CONFIG, hot_reload_mine_defaults
+    )
+    live_followers = _settings(initial_config.MINE_CONFIG, followers_defaults)
+    live_badges = _settings(initial_config.MINE_CONFIG, badge_defaults)
     restart_snapshot = {
         "miner": _freeze(initial_config.MINER_CONFIG),
         "analytics": _freeze(initial_config.ANALYTICS_CONFIG),
@@ -173,7 +382,8 @@ def _watch_config(path, miner, initial_config, interval):
                 continue
             updated = _load_config(path)
             updated_streamers = {
-                _streamer_username(streamer): streamer for streamer in updated.STREAMERS
+                _streamer_username(streamer): streamer
+                for streamer in _mined_streamers(updated)
             }
             additions = [
                 streamer
@@ -182,10 +392,44 @@ def _watch_config(path, miner, initial_config, interval):
             ]
             if additions:
                 miner.add_streamers(additions)
+                known_streamers |= {
+                    _streamer_username(streamer) for streamer in additions
+                }
+            # After the additions, so a channel added to STREAMERS isn't
+            # loaded with a followed channel's settings, and before the
+            # removals, so one that leaves STREAMERS and is followed stays.
+            followers_turned_off = False
+            updated_followers = _settings(updated.MINE_CONFIG, followers_defaults)
+            if updated_followers != live_followers:
+                for key, default in followers_defaults.items():
+                    initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
+                        key, default
+                    )
+                applied = miner.refresh_followers(initial_config.MINE_CONFIG)
+                followers_turned_off = _switch_on(live_followers) and not _switch_on(
+                    updated_followers
+                )
+                if applied is not False:
+                    live_followers = updated_followers
+                # else the follow list couldn't be loaded and Followers stays
+                # off: the next reload sees the change again and retries.
             removals = set(known_streamers) - set(updated_streamers)
             if removals:
                 miner.remove_streamers(removals)
             known_streamers = set(updated_streamers)
+            updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
+            badges_switched = updated_badges != live_badges
+            badges_on = _switch_on(updated_badges)
+            badges_turned_off = _switch_on(live_badges) and not badges_on
+            if badges_switched:
+                for key, default in badge_defaults.items():
+                    initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
+                        key, default
+                    )
+                if not badges_on:
+                    # Before the categories, which may load what it retires.
+                    miner.refresh_badge_drops(initial_config.MINE_CONFIG)
+                    live_badges = updated_badges
             updated_streamer_snapshot = {
                 username: _streamer_settings_snapshot(streamer)
                 for username, streamer in updated_streamers.items()
@@ -197,14 +441,15 @@ def _watch_config(path, miner, initial_config, interval):
             )
 
             updated_categories = list(updated.MINE_CONFIG.get("categories", []))
-            updated_hot_reload_settings = tuple(
-                updated.MINE_CONFIG.get(key, default)
-                for key, default in hot_reload_mine_defaults.items()
+            updated_hot_reload_settings = _settings(
+                updated.MINE_CONFIG, hot_reload_mine_defaults
             )
+            categories_refreshed = False
             if (
                 updated_categories != live_categories
                 or updated_hot_reload_settings != live_hot_reload_settings
             ):
+                categories_refreshed = True
                 live_categories[:] = updated_categories
                 for key, default in hot_reload_mine_defaults.items():
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
@@ -212,6 +457,33 @@ def _watch_config(path, miner, initial_config, interval):
                     )
                 live_hot_reload_settings = updated_hot_reload_settings
                 miner.refresh_categories(initial_config.MINE_CONFIG)
+            elif (removals or followers_turned_off or badges_turned_off) and (
+                (
+                    initial_config.MINE_CONFIG.get("categories_enabled", True) is True
+                    and live_categories
+                )
+                or initial_config.MINE_CONFIG.get("wildcard_categories") is True
+                or initial_config.MINE_CONFIG.get("wildcard_quests") is True
+            ):
+                # A channel that left STREAMERS, Followers or the badge
+                # campaigns (or whose source was turned off) may still be
+                # live in a mined category. Startup would load it from there,
+                # so look again now instead of waiting for the next scheduled
+                # refresh.
+                miner.refresh_categories(initial_config.MINE_CONFIG)
+            if badges_on and (
+                badges_switched
+                or removals
+                or followers_turned_off
+                or categories_refreshed
+            ):
+                # Last, so the check sees what the other sources kept. Badge
+                # discovery skips a channel another source has loaded, so one
+                # those sources just retired may be a badge channel now, as
+                # startup would load it.
+                miner.refresh_badge_drops(initial_config.MINE_CONFIG, check=True)
+            # Once applied: a reload that fails before retries it.
+            live_badges = updated_badges
 
             updated_restart_snapshot = {
                 "miner": _freeze(updated.MINER_CONFIG),
@@ -236,7 +508,7 @@ def _watch_config(path, miner, initial_config, interval):
                 )
             streamer_snapshot = updated_streamer_snapshot
             restart_snapshot = updated_restart_snapshot
-            digest = current_digest
+            digest = getattr(updated, "__loaded_digest__", None) or current_digest
             logger.info(
                 "Configuration reloaded from %s", path, extra={"emoji": ":repeat:"}
             )
@@ -300,11 +572,85 @@ def run_config(config, path, on_miner_ready=None):
     )
     watcher.start()
     miner.mine(config.STREAMERS, **config.MINE_CONFIG)
+    restarting = miner.twitch.restart_requested.is_set()
+    if restarting:
+        # While the log listener still runs: a claim finished meanwhile
+        # notifies, and problems stopping are logged.
+        _stop_drop_claims_before_restart(miner)
+        _stop_history_before_restart()
+        _save_finished_drops_before_restart(miner)
     # Flush queued notifications, such as the forced alert explaining why the
     # miner stopped or is restarting, before the process exits or is replaced.
     miner.queue_listener.stop()
-    if miner.twitch.restart_requested.is_set():
+    if restarting:
         restart_process()
+
+
+def _stop_drop_claims_before_restart(miner):
+    """Stop the drop claim threads, and wait for a claim Twitch is still
+    answering, before History's journal stops.
+
+    A requested restart skips the miner's worker shutdown, which does this
+    otherwise: a claim accepted after the journal stopped would be missing
+    from History, and ``os.execv`` would cut off one still being sent.
+    """
+
+    join_claims = getattr(miner.twitch, "join_drop_claim_workers", None)
+    if join_claims is None:
+        return
+    try:
+        still_running = join_claims(timeout=60)
+    except Exception:
+        logger.warning(
+            "Unable to stop the drop claim threads before restarting", exc_info=True
+        )
+        return
+    if still_running:
+        logger.warning(
+            "Drop claim threads did not stop before the restart: "
+            f"{', '.join(still_running)}"
+        )
+
+
+def _save_finished_drops_before_restart(miner):
+    """Save the drops finished since ``run()`` returned, right before exec.
+
+    ``os.execv`` skips the shutdown that saves again once the workers stop,
+    and Twitch may no longer list the campaign of a drop finished in between.
+    A restart leaves the campaign sync and quest claim threads running, so
+    this comes last; a drop they finish later is still saved by the saver,
+    unless the exec cuts it off.
+
+    The gist-match evidence of the rows captured since the main loop's last
+    pass is taken first (#479): this isn't a signal handler, so it may wait
+    for the drop report's lock, which end()'s saves never do.
+    """
+    sync = getattr(miner, "sync_finished_drop_evidence", None)
+    if sync is not None:
+        sync()
+    save = getattr(miner, "save_finished_drops", None)
+    if save is not None:
+        save()
+
+
+def _stop_history_before_restart():
+    """Stop History, then end the journal run, before the process is replaced.
+
+    A requested restart skips the miner's worker shutdown, and ``os.execv``
+    runs neither ``atexit`` callbacks nor ``finally`` blocks.  The workers
+    keep writing records while History finishes its import, so the run ends
+    only after it, right before the process is replaced; the next process
+    imports what was written meanwhile, ``run_end`` included.
+    """
+
+    try:
+        from TwitchChannelPointsMiner.history import stop_history, stop_journal
+
+        if stop_history(timeout=120) is False:
+            logger.warning("History did not finish importing before the restart")
+        stop_journal()
+    except Exception:
+        logger.warning("Unable to stop History before restarting", exc_info=True)
 
 
 def restart_process():

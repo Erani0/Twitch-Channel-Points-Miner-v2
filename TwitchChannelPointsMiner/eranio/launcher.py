@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from TwitchChannelPointsMiner import runner
-from TwitchChannelPointsMiner.eranio import config_file
+from TwitchChannelPointsMiner.eranio import config_file, startcheck
 
 logger = logging.getLogger(__name__)
 
@@ -45,9 +45,11 @@ def prepare(config_dir, legacy_run_py):
 
 
 def create_first_config(config_dir, port):
-    username = os.environ.get("TWITCH_USER", "").strip()
-    if not username:
-        return "FEHLER: Es ist kein Twitch-Benutzername gesetzt (Variable TWITCH_USER)."
+    username, failure = startcheck.resolve_username(
+        os.environ.get("TWITCH_USER", "").strip()
+    )
+    if failure is not None:
+        return failure
     try:
         config_file.create_default(
             Path(config_dir) / "config.py", username, port or 5000
@@ -60,6 +62,12 @@ def create_first_config(config_dir, port):
 def run(
     port=None, config_password=None, host=None, config_dir=None, legacy_run_py=None
 ):
+    problem = startcheck.password_problem(
+        startcheck.effective_password(config_password)
+    )
+    if problem is not None:
+        print(problem, file=sys.stderr, flush=True)
+        return 1
     base = default_base_directory()
     try:
         from TwitchChannelPointsMiner.eranio import upgrade

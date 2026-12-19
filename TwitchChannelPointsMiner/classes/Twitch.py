@@ -6,6 +6,7 @@
 
 import copy
 import functools
+import inspect
 import itertools
 import json
 import logging
@@ -15,11 +16,24 @@ import re
 import string
 import time
 import unicodedata
+import uuid
+from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import choice, token_hex
-from threading import BoundedSemaphore, Event, Lock, RLock, Thread, local
+from threading import (
+    BoundedSemaphore,
+    Event,
+    Lock,
+    RLock,
+    Thread,
+    current_thread,
+    local,
+)
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -32,6 +46,10 @@ from TwitchChannelPointsMiner.classes.DropBadgeCatalog import (
     completed_signature_matches,
 )
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    CAMPAIGN_CLAIMED_KEY,
+    CLAIMABLE_GROUP_STATUS,
+    CLAIMED_GROUP_STATUSES,
+    FINISHED_GROUP_KEY,
     Campaign,
     CampaignChannelScope,
     campaign_channel_scope,
@@ -45,20 +63,35 @@ from TwitchChannelPointsMiner.classes.entities.Drop import (
     utc_now,
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    TrackSelections,
+    asks_for_no_watch_time,
     campaign_from_reward_groups,
+    in_reward_category,
+    is_repeat_drop_id,
     is_watch_reward_campaign,
     is_watch_reward_listing,
+    lane_choice_tracks,
+    lane_drop_selected,
+    lane_drop_tracks,
+    laned_tracks,
     repeat_drop_id,
     repeat_drop_name,
     reward_category_views,
+    reward_group_errors_matter,
+    unwatchable_reward_groups,
+    waits_for_lane_selection,
+    watch_reward_categories,
     with_claim_instance_ids,
     with_reward_category,
 )
+from TwitchChannelPointsMiner.classes.entities.Stream import Stream
 from TwitchChannelPointsMiner.classes.entities.Streamer import (
-    discovery_source,
     discovery_sources,
     is_category_tier,
     is_drop_discovered,
+    streamer_refresh_lock,
+    streamer_state_generation,
+    streamer_state_lock,
 )
 from TwitchChannelPointsMiner.classes.Exceptions import (
     CategoryLookupFailedException,
@@ -72,10 +105,16 @@ from TwitchChannelPointsMiner.classes.gql.Errors import (
     is_persisted_query_not_found,
 )
 from TwitchChannelPointsMiner.classes.gql.Integration import GQLFactory
+from TwitchChannelPointsMiner.classes.MinuteWatchedSelector import (
+    MinuteWatchedSelection,
+    MinuteWatchedSelectionHooks,
+    MinuteWatchedSelector,
+)
+from TwitchChannelPointsMiner.classes.SavedDropMarks import SavedDropMarks
 from TwitchChannelPointsMiner.classes.Settings import (
+    DROPS_FILE_MUTEX,
     Events,
     FollowersOrder,
-    Priority,
     Settings,
     StreamerSource,
 )
@@ -90,9 +129,20 @@ from TwitchChannelPointsMiner.constants import (
     DROP_ID,
     URL,
     USER_AGENTS,
+    WATCH_STREAK_MAX_MINUTES_DEFAULT,
     GQLOperations,
 )
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
+from TwitchChannelPointsMiner.FinishedDropsState import (
+    EVIDENCE_FIELDS as FINISHED_DROP_EVIDENCE_FIELDS,
+)
+from TwitchChannelPointsMiner.FinishedDropsState import (
+    FinishedDropRepeat,
+    finished_drop_evidence_entry,
+    normalize_finished_drop_evidence,
+    normalize_finished_drop_repeats,
+)
+from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.logger import (
     ANDROID_LOGIN_COLOR,
     SKIP_NOTIFICATIONS,
@@ -120,10 +170,72 @@ DROP_FULL_INVENTORY_SYNC_SECONDS = 15 * 60
 DROP_SESSION_BREAKER_SECONDS = 60 * 60
 # How long a pending claim survives Inventory reads that do not list its drop.
 DROP_PENDING_CLAIM_MISSING_GRACE_SECONDS = 5 * 60
+# How long a listing's word on a campaign is kept after the last listing to
+# name it and after its end date (if it has one), when no stored record of
+# it remains (see __note_listing_word).
+WATCH_REWARD_LISTING_WORD_GRACE = timedelta(hours=24)
 # How long a light pass's minutes stay comparable with a late Inventory reply.
 DROP_LIGHT_PATCH_MEMORY_SECONDS = 10 * 60
 # Two PubSub progress messages this close together can arrive out of order.
 DROP_PROGRESS_EVENT_REORDER_SECONDS = 60
+# A finished drop is kept across restarts until this long after its campaign
+# ends, or for FINISHED_DROP_UNKNOWN_END_SECONDS from when it was recorded when
+# that end is unknown. Long, as keeping one costs only a line: Twitch can
+# extend a campaign while the miner is stopped, past the end it was recorded
+# with, and an ID already dropped can't be extended back.
+FINISHED_DROP_EXPIRY_GRACE = timedelta(days=365)
+FINISHED_DROP_UNKNOWN_END_SECONDS = 365 * 24 * 60 * 60
+# The saved status of a captured report row still awaiting its claim (see
+# Twitch.__save_drop_snapshot_if_new). Never written to the report itself.
+CAPTURED_AWAITING_CLAIM = "captured_awaiting_claim"
+# How long a change to the record waits for its lock before it is appended to
+# the unlocked updates instead. Held for no more than a dict copy, the lock is
+# only held longer by a thread a signal handler interrupted.
+FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS = 1
+# How long a worker thread finishing a claim or a pass waits for the in-memory
+# drop report (analytics_mutex) to take its captured rows' gist-match evidence
+# (see Twitch.sync_finished_drop_evidence). Held only for in-memory updates,
+# the lock is held longer only by the main thread interrupted by end(), which
+# then waits for this worker: without a bound, shutdown would wait for it in
+# vain.
+FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS = 5
+# Versions of the held gist-match evidence (see Twitch.finished_drop_evidence_
+# state): from one counter, so no two assignments ever share a version, and a
+# save that marked one saved can't take a later assignment for it.
+_FINISHED_DROP_EVIDENCE_VERSIONS = itertools.count(1)
+# Taken only to create a Twitch's list of evidence added without the record
+# lock, the first time one is added (see __add_unlocked_finished_drop_evidence):
+# Twitch.__init__ doesn't create it. A leaf, never taken by a save.
+_FINISHED_DROP_UNLOCKED_EVIDENCE_CREATE_LOCK = Lock()
+# How much later a recorded finished drop's new expiry must be to count as a
+# change. A drop whose campaign end is unknown is stamped a year from now each
+# time it is seen (every light pass, for one), which would otherwise rewrite
+# the file every pass. A shorter extension is lost to a year's grace.
+FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS = 24 * 60 * 60
+
+# A drop a channel's listing reports claimable but waiting for a game
+# account link counts finished for at least this long after a listing last
+# said so. A channel the miner loads reads it again on every campaign check;
+# with none left, the drop's category comes back to the account-wide
+# evaluation, whose channel check reads it again, so an account linked
+# meanwhile hands the drop back to the claim. That evaluation runs only at
+# the category refresh interval, so the wait is twice that interval (with
+# its jitter; Twitch.channel_listing_refresh_seconds, set by the miner) when
+# that is longer: a drop still waiting would otherwise come back to the
+# watch before the next listing could confirm it (see
+# __reward_group_link_wait_seconds).
+REWARD_GROUP_LINK_WAIT_SECONDS = 60 * 60
+# A channel listing's word for a drop is forgotten only this long after its
+# campaign ended, not at the end itself. The campaign sync's entities decide
+# whether a streamer still has drops to watch, and their dates are checked
+# when they are built: an ended campaign stays watchable in them until the
+# next refresh of the campaigns (sync_campaigns, every 15 minutes, a failed
+# one retried every 5 while the old entities stay) leaves it out. Forgotten
+# before that, its drops would stop counting finished and the stale entity
+# would hand the channel the Drops slot again. Like the link wait, it is at
+# least twice the category refresh interval when that is longer (see
+# __reward_group_prune_grace_seconds).
+REWARD_GROUP_PRUNE_GRACE_SECONDS = 60 * 60
 _drop_progress_lock_init = Lock()
 # How often a continuing gist stand-down is reported again at full level.
 GIST_STAND_DOWN_REMINDER_SECONDS = 3600
@@ -156,9 +268,62 @@ _WATCH_REWARD_FALLBACK_LOCK = Lock()
 _WATCH_REWARD_REQUEST_ORDER = itertools.count(1)
 
 
+def _reward_claim_already_sent(drop, **kwargs) -> bool:
+    # The sync's claim callback for a watch-earned reward: its claims are
+    # sent in one pass (see __claim_waiting_watch_rewards_by_deadline), and
+    # one the sync still finds waiting was refused there.
+    return False
+
+
+_WATCH_REWARD_CLAIM_PASS_FALLBACK_LOCK = RLock()
+
+
+def _watch_reward_claim_pass_lock(twitch):
+    # Same defensive getattr as below: some tests build Twitch via __new__.
+    return (
+        getattr(twitch, "watch_reward_claim_pass_lock", None)
+        or _WATCH_REWARD_CLAIM_PASS_FALLBACK_LOCK
+    )
+
+
 def _watch_reward_lock(twitch):
     # Same defensive getattr as below: some tests build Twitch via __new__.
     return getattr(twitch, "watch_reward_lock", None) or _WATCH_REWARD_FALLBACK_LOCK
+
+
+_DROP_REPORT_ORDER_FALLBACK_LOCK = RLock()
+
+
+def _drop_report_order_lock(twitch):
+    # Same defensive getattr as above.
+    return (
+        getattr(twitch, "drop_report_order_lock", None)
+        or _DROP_REPORT_ORDER_FALLBACK_LOCK
+    )
+
+
+# Held across a read-modify-write of a report file, so two writers of the same
+# file never lose each other's row. Only ever around the file: the in-memory
+# report (drop_report_state) is under analytics_mutex, which is never held
+# across disk I/O, so a stalled write keeps no reader of that report waiting.
+_DROPS_REPORT_FILE_FALLBACK_LOCK = RLock()
+_NOW_WATCHING_FILE_FALLBACK_LOCK = Lock()
+
+
+def _drops_report_file_lock(twitch):
+    # Same defensive getattr as above.
+    return (
+        getattr(twitch, "drops_report_file_lock", None)
+        or _DROPS_REPORT_FILE_FALLBACK_LOCK
+    )
+
+
+def _now_watching_file_lock(twitch):
+    # Same defensive getattr as above.
+    return (
+        getattr(twitch, "now_watching_file_lock", None)
+        or _NOW_WATCHING_FILE_FALLBACK_LOCK
+    )
 
 
 def _channel_progress_query_lock(twitch):
@@ -212,6 +377,11 @@ CHANNEL_BAN_RETRY_SECONDS = 5 * 60
 # after the snapshot can only be miscounted for this long.
 INVENTORY_PROGRESS_OVERLAY_SECONDS = 900
 PROMPT_CLAIM_DEBOUNCE_SECONDS = 300
+# How often a PubSub claim worker waiting for a running claim pass checks
+# whether the miner is stopping.
+DROP_CLAIM_LOCK_POLL_SECONDS = 1.0
+# How long a PubSub claim worker waits for a running claim pass.
+DROP_CLAIM_LOCK_WAIT_SECONDS = 300
 # Twitch can accept a claim while the inventory keeps listing the drop as
 # unclaimed. Wait this long before claiming the same drop instance again.
 ACCEPTED_CLAIM_RETRY_SECONDS = 60 * 60
@@ -223,6 +393,13 @@ WATCH_REWARD_LOOKUP_RETRY_SECONDS = 60 * 60
 # the miner watches refreshes it on every campaign check, well inside this.
 WATCH_REWARD_PROGRESS_REFRESH_SECONDS = 10 * 60
 WATCH_REWARD_FINISHED_REFRESH_SECONDS = 60 * 60
+# How long before a reward campaign ends a claim Twitch did not accept is
+# sent once more, when the next try would otherwise come after the end.
+WATCH_REWARD_LAST_CLAIM_SECONDS = 2 * 60
+# How often the claim thread, waiting to send a refused claim again, looks
+# whether the miner is stopping. Whatever stops it, the thread is gone
+# within this long, and the shutdown that joins it waits no longer.
+WATCH_REWARD_CLAIM_STOP_CHECK_SECONDS = 1
 # How many channels one such read may ask, in all and per category, before
 # it gives up until the next evaluation.
 WATCH_REWARD_REFRESH_CHANNEL_LIMIT = 4
@@ -230,9 +407,17 @@ WATCH_REWARD_REFRESH_CHANNEL_LIMIT = 4
 # name is still watched for after the last channel listing that reported it.
 WATCH_REWARD_UNLISTED_SECONDS = 30 * 60
 WATCH_REWARD_REFRESH_CHANNELS_PER_CATEGORY = 2
+# How many times in a row the read of a reward campaign whose progress was
+# never read is made again WATCH_REWARD_PROGRESS_REFRESH_SECONDS after one no
+# channel answered, before it is left to the ordinary category refresh. Each
+# costs a category refresh, and channels may keep leaving the campaign out
+# for as long as it runs (one the account already finished, say).
+WATCH_REWARD_UNREAD_RETRIES = 3
 # How long after a reward drop's window started over a progress snapshot with
-# more minutes than the stored record is taken for a copy from before it.
-WATCH_REWARD_STALE_COPY_SECONDS = 10 * 60
+# more minutes than the stored record is taken for a copy from before it. The
+# minute watcher's copy is only renewed by a full inventory sync, so this has
+# to outlast one, and one that failed and was made again.
+WATCH_REWARD_STALE_COPY_SECONDS = 2 * DROP_FULL_INVENTORY_SYNC_SECONDS
 # A claim Twitch accepted without delivering the reward, because the
 # campaign's game account is not linked. The inventory reporting the account
 # as linked retries it at once; this is only the fallback.
@@ -241,6 +426,40 @@ UNLINKED_CLAIM_RETRY_SECONDS = 6 * 60 * 60
 # the claim is forgotten: long enough to ride out short or empty responses,
 # short enough that an ended campaign leaves the daily report the same day.
 UNLINKED_CLAIM_MISSING_GRACE_SECONDS = 15 * 60
+# Default per-broadcast watch window for streak_only streamers: one broadcast
+# advances a multi-broadcast streak after only a few minutes, so watch that
+# window instead of camping the whole stream until the payout on the last one.
+STREAK_ONLY_WATCH_MINUTES = 10
+# The first broadcast of a streak advances the milestone without paying a
+# WATCH_STREAK bonus, so no points event clears the pending flag. Recheck
+# Twitch after this much locally watched time, then on this cooldown, so a
+# milestone that advances mid-broadcast does not stay pending all stream long.
+WATCH_STREAK_RECONCILE_AFTER_MINUTES = 5
+WATCH_STREAK_RECONCILE_INTERVAL_SECONDS = 3 * 60
+# Answered milestone checks a streak_only channel gets after its window
+# closes, a cooldown apart: Twitch may not have processed the window's last
+# minutes by the first one.
+WATCH_STREAK_FINAL_CHECKS = 3
+
+
+def _minute_watched_request(stream):
+    """``(request body, broadcast id)`` from one read of ``stream.payload``.
+
+    A stream refresh replaces the payload with a new list, so the body and
+    the broadcast it names always match.
+    """
+
+    payload = getattr(stream, "payload", None)
+    if not isinstance(payload, list):
+        return stream.encode_payload(), getattr(stream, "broadcast_id", None)
+    broadcast_id = None
+    try:
+        broadcast_id = payload[0]["properties"].get("broadcast_id")
+    except (IndexError, KeyError, TypeError, AttributeError):
+        pass
+    if broadcast_id in (None, ""):
+        broadcast_id = getattr(stream, "broadcast_id", None)
+    return Stream.encode(payload), broadcast_id
 
 
 class Twitch(object):
@@ -257,13 +476,15 @@ class Twitch(object):
         "twilight_build_id_pattern",
         "analytics_mutex",
         "channel_points_semaphore",
-        "drop_progress_last_saved",
-        "drop_status_last_saved",
+        "_drop_progress_marks",
+        "_drop_status_marks",
         "last_watch_status",
         "last_watch_status_logged_at",
         "drop_report_state",
+        "drop_report_captured_keys",
         "drop_inventory_progress",
         "drop_inventory_cache_lock",
+        "reward_group_finished_lock",
         "drop_progress_events",
         "drop_progress_events_lock",
         "drop_complete_last_full",
@@ -280,7 +501,22 @@ class Twitch(object):
         "drop_inventory_progress_updated_at",
         "drop_inventory_minutes_by_drop_id",
         "drop_inventory_finished_ids",
+        "restored_finished_drop_ids",
+        "finished_drop_state",
+        "finished_drop_record_saved_version",
+        "finished_drop_record_lock",
+        "finished_drop_unlocked_updates",
+        "finished_drop_evidence_state",
+        "finished_drop_unlocked_evidence",
+        "finished_drop_repeat_state",
+        "finished_drops_listener",
         "accepted_drop_ids",
+        "reward_group_finished_ids",
+        "reward_group_link_warned",
+        "reward_group_claim_warned_ends",
+        "channel_listing_refresh_seconds",
+        "reward_group_latest_status",
+        "reward_group_prune_at",
         "drop_watch_health",
         "track_drop_item_art",
         "scrape_drop_progress_on_load",
@@ -330,9 +566,17 @@ class Twitch(object):
         "evaluated_category_campaigns",
         "completed_drop_campaigns",
         "completed_drop_campaigns_lock",
+        "listing_campaign_claims",
+        "listing_claims_pruned_order",
         "inventory_completions_lock",
         "prompt_claim_lock",
         "prompt_claim_pass_lock",
+        "drop_claim_threads",
+        "drop_claim_threads_lock",
+        "drop_claim_reports",
+        "drop_claim_report_lock",
+        "drop_claim_report_writing",
+        "drop_claim_stop_event",
         "prompt_claim_last",
         "accepted_drop_claims",
         "unlinked_drop_claims",
@@ -341,12 +585,27 @@ class Twitch(object):
         "campaign_game_slugs",
         "watch_reward_campaigns",
         "watch_reward_lock",
+        "drop_report_order_lock",
+        "drops_report_file_lock",
+        "now_watching_file_lock",
         "watch_reward_lookup_failures",
+        "watch_reward_lane_wakes",
+        "watch_reward_lane_reads",
+        "watch_reward_unwatchable",
+        "watch_reward_groups_word",
+        "watch_reward_listing_word",
         "watch_reward_claim_thread",
+        "watch_reward_claim_pass_lock",
         "watch_reward_claim_requested",
+        "watch_reward_claim_retries",
+        "watch_reward_claim_taken_retries",
+        "watch_reward_claim_wake",
         "watch_reward_pending_starts",
         "watch_reward_opening_unevaluated",
         "watch_reward_finished_rows",
+        "watch_reward_earned_rows",
+        "watch_reward_unwritten_rows",
+        "reward_track_selections",
         "accepted_claim_drop_ids",
         "campaign_names",
         "reward_campaign_ids",
@@ -398,7 +657,17 @@ class Twitch(object):
             session_id=self.client_session,
         )
         self.gql = (gql_factory or GQLFactory()).create(gql_client_session)
+        # The lane this account selected on each quest track, which quest
+        # conversions follow (see __refresh_track_selections). The parser
+        # converts channel listings with it; gql stubs may have no parser.
+        self.reward_track_selections = TrackSelections()
+        if getattr(self.gql, "parser", None) is not None:
+            self.gql.parser.track_selections = self.reward_track_selections
         self.gql.on_unauthorized = self.__request_authentication_restart
+        # A failed drop claim is not retried once the miner stops.
+        self.gql.claims_cancelled = self.__claims_stopping
+        # A stop ends the wait before such a retry.
+        self.gql.claims_wait = self.__pause_claims
         self.twilight_build_id_pattern = re.compile(
             r'window\.__twilightBuildID\s*=\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"'
         )
@@ -414,15 +683,60 @@ class Twitch(object):
         self.last_watch_status = None
         self.last_watch_status_logged_at = 0
         self.drop_report_state = {}
+        # The drop_report_state keys whose captured row this session stored,
+        # or restored as finished (see restore_drop_report_state and
+        # __save_drop_claim_analytics). Under analytics_mutex.
+        self.drop_report_captured_keys = set()
         self.drop_inventory_progress = {}
         self.drop_inventory_progress_updated_at = 0
         self.drop_inventory_minutes_by_drop_id = {}
         # Drop IDs the latest inventory shows with nothing left to watch:
         # claimed, fully watched and claimable, or with an accepted claim.
         self.drop_inventory_finished_ids = frozenset()
+        # Drop IDs a previous session's report recorded as captured. Twitch
+        # can drop a campaign from the inventory as soon as its last reward is
+        # claimed, so without these a restart would make a finished campaign
+        # look unwatched while it is still advertised.
+        self.restored_finished_drop_ids = frozenset()
+        # The finished drops saved to disk, so a restart still knows them
+        # (see FinishedDropsState): ({drop_id: expires_at}, version), replaced
+        # whole so a save reads both without a lock. Changes take the record
+        # lock (a leaf); the miner saves a new version outside every lock.
+        self.finished_drop_state = ({}, 0)
+        self.finished_drop_record_saved_version = 0
+        self.finished_drop_record_lock = RLock()
+        # Changes made without the record lock (see __record_finished_drops),
+        # read by every save, and moved into the record (then removed from
+        # here) by the next change made with the lock.
+        self.finished_drop_unlocked_updates = []
+        # Called after the record changes; the miner sets it to wake its saver.
+        self.finished_drops_listener = None
+        # What each repeating reward group was last stored with, saved so a
+        # restart numbers its repeats on (see __note_repeat_drop_ids):
+        # ({(campaign ID, group ID): FinishedDropRepeat}, version), replaced
+        # whole under watch_reward_lock, so a save reads both without a lock.
+        self.finished_drop_repeat_state = (MappingProxyType({}), 0)
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
+        # Drop IDs a channel's campaign progress listing reports finished
+        # (see __remember_finished_reward_groups), the newest such listing's
+        # (request order, status, game account link to ask for, when it was
+        # read, campaign ID, end time) by drop ID, the campaigns already
+        # warned about a game account to link, and when the next entry is
+        # pruned: the earliest end time among them plus the prune grace (see
+        # __prune_ended_reward_groups).
+        self.reward_group_finished_ids = frozenset()
+        self.reward_group_latest_status = {}
+        self.reward_group_link_warned = frozenset()
+        # campaign ID -> end (or None) of the campaigns a refused claim put
+        # in reward_group_link_warned, so the ended ones are pruned too.
+        self.reward_group_claim_warned_ends = {}
+        self.reward_group_prune_at = None
+        # The longest the miner goes between two account-wide category
+        # evaluations, jitter included (None when it never repeats one); see
+        # REWARD_GROUP_LINK_WAIT_SECONDS.
+        self.channel_listing_refresh_seconds = None
         self.drop_watch_health = {}
         self.track_drop_item_art = False
         self.scrape_drop_progress_on_load = False
@@ -501,10 +815,25 @@ class Twitch(object):
         self.evaluated_category_campaigns = set()
         self.completed_drop_campaigns = set()
         self.completed_drop_campaigns_lock = Lock()
+        # See __remember_claimed_listed_campaigns.
+        self.listing_campaign_claims = {}
+        self.listing_claims_pruned_order = 0
         self.inventory_completions_lock = Lock()
         self.prompt_claim_lock = Lock()
         self.prompt_claim_pass_lock = Lock()
         self.prompt_claim_last = {}
+        # Claim threads started by a PubSub drop-claim event or a drop that
+        # reached 100%, and the event that stops them when the miner stops
+        # (stop_drop_claim_workers, join_drop_claim_workers).
+        self.drop_claim_threads = set()
+        self.drop_claim_threads_lock = RLock()
+        self.drop_claim_stop_event = Event()
+        # The report rows of quest claims Twitch accepted, written in order
+        # after the claim pass moves on, and whether a writer is draining them
+        # (see __defer_claim_report).
+        self.drop_claim_reports = deque()
+        self.drop_claim_report_lock = Lock()
+        self.drop_claim_report_writing = False
         # drop_instance_id -> monotonic time Twitch accepted its claim, or of
         # the last retry since then.
         self.accepted_drop_claims = {}
@@ -525,18 +854,83 @@ class Twitch(object):
         # last channel listing that included them (see RewardCampaign.py).
         self.watch_reward_campaigns = {}
         # Held while a record is compared with the stored one and replaced:
-        # the discovery and sync threads both store them.
+        # the discovery and sync threads both store them. Only ever for as
+        # long as that takes, never across a request or a write to disk: the
+        # claim thread and the main loop read what is due under it.
         self.watch_reward_lock = Lock()
+        # Keeps the rows of the Drops report in the order they were decided
+        # in (see __save_drop_snapshot_if_new). Held across a write to disk,
+        # which can stall, so nothing that only reads the stored records
+        # takes it. Taken after the claim locks and before the watch-reward
+        # lock, never while holding that one or the analytics mutex.
+        # Reentrant: the write is a callback, and one that came to store a
+        # record or mark a claim accepted would take it again on the same
+        # thread.
+        self.drop_report_order_lock = RLock()
+        # Held across each read-modify-write of drops_by_category.json, and
+        # only for that: analytics_mutex guards the in-memory report alone, so
+        # the main loop's read of it never waits behind a slow disk (#392).
+        # Taken after the report-order lock and before the watch-reward lock,
+        # never while holding that one or the analytics mutex. Reentrant like
+        # the report-order lock.
+        self.drops_report_file_lock = RLock()
+        # The same for now_watching.json.
+        self.now_watching_file_lock = Lock()
         # The drop each accepted claim ID was last accepted for. A repeating
         # reward group is claimed under one ID once per repeat.
         self.accepted_claim_drop_ids = {}
         # When the reward-group lookup of a campaign last failed, so it is
         # not repeated on every refresh.
         self.watch_reward_lookup_failures = {}
+        # The request order taken when a lane picked ended a quest's lookup
+        # wait, by campaign ID (see __wake_waiting_lane_lookups): a lookup
+        # sent before then sets no new wait when it fails.
+        self.watch_reward_lane_wakes = {}
+        # The reads a lane picked on a quest calls for, by campaign ID (see
+        # __order_lane_reads): its reward-group lookup and its progress,
+        # due whatever their usual waits until one answers.
+        self.watch_reward_lane_reads = {}
+        # What the reward-group lookup last said of a campaign that asks for
+        # watch time, when it found nothing to store, by campaign ID:
+        # {"order": the lookup's request order, "listing": that of the
+        # listing that said it asks for watch time, "groups": why each group
+        # was left out, or None when Twitch did not answer, "floor" and
+        # "asked": see __watch_reward_lookup_replaces and
+        # __forget_watch_reward_lookup}, or a marker once a listing says it
+        # asks for no watch time (see __forget_watch_reward_lookup). Read
+        # only for the campaign evaluation log of a campaign that has no
+        # record, so one stored later leaves it be: it still says why an
+        # evaluation that started before did not watch for it.
+        self.watch_reward_unwatchable = {}
+        # Of each quest: the request order of the newest answer about its
+        # reward groups, and whether some of them failed in it (see
+        # __note_groups_word).
+        self.watch_reward_groups_word = {}
+        # Of each quest an account-wide listing named: the request order of
+        # the newest listing to name it, whether that one named it as not
+        # open (closed early or ended), the name it gave, whether a listing
+        # tagged it as a quest, its end date, and when a listing last named
+        # it (see __note_listing_word). The only place that says whether
+        # Twitch closed a quest ahead of the end date its record has.
+        self.watch_reward_listing_word = {}
         self.watch_reward_claim_thread = None
+        # Held from choosing a waiting reward to the answer to its claim
+        # (see __claim_waiting_watch_rewards_by_deadline). Taken before the
+        # claim lock, never while holding it or the watch-reward lock.
+        self.watch_reward_claim_pass_lock = RLock()
         self.watch_reward_claim_requested = False
+        # When the claim thread sends a refused claim again, by campaign
+        # (see __retry_unaccepted_reward_claims), and what ends its wait
+        # for that moment early: a claim to send now, or a sooner moment.
+        self.watch_reward_claim_retries = {}
+        self.watch_reward_claim_wake = Event()
+        # The moments it took for the pass it is making (see
+        # __take_due_reward_claim_retries).
+        self.watch_reward_claim_taken_retries = {}
         self.watch_reward_pending_starts = set()
         self.watch_reward_finished_rows = frozenset()
+        self.watch_reward_earned_rows = frozenset()
+        self.watch_reward_unwritten_rows = {}
         self.watch_reward_opening_unevaluated = False
         self.campaign_names = {}
         # Campaign IDs confirmed to require a subscription/gift/cheer rather
@@ -554,6 +948,9 @@ class Twitch(object):
         self.completed_badge_campaign_unsignable_warned_at = None
         self.drop_badge_rewards = []
         self.restart_requested = Event()
+        # A restart requested from the dashboard ends a TV login that is
+        # still waiting for the user to enter the activation code.
+        self.twitch_login.stop_event = self.restart_requested
         self.stream_segment_watchers = {}
         # channel_id -> (ChannelBanStatus or None while unknown, next check
         # time). Only the minute watcher reads and writes it.
@@ -588,10 +985,17 @@ class Twitch(object):
                 },
             )
             self.running = False
+            # As Stop does: a drop claim waiting to claim or to retry ends now.
+            self.stop_drop_claim_workers()
             return
 
         self.restart_requested.set()
         self.running = False
+        # A restart skips the worker shutdown, so the claim threads are told
+        # here: one waiting to claim or to retry ends now instead of waiting
+        # out its interval. Only told: this can run on a claim thread (a
+        # rejected claim), so nothing is waited for.
+        self.stop_drop_claim_workers()
 
     def __log_drop_check(self, message, level=logging.INFO):
         if getattr(self, "log_drop_checks", False) is True:
@@ -803,17 +1207,65 @@ class Twitch(object):
             ]
         )
 
-    def __should_save_drop_snapshot(self, tracking_key, minutes_watched, status):
+    @property
+    def drop_progress_last_saved(self):
+        """The minutes last saved to the report, by tracking key, indexed by
+        drop ID (see SavedDropMarks). None on a Twitch built without
+        __init__."""
+        return getattr(self, "_drop_progress_marks", None)
+
+    @drop_progress_last_saved.setter
+    def drop_progress_last_saved(self, value):
+        # Any dict assigned (__init__'s, a test's) is wrapped, so that every
+        # change goes through the index.
+        self._drop_progress_marks = (
+            value
+            if value is None or isinstance(value, SavedDropMarks)
+            else SavedDropMarks(value)
+        )
+
+    @property
+    def drop_status_last_saved(self):
+        """The status last saved to the report, by tracking key, indexed by
+        drop ID (see SavedDropMarks). None on a Twitch built without
+        __init__."""
+        return getattr(self, "_drop_status_marks", None)
+
+    @drop_status_last_saved.setter
+    def drop_status_last_saved(self, value):
+        # Wrapped as drop_progress_last_saved is.
+        self._drop_status_marks = (
+            value
+            if value is None or isinstance(value, SavedDropMarks)
+            else SavedDropMarks(value)
+        )
+
+    def __should_save_drop_snapshot(
+        self, tracking_key, minutes_watched, status, status_change=False
+    ):
         last_saved_minutes = self.drop_progress_last_saved.get(tracking_key, -1)
         last_saved_status = self.drop_status_last_saved.get(tracking_key)
         if minutes_watched > last_saved_minutes:
             return True
 
-        # Terminal state updates can happen without minute changes.
-        if status in ["captured", "failed"] and status != last_saved_status:
+        # Terminal state updates can happen without minute changes. A
+        # captured reward drop's claim is one too (see
+        # __save_drop_snapshot_if_new).
+        if (
+            status in ["captured", CAPTURED_AWAITING_CLAIM, "failed"]
+            and status != last_saved_status
+        ):
             return True
 
-        return False
+        # Any other change of status, at the minutes saved last, only when
+        # the caller asks for it: a closed quest's failed row put back in
+        # progress when the quest is named open again (see
+        # __reconcile_quest_rows).
+        return (
+            status_change
+            and minutes_watched == last_saved_minutes
+            and status != last_saved_status
+        )
 
     def __mark_drop_snapshot_saved(self, tracking_key, minutes_watched, status):
         self.drop_progress_last_saved[tracking_key] = minutes_watched
@@ -835,15 +1287,32 @@ class Twitch(object):
           sync and the watcher renew their copies within it, and minutes
           the watcher learns ahead of the next listing are progress, not an
           older copy;
-        - fewer, or the same as progress still, on a drop since earned:
-          saved now, it would put the reported reward back to in progress
-          (the minute watcher reports a drop as in progress until its own
-          copy is told of the claim);
-        - progress on a repeat before the stored one, which is over."""
+        - "failed", on a drop the record has still to be earned by a
+          deadline to come: its own deadline was that of a window before.
+          Not on a quest a listing named as not open, whose drops not
+          earned are failed (see __reconcile_quest_rows);
+        - in progress, on a drop of a quest a listing named as not open
+          (closed early or ended): the copy is from before the listing;
+        - fewer, or the same as anything but captured, on a drop since
+          earned: saved now, it would put the reported reward back to in
+          progress (the minute watcher reports a drop as in progress until
+          its own copy is told of the claim), or to failed (a copy from
+          before a subscription it also needed was made, looked at after
+          its deadline);
+        - progress on a repeat before the stored one, which is over, or
+          "failed" on one that was earned: from a copy taken before it was
+          counted and looked at after its window closed. A repeat lost
+          waiting to be claimed is before the stored one too, and its last
+          snapshot does say failed."""
         for campaign in list(
             (getattr(self, "watch_reward_campaigns", None) or {}).values()
         ):
-            for drop in campaign.get("timeBasedDrops") or []:
+            # A group the listing leaves out for now is known as it was last
+            # listed: an older copy of it is no newer for that.
+            for drop in [
+                *(campaign.get("timeBasedDrops") or []),
+                *(campaign["_watch_reward"].get("earlier_drops") or {}).values(),
+            ]:
                 group = drop["_reward_group"]
                 if str(drop["id"]) != drop_id:
                     number = group.get("repeat")
@@ -851,7 +1320,13 @@ class Twitch(object):
                     earlier = drop_id[len(prefix) :]
                     if (
                         number is not None
-                        and status == "in_progress"
+                        and (
+                            status == "in_progress"
+                            or (
+                                status != "captured"
+                                and self.__is_reward_row_known_earned(drop_id)
+                            )
+                        )
                         and drop_id.startswith(prefix)
                         and earlier.isdigit()
                         and int(earlier) < number
@@ -861,10 +1336,24 @@ class Twitch(object):
                 drop_self = drop.get("self") or {}
                 watched = drop_self.get("currentMinutesWatched") or 0
                 if group.get("claimable") is True or drop_self.get("isClaimed") is True:
-                    return status == "in_progress" or minutes_watched < watched
+                    return status != "captured" or minutes_watched < watched
+                # Twitch closed it, maybe ahead of the end date the record
+                # still has: its row is not in progress any more (see
+                # __reconcile_quest_rows), whatever a copy from before
+                # says, and failed is not a deadline of a window before.
+                closed = self.__quest_named_closed(campaign.get("id"))
+                if closed and status == "in_progress":
+                    return True
                 if group.get("finished") is True:
                     # Over without being earned: nothing newer is held back.
                     return False
+                if status == "failed" and not closed:
+                    # The copy's deadline has passed, and the record has the
+                    # drop still to be earned: the copy is of a window
+                    # before this one, whatever its minutes.
+                    ends_at = self.__parse_twitch_datetime(drop.get("endAt"))
+                    if ends_at is not None and ends_at > utc_now():
+                        return True
                 restarted_at = (
                     campaign["_watch_reward"].get("restarted_at") or {}
                 ).get(drop_id)
@@ -875,27 +1364,72 @@ class Twitch(object):
                 )
         return False
 
-    def __save_drop_snapshot_if_new(self, tracking_key, minutes_watched, status, save):
+    def __is_reward_row_known_earned(self, drop_id) -> bool:
+        """Whether the reward drop is known as earned in this session: a
+        stored record has shown it (see __finish_earned_reward_rows), or
+        Twitch accepted its claim. A repeat Twitch counts before its claim
+        is earned by the claim alone: no record shows it earned after. A
+        repeat counted toward a reward that comes with the last one is
+        known here too: its minutes are in, which is all this is asked
+        for."""
+        return drop_id in (getattr(self, "accepted_drop_ids", None) or ()) or any(
+            earned_id == drop_id
+            for earned_id, _ in getattr(self, "watch_reward_earned_rows", None) or ()
+        )
+
+    def __save_drop_snapshot_if_new(
+        self,
+        tracking_key,
+        minutes_watched,
+        status,
+        save,
+        status_change=False,
+        awaiting_claim=False,
+    ):
         """Call `save` to write this progress snapshot to the report if it
         is to be saved, recording it as saved. Returns whether it was.
 
-        Decided, recorded and written in one step, under the lock a reward
-        campaign's record is stored under: the sync and the minute watcher
-        work on copies, and a listing that finds a window started over
+        A captured snapshot awaiting its claim (see __reward_row_awaits_claim)
+        is recorded as saved apart from a captured one, so that the row is
+        written again, without its marker, once the drop is claimed at the
+        same minutes.
+
+        Decided, recorded and written in one step, under the report-order
+        lock: the sync and the minute watcher work on copies of a reward
+        campaign's record, and a listing that finds a window started over
         forgets what was saved for the drop. A copy from before that
         listing, recorded or written after it, would put the old window's
-        minutes back in the report over the new one's."""
-        with _watch_reward_lock(self):
-            if self.__reward_snapshot_is_stale(
-                str(tracking_key).split("|", 1)[0], minutes_watched, status
-            ):
-                return False
-            if (
-                self.__should_save_drop_snapshot(tracking_key, minutes_watched, status)
-                is False
-            ):
-                return False
-            self.__mark_drop_snapshot_saved(tracking_key, minutes_watched, status)
+        minutes back in the report over the new one's. So a listing takes
+        this lock too, to store its record (see
+        __remember_watch_reward_campaign).
+
+        The watch-reward lock, which the stored records are read under, is
+        held for the decision alone and not for the write: a write can
+        stall (a slow disk, a network share), and the claim thread and the
+        main loop take that lock to see what is due. A claim to send again
+        in a campaign's last minutes would wait behind the write, past the
+        campaign's end."""
+        with _drop_report_order_lock(self):
+            with _watch_reward_lock(self):
+                if self.__reward_snapshot_is_stale(
+                    str(tracking_key).split("|", 1)[0], minutes_watched, status
+                ):
+                    return False
+                saved_status = (
+                    CAPTURED_AWAITING_CLAIM
+                    if awaiting_claim is True and status == "captured"
+                    else status
+                )
+                if (
+                    self.__should_save_drop_snapshot(
+                        tracking_key, minutes_watched, saved_status, status_change
+                    )
+                    is False
+                ):
+                    return False
+                self.__mark_drop_snapshot_saved(
+                    tracking_key, minutes_watched, saved_status
+                )
             save()
             return True
 
@@ -905,15 +1439,18 @@ class Twitch(object):
         before (-1 for none), or None when there was nothing new to save.
         See __save_drop_snapshot_if_new."""
         progress_key = drop.id
-        with _watch_reward_lock(self):
-            last_saved_minutes = self.drop_progress_last_saved.get(progress_key, -1)
-            if drop.current_minutes_watched <= last_saved_minutes:
-                return None
-            if self.__reward_snapshot_is_stale(
-                str(progress_key), drop.current_minutes_watched
-            ):
-                return None
-            self.drop_progress_last_saved[progress_key] = drop.current_minutes_watched
+        with _drop_report_order_lock(self):
+            with _watch_reward_lock(self):
+                last_saved_minutes = self.drop_progress_last_saved.get(progress_key, -1)
+                if drop.current_minutes_watched <= last_saved_minutes:
+                    return None
+                if self.__reward_snapshot_is_stale(
+                    str(progress_key), drop.current_minutes_watched
+                ):
+                    return None
+                self.drop_progress_last_saved[progress_key] = (
+                    drop.current_minutes_watched
+                )
             save()
             return last_saved_minutes
 
@@ -953,9 +1490,11 @@ class Twitch(object):
                 if read_started is not None
                 else {}
             )
+            finished_drops = {}
             for campaign in inventory.get("dropCampaignsInProgress", []) or []:
                 if not isinstance(campaign, dict):
                     continue
+                finished_drops.update(self.__finished_inventory_drops(campaign))
                 game = campaign.get("game") or {}
                 game_name = (game.get("displayName") or game.get("name") or "").strip()
                 game_slug = self.__slugify(game_name)
@@ -1027,12 +1566,16 @@ class Twitch(object):
             # The inventory never lists a watch-earned reward campaign. Its
             # rows come from the stored records, or a channel Twitch stopped
             # crediting would never be noticed for one.
+            reward_campaigns = list(self.__watch_reward_campaigns().values())
             reward_rows, reward_finished_ids = self.__watch_reward_progress_rows(
-                list(self.__watch_reward_campaigns().values())
+                reward_campaigns
             )
             for game_slug, rows in reward_rows.items():
                 progress_by_game.setdefault(game_slug, []).extend(rows)
             finished_ids |= reward_finished_ids
+            finished_drops.update(
+                self.__finished_reward_drops(reward_campaigns, reward_finished_ids)
+            )
 
             self.drop_inventory_progress = {
                 game_slug: tuple(sorted(progress))
@@ -1046,10 +1589,13 @@ class Twitch(object):
             }
             self.drop_inventory_finished_ids = frozenset(finished_ids)
             self.drop_inventory_progress_updated_at = time.time()
+            self.__record_finished_drops(finished_drops)
 
     def __watch_reward_progress_rows(self, campaigns) -> Tuple[dict, set]:
         """The progress-cache rows of stored reward campaigns, by game
-        slug, and the IDs of their drops with nothing left to watch.
+        slug, and the IDs of their drops with nothing left to watch. A
+        drop that is only claimable is among them for this session but is
+        not saved across restarts (see __finished_reward_drops).
 
         Only a drop whose own window is open has a row, which leaves out a
         repeat waiting for its next one. It has one under every category it
@@ -1059,7 +1605,11 @@ class Twitch(object):
         rows_by_game = {}
         finished_ids = set()
         for campaign in campaigns:
-            if self.__is_open_drop_campaign(campaign) is not True:
+            if self.__is_open_drop_campaign(
+                campaign
+            ) is not True or self.__quest_named_closed(campaign.get("id")):
+                # Twitch ended it: what is left to watch for is no reason to
+                # keep a channel in the Drops slot.
                 continue
             for drop in campaign.get("timeBasedDrops") or []:
                 drop_id = str(drop["id"])
@@ -1081,6 +1631,10 @@ class Twitch(object):
                 required = drop.get("requiredMinutesWatched") or 0
                 current = drop_self.get("currentMinutesWatched") or 0
                 if required <= 0 or current >= required:
+                    continue
+                # Watching alone cannot earn it until the account subscribes,
+                # so it is no reason to keep a channel in the Drops slot.
+                if drop_sub_requirement_unmet(drop):
                     continue
                 for category in group.get("categories") or []:
                     game_slug = self.__slugify(
@@ -1151,6 +1705,9 @@ class Twitch(object):
                 frozenset(getattr(self, "drop_inventory_finished_ids", None) or ())
                 - set(minutes)
             ) | finished_ids
+            self.__record_finished_drops(
+                self.__finished_reward_drops([stored], finished_ids)
+            )
 
     def __with_inventory_drop_progress(self, campaign: dict) -> dict:
         """Return the campaign with the account's inventory progress applied.
@@ -1432,14 +1989,94 @@ class Twitch(object):
 
     def __is_watch_reward_drop(self, drop_id) -> bool:
         """Whether the drop is a group of a stored reward campaign, whichever
-        of its repeats."""
+        of its repeats. A group the newest listing left out, kept as last
+        listed (see __keep_repeat_drop_ids), is one too: its row is named
+        for the group and its repeat when __reconcile_quest_rows writes it,
+        as when the sync and the watcher did, so they keep one dedupe key."""
         group_id = str(drop_id).split("#", 1)[0]
         return any(
             drop["_reward_group"]["id"] == group_id
             for campaign in list(
                 (getattr(self, "watch_reward_campaigns", None) or {}).values()
             )
-            for drop in campaign.get("timeBasedDrops") or []
+            for drop in [
+                *(campaign.get("timeBasedDrops") or []),
+                *(
+                    (campaign.get("_watch_reward") or {}).get("earlier_drops") or {}
+                ).values(),
+            ]
+        )
+
+    def __reward_row_awaits_claim(self, drop_id, is_claimed=None, instance_id=None):
+        """Whether a captured report row of this drop is of a stored reward
+        campaign's drop still to be claimed: not claimed, and Twitch has
+        accepted no claim of it. Such a row is marked "awaiting_claim", and
+        restore_captured_drops does not save it across restarts: Twitch can
+        hold a group's reward until a game account is linked (see
+        __finished_reward_drops). Without is_claimed, the stored record
+        says whether the drop is claimed.
+
+        Reads the stored records without the watch-reward lock, as
+        __is_watch_reward_drop does: a report row is written under the
+        analytics mutex, which comes after that lock."""
+        drop_id = str(drop_id or "")
+        if not drop_id or not self.__is_watch_reward_drop(drop_id):
+            return False
+        if drop_id in (getattr(self, "accepted_drop_ids", None) or ()):
+            return False
+        accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
+        if is_claimed is None:
+            drop_self = (self.__stored_watch_reward_drop(drop_id) or {}).get(
+                "self"
+            ) or {}
+            is_claimed = drop_self.get("isClaimed") is True
+            instance_id = instance_id or drop_self.get("dropInstanceID")
+        if is_claimed is True:
+            return False
+        return not (instance_id and instance_id in accepted_claims)
+
+    def __reward_row_claim_settled(self, drop_id) -> bool:
+        """Whether this session has seen the drop's reward claimed or its
+        claim accepted: the evidence a report row marked "awaiting_claim"
+        loses its marker on.
+
+        Not the same as the row no longer awaiting its claim: a drop of a
+        reward campaign this session has not listed (yet) is not a stored
+        reward drop at all, which says nothing about its claim. After a
+        restart the report's rows come back before the reward campaigns are
+        listed again, and an unrelated campaign's listing marks the earned
+        rows of the whole report (see __finish_earned_reward_rows): a row
+        whose marker went then would be saved as finished on the next
+        restart while its reward may still wait for a game account link.
+
+        Reads the stored records without the watch-reward lock, as
+        __reward_row_awaits_claim does."""
+        drop_id = str(drop_id or "")
+        if not drop_id:
+            return False
+        if drop_id in (getattr(self, "accepted_drop_ids", None) or ()):
+            return True
+        drop_self = (self.__stored_watch_reward_drop(drop_id) or {}).get("self") or {}
+        if drop_self.get("isClaimed") is True:
+            return True
+        instance_id = drop_self.get("dropInstanceID")
+        return bool(
+            instance_id
+            and instance_id in (getattr(self, "accepted_drop_claims", None) or {})
+        )
+
+    def __stored_watch_reward_drop(self, drop_id):
+        """The stored reward campaigns' drop with this ID, or None."""
+        return next(
+            (
+                drop
+                for campaign in list(
+                    (getattr(self, "watch_reward_campaigns", None) or {}).values()
+                )
+                for drop in campaign.get("timeBasedDrops") or []
+                if str(drop.get("id")) == str(drop_id)
+            ),
+            None,
         )
 
     def __drop_variant_entries_from_drop(self, drop):
@@ -1492,7 +2129,20 @@ class Twitch(object):
         campaign_name_override=None,
         category_name_override=None,
         status_override=None,
+        status_change=False,
+        restore_on_error=False,
     ):
+        """Save a snapshot of the drop's progress to the report, if it is
+        new (see __save_drop_snapshot_if_new). `status_change` also saves
+        one whose status alone changed (see __should_save_drop_snapshot).
+
+        A drop is saved once per variant, each its own file replace of the
+        drop's report row. With `restore_on_error` (__reconcile_quest_rows),
+        a variant whose write fails has what was saved for the drop, and its
+        rows in the in-memory report, put back as they were before that
+        variant (see __restore_drop_report_rows), and the error is raised:
+        the variants written before it stay written, so memory and the file
+        agree on each row."""
         drop_self = drop_dict.get("self")
         if not isinstance(drop_self, dict):
             return
@@ -1506,9 +2156,17 @@ class Twitch(object):
         if drop.has_preconditions_met is False:
             return
 
-        is_done = (
-            drop.is_claimed is True
-            or drop.current_minutes_watched >= drop.minutes_required
+        # A drop is reported by its minutes, so one waiting to be claimed
+        # reads as captured before its claim is accepted. That goes for a
+        # reward group too: the record cannot tell a reward claimed outside
+        # the miner from one lost unclaimed (the next repeat follows either
+        # with the same count), and a row that waited for the miner's own
+        # claim would stay in progress for good after the former.
+        is_done = drop.is_claimed is True or (
+            drop.current_minutes_watched >= drop.minutes_required
+            # Its minutes alone do not earn a drop that also needs a
+            # subscription the account has not made.
+            and drop.needs_subscription() is False
         )
         is_expired = (
             getattr(drop, "end_at", None) is not None and utc_now() > drop.end_at
@@ -1528,18 +2186,23 @@ class Twitch(object):
             campaign_name=campaign_name_override,
             category_name=category_name_override,
         )
+        # Not done by its deadline, whether the minutes or a subscription
+        # were short.
         status = (
             "captured"
             if is_done is True
-            else (
-                "failed"
-                if is_expired and drop.current_minutes_watched < drop.minutes_required
-                else "in_progress"
-            )
+            else ("failed" if is_expired else "in_progress")
         )
 
         effective_status = status_override or status
+        awaiting_claim = (
+            effective_status == "captured"
+            and self.__reward_row_awaits_claim(
+                drop.id, drop.is_claimed, drop.drop_instance_id
+            )
+        )
 
+        drop_id = str(drop.id)
         for variant in self.__drop_variant_entries_from_drop(drop):
             variant_key = "|".join(
                 [
@@ -1548,23 +2211,45 @@ class Twitch(object):
                     str(variant.get("item_art_url") or ""),
                 ]
             )
-            self.__save_drop_snapshot_if_new(
-                variant_key,
-                drop.current_minutes_watched,
-                effective_status,
-                functools.partial(
-                    self.__save_drop_progress_analytics,
-                    drop,
-                    campaign=campaign,
-                    streamer_username=streamer_username,
-                    campaign_name_override=campaign_name_override,
-                    category_name_override=category_name_override,
-                    status_override=effective_status,
-                    item_name_override=variant.get("name"),
-                    benefit_override=variant.get("benefit"),
-                    item_art_url_override=variant.get("item_art_url"),
-                ),
-            )
+
+            def save_variant(variant=variant, variant_key=variant_key):
+                self.__save_drop_snapshot_if_new(
+                    variant_key,
+                    drop.current_minutes_watched,
+                    effective_status,
+                    functools.partial(
+                        self.__save_drop_progress_analytics,
+                        drop,
+                        campaign=campaign,
+                        streamer_username=streamer_username,
+                        campaign_name_override=campaign_name_override,
+                        category_name_override=category_name_override,
+                        status_override=effective_status,
+                        item_name_override=variant.get("name"),
+                        benefit_override=variant.get("benefit"),
+                        item_art_url_override=variant.get("item_art_url"),
+                    ),
+                    status_change=status_change,
+                    awaiting_claim=awaiting_claim,
+                )
+
+            if not restore_on_error:
+                save_variant()
+                continue
+            # Read, written and put back under the report-order lock, so
+            # nothing else saves the drop in between. The variants written
+            # before this one stay written, as they are in the file.
+            with _drop_report_order_lock(self):
+                with _watch_reward_lock(self):
+                    marks = self.__saved_drop_snapshot_marks(drop_id)
+                    rows = self.__drop_report_rows_of(drop_id)
+                try:
+                    save_variant()
+                except (OSError, ValueError):
+                    with _watch_reward_lock(self):
+                        self.__restore_saved_drop_snapshot_marks(drop_id, marks)
+                        self.__restore_drop_report_rows(drop_id, rows)
+                    raise
 
     def scrape_drop_progress_from_inventory(self, reason="startup"):
         self.__log_drop_check(f"inventory scrape started ({reason})")
@@ -1602,9 +2287,9 @@ class Twitch(object):
                 except (KeyError, TypeError, ValueError):
                     continue
 
-                is_done = (
-                    drop.is_claimed is True
-                    or drop.current_minutes_watched >= drop.minutes_required
+                is_done = drop.is_claimed is True or (
+                    drop.current_minutes_watched >= drop.minutes_required
+                    and drop.needs_subscription() is False
                 )
                 is_expired = (
                     getattr(drop, "end_at", None) is not None
@@ -1620,11 +2305,12 @@ class Twitch(object):
                     status = (
                         "captured"
                         if is_done is True
-                        else (
-                            "failed"
-                            if is_expired
-                            and drop.current_minutes_watched < drop.minutes_required
-                            else "in_progress"
+                        else ("failed" if is_expired else "in_progress")
+                    )
+                    awaiting_claim = (
+                        status == "captured"
+                        and self.__reward_row_awaits_claim(
+                            drop.id, drop.is_claimed, drop.drop_instance_id
                         )
                     )
                     variant_saved = False
@@ -1652,6 +2338,7 @@ class Twitch(object):
                                 benefit_override=variant.get("benefit"),
                                 item_art_url_override=variant.get("item_art_url"),
                             ),
+                            awaiting_claim=awaiting_claim,
                         ):
                             variant_saved = True
 
@@ -1669,6 +2356,10 @@ class Twitch(object):
         )
         return saved
 
+    def __restart_pending(self):
+        restart_requested = getattr(self, "restart_requested", None)
+        return restart_requested is not None and restart_requested.is_set()
+
     def __client_id(self):
         """The client ID that issued the login token (TV, or Android when
         android_login is on); Twitch rejects a token sent with another."""
@@ -1677,13 +2368,40 @@ class Twitch(object):
     def login(self):
         if not os.path.isfile(self.cookies_file):
             if self.twitch_login.login_flow():
-                self.twitch_login.save_cookies(self.cookies_file)
+                try:
+                    self.twitch_login.save_cookies(self.cookies_file)
+                except Exception:
+                    # A restart landing during the last request must not turn
+                    # a failed save into a crash; the runner restarts and the
+                    # next start logs in again.
+                    if not self.__restart_pending():
+                        raise
+                    logger.exception("Could not save the login before restarting")
+                    return
+            elif self.__restart_pending():
+                # The login was stopped for a restart; run() returns next.
+                return
             elif self.__client_id() == ANDROID_CLIENT_ID:
-                # Unlike the TV flow, nothing here can wait for the user:
-                # without a token every request would fail.
+                # Without a token every request would fail.
                 raise WrongCookiesException(
                     "Android login failed; see the messages above"
                 )
+            else:
+                # The TV flow gives up when Twitch refuses a device code or
+                # the account lookup after activation fails (for example a
+                # username Twitch doesn't know). Running on would start
+                # mining without an account id or a saved login.
+                saved = self.__save_tv_login_after_unavailable_lookup()
+                if self.__restart_pending():
+                    # Requested while the login was saved; run() returns next.
+                    return
+                if saved:
+                    raise WrongCookiesException(
+                        "Twitch was unavailable to look up the account after "
+                        "the TV login; the login was saved, so the next start "
+                        "won't ask for a new activation"
+                    )
+                raise WrongCookiesException("TV login failed; see the messages above")
         else:
             self.twitch_login.load_cookies(self.cookies_file)
             self.twitch_login.set_token(self.twitch_login.get_auth_token())
@@ -1695,50 +2413,203 @@ class Twitch(object):
                     "doesn't exist",
                     extra={"emoji": ":iphone:", "default_color": ANDROID_LOGIN_COLOR},
                 )
+            # A saved login without an account id (an old or hand-made
+            # cookies file) needs the lookup; without it the miner would mine
+            # and send watch events with no user id.
+            if self.twitch_login.get_cookie_value("persistent") is None:
+                try:
+                    found = self.twitch_login.check_login()
+                except Exception:
+                    # A restart requested while the lookup was in flight must
+                    # not be lost to the lookup failing.
+                    if not self.__restart_pending():
+                        raise
+                    logger.exception("Could not look up the account before restarting")
+                    return
+                if not found:
+                    self.__saved_login_lookup_failed()
+                    return
+                self.__save_looked_up_user_id()
         # Keep the shared typed-GQL session in sync with Twitch's current web
         # client version. The legacy transport refreshed this before every
         # request; once per authenticated startup avoids stale headers without
         # adding a network request to every operation.
         self.update_client_version()
 
+    def __save_looked_up_user_id(self):
+        """Write the account id the lookup found into the saved login, so
+        later starts skip the lookup. A failed write is not fatal: the next
+        start looks the account up again."""
+        try:
+            self.twitch_login.save_user_id(self.cookies_file)
+        except OSError:
+            logger.warning(
+                "Could not save the account id to the saved login; the next "
+                "start looks it up again",
+                exc_info=True,
+            )
+
+    def __save_tv_login_after_unavailable_lookup(self):
+        """Save the token from a TV login whose account lookup failed only
+        because Twitch couldn't be reached or had a server error, so the next
+        start looks the account up again instead of asking for a new
+        activation. A refused login or an unknown account saves nothing.
+        True once saved."""
+        twitch_login = self.twitch_login
+        if not getattr(twitch_login, "user_lookup_unavailable", False):
+            return False
+        if not twitch_login.token:
+            return False
+        try:
+            # No account id yet: the saved login has no "persistent" value,
+            # and the next start looks the account up.
+            twitch_login.save_cookies(self.cookies_file)
+        except Exception:
+            logger.exception("Could not save the TV login")
+            return False
+        return True
+
+    def __saved_login_lookup_failed(self):
+        if self.__restart_pending():
+            # Requested while the lookup ran; run() returns next.
+            return
+        if getattr(self.twitch_login, "user_lookup_unauthorized", False):
+            # The saved token is no longer valid: clear it and restart into
+            # a new login, as a rejected token does anywhere else.
+            self.__request_authentication_restart()
+            if self.__restart_pending():
+                return
+        raise WrongCookiesException(
+            "The saved login has no account id and looking it up failed; "
+            "see the messages above"
+        )
+
     # === STREAMER / STREAM / INFO === #
+    @staticmethod
+    def _streamer_state_lock(streamer):
+        """The lock that guards this streamer's online state (see
+        streamer_state_lock())."""
+        username = getattr(streamer, "username", None)
+        if username is None:
+            return nullcontext()
+        return streamer_state_lock(username)
+
+    @staticmethod
+    def _streamer_refresh_lock(streamer):
+        """The lock that serializes this streamer's refreshes (see
+        streamer_refresh_lock()); a private one for a streamer without a
+        username."""
+        username = getattr(streamer, "username", None)
+        if username is None:
+            return RLock()
+        return streamer_refresh_lock(username)
+
+    @staticmethod
+    def _streamer_state_generation(streamer):
+        username = getattr(streamer, "username", None)
+        return 0 if username is None else streamer_state_generation(username)
+
+    def _refresh_superseded(self, streamer, generation):
+        """Whether the streamer's state moved on since generation was read,
+        while a refresh's requests were out (see bump_streamer_state()).
+
+        The reply is then older than what happened meanwhile, so it is
+        dropped and the next online check asks Twitch again. Called under
+        the state lock.
+        """
+        if self._streamer_state_generation(streamer) == generation:
+            return False
+        request_refresh = getattr(streamer.stream, "request_refresh", None)
+        if callable(request_refresh):
+            request_refresh()
+        logger.debug(
+            f"Dropping a stream refresh for {streamer.username}: its online "
+            "state changed while Twitch answered"
+        )
+        return True
+
     def update_stream(self, streamer):
-        if streamer.stream.update_required() is True:
-            stream_info = self.get_stream_info(streamer)
-            if stream_info is not None:
-                streamer.stream.update(
-                    broadcast_id=stream_info["stream"]["id"],
-                    title=stream_info["broadcastSettings"]["title"],
-                    game=stream_info["broadcastSettings"]["game"],
-                    tags=stream_info["stream"]["tags"],
-                    viewers_count=stream_info["stream"]["viewersCount"],
-                )
+        """Refresh the stream info if it is due.
 
-                event_properties = {
-                    "channel_id": streamer.channel_id,
-                    "broadcast_id": streamer.stream.broadcast_id,
-                    "player": "site",
-                    "user_id": self.twitch_login.get_user_id(),
-                    "live": True,
-                    "channel": streamer.username,
-                }
+        Raises StreamerIsOfflineException when Twitch reports the stream
+        offline. The requests run outside the state lock, so websocket
+        handlers never wait for Twitch; a reply that something newer
+        overtook meanwhile is dropped.
+        """
+        with self._streamer_refresh_lock(streamer):
+            generation = self._streamer_state_generation(streamer)
+            fetched = self._fetch_stream_update(streamer)
+            if fetched is None:
+                return
+            with self._streamer_state_lock(streamer):
+                if self._refresh_superseded(streamer, generation):
+                    return
+                self._apply_stream_update(streamer, fetched)
+            self._update_stream_campaigns(streamer)
 
-                if (
-                    streamer.stream.game_name() is not None
-                    and streamer.stream.game_id() is not None
-                ):
-                    event_properties["game"] = streamer.stream.game_name()
-                    event_properties["game_id"] = streamer.stream.game_id()
+    def _fetch_stream_update(self, streamer):
+        """Fetch the stream info if a refresh is due.
 
-                if streamer.settings.claim_drops is True:
-                    # Update also the campaigns_ids so we are sure to tracking the correct campaign
-                    streamer.stream.campaigns_ids = (
-                        self.__get_campaign_ids_from_streamer(streamer)
-                    )
+        Returns (request time, stream info), or None when no refresh is due
+        or the request failed. Raises StreamerIsOfflineException.
+        """
+        if streamer.stream.update_required() is not True:
+            return None
+        # The response proves the stream was live at some point after the
+        # request went out, so the request time is a safe "seen live".
+        requested_at = time.time()
+        stream_info = self.get_stream_info(streamer)
+        if stream_info is None:
+            return None
+        return requested_at, stream_info
 
-                streamer.stream.payload = [
-                    {"event": "minute-watched", "properties": event_properties}
-                ]
+    def _apply_stream_update(self, streamer, fetched):
+        """Apply a _fetch_stream_update() reply. Called under the state
+        lock; makes no requests."""
+        requested_at, stream_info = fetched
+        with history_journal.lifecycle_lock(streamer.username):
+            streamer.stream.update(
+                seen_live_at=requested_at,
+                broadcast_id=stream_info["stream"]["id"],
+                title=stream_info["broadcastSettings"]["title"],
+                game=stream_info["broadcastSettings"]["game"],
+                tags=stream_info["stream"]["tags"],
+                viewers_count=stream_info["stream"]["viewersCount"],
+            )
+            # A new broadcast, game or title while online (repeats of the
+            # last one are skipped).
+            history_journal.JOURNAL.record_live(streamer)
+
+            # Under the same lock: the minute watcher reads the payload and
+            # History's watch token together, so they name one broadcast.
+            event_properties = {
+                "channel_id": streamer.channel_id,
+                "broadcast_id": streamer.stream.broadcast_id,
+                "player": "site",
+                "user_id": self.twitch_login.get_user_id(),
+                "live": True,
+                "channel": streamer.username,
+            }
+
+            if (
+                streamer.stream.game_name() is not None
+                and streamer.stream.game_id() is not None
+            ):
+                event_properties["game"] = streamer.stream.game_name()
+                event_properties["game_id"] = streamer.stream.game_id()
+
+            streamer.stream.payload = [
+                {"event": "minute-watched", "properties": event_properties}
+            ]
+
+    def _update_stream_campaigns(self, streamer):
+        """Resolve the campaigns of the stream info just applied. Makes
+        requests, so it runs outside the state lock."""
+        if streamer.settings.claim_drops is True:
+            # Update also the campaigns_ids so we are sure to tracking the correct campaign
+            streamer.stream.campaigns_ids = self.__get_campaign_ids_from_streamer(
+                streamer
+            )
 
     def get_spade_url(self, streamer):
         try:
@@ -1819,32 +2690,417 @@ class Twitch(object):
             },
         }
 
-    def check_streamer_online(self, streamer):
-        if time.time() < streamer.offline_at + 60:
-            return
+    def check_streamer_online(self, streamer, blocking=True):
+        """Refresh the streamer and mark it online or offline to match.
 
+        Refreshes of one streamer run one at a time (the refresh lock). With
+        blocking=False, return at once when another thread is already
+        refreshing it: a websocket handler must not wait for Twitch.
+        """
+        refresh_lock = self._streamer_refresh_lock(streamer)
+        if not refresh_lock.acquire(blocking=blocking):
+            return
+        try:
+            went_online = self._check_streamer_online_locked(streamer)
+        finally:
+            refresh_lock.release()
+        if went_online is True:
+            # After both locks: two GQL requests, and the check already
+            # handles the broadcast changing while they run.
+            self.reconcile_watch_streak(streamer)
+
+    def _check_streamer_online_locked(self, streamer):
+        """Called under the refresh lock. Returns whether the streamer went
+        online. The requests run outside the state lock, and each reply is
+        applied, with the online/offline change it leads to, in one hold of
+        it, unless the state moved on while the requests were out."""
+        if time.time() < streamer.offline_at + 60:
+            return False
+
+        generation = self._streamer_state_generation(streamer)
         if streamer.is_online is False:
             try:
                 self.get_spade_url(streamer)
-                self.update_stream(streamer)
-                # get_stream_info() returns None on a transient GQL failure
-                # instead of raising, which leaves the stream un-updated. Only
-                # announce the streamer online once its stream info loaded;
-                # otherwise the next check retries.
-                if streamer.stream.update_required() is True:
-                    return
+                fetched = self._fetch_stream_update(streamer)
+            except StreamerIsOfflineException:
+                with self._streamer_state_lock(streamer):
+                    if not self._refresh_superseded(streamer, generation):
+                        streamer.set_offline()
+                return False
+            if fetched is not None:
+                with self._streamer_state_lock(streamer):
+                    if self._refresh_superseded(streamer, generation):
+                        return False
+                    self._apply_stream_update(streamer, fetched)
+                self._update_stream_campaigns(streamer)
+            # get_stream_info() returns None on a transient GQL failure
+            # instead of raising, which leaves the stream un-updated. Only
+            # announce the streamer online once its stream info loaded;
+            # otherwise the next check retries.
+            if streamer.stream.update_required() is True:
+                return False
+            with self._streamer_state_lock(streamer):
+                # Checked again: a stream-down can arrive while the
+                # campaigns load, and the stream is not online yet, so the
+                # handler leaves it to this check.
+                if self._refresh_superseded(streamer, generation):
+                    return False
                 streamer.set_online(self.__streamer_drops_description(streamer))
-            except StreamerIsOfflineException:
-                streamer.set_offline()
+            return True
+
+        try:
+            fetched = self._fetch_stream_update(streamer)
+        except StreamerIsOfflineException:
+            with self._streamer_state_lock(streamer):
+                if not self._refresh_superseded(streamer, generation):
+                    streamer.set_offline()
+            return False
+        if fetched is not None:
+            with self._streamer_state_lock(streamer):
+                if self._refresh_superseded(streamer, generation):
+                    return False
+                self._apply_stream_update_and_transition(streamer, fetched)
+            self._update_stream_campaigns(streamer)
+        # A failed extraction while going online is otherwise never
+        # retried for this broadcast, and minute-watched events need it.
+        if streamer.stream.spade_url is None:
+            self.get_spade_url(streamer)
+        return False
+
+    def _apply_stream_update_and_transition(self, streamer, fetched):
+        """Apply a refresh of an online streamer and, when it shows a new
+        broadcast, run the offline/online change the miner missed. Called
+        under the state lock.
+
+        All of it under the streamer's lifecycle lock (reentrant): the
+        minute watcher never sees the new broadcast before the missed
+        offline/online, which would end the watch its request belongs to.
+        """
+        with history_journal.lifecycle_lock(streamer.username):
+            self.__apply_stream_update_and_transition(streamer, fetched)
+
+    def __apply_stream_update_and_transition(self, streamer, fetched):
+        live_snapshot = getattr(streamer.stream, "live_snapshot", None)
+        if callable(live_snapshot):
+            # One read of both, so this broadcast's ID is never paired with
+            # another broadcast's last-seen time, inventing a short gap.
+            previous_broadcast_id, previous_seen_live_at = live_snapshot()
         else:
+            previous_broadcast_id = streamer.stream.broadcast_id
+            previous_seen_live_at = getattr(streamer.stream, "live_seen_at", 0)
+        self._apply_stream_update(streamer, fetched)
+        claim_transition = getattr(streamer.stream, "claim_broadcast_transition", None)
+        if (
+            previous_broadcast_id not in (None, "")
+            and streamer.stream.broadcast_id not in (None, "", previous_broadcast_id)
+            and (
+                not callable(claim_transition)
+                or claim_transition(previous_broadcast_id, streamer.stream.broadcast_id)
+            )
+        ):
+            # A new broadcast without the offline in between (a missed
+            # stream-down while the machine slept or the network was out).
+            # Run the transition the miner missed, so the new broadcast gets
+            # its own watch-streak state instead of inheriting the previous
+            # one's watched minutes and claim.
+            logger.info(
+                f"{streamer.username} started a new broadcast while the miner "
+                "still saw the previous one live",
+                extra={"emoji": ":arrows_counterclockwise:"},
+            )
+            streamer.set_offline(
+                broadcast_id=previous_broadcast_id,
+                seen_live_at=previous_seen_live_at,
+            )
+            streamer.set_online(self.__streamer_drops_description(streamer))
+            # Queue the new broadcast's milestone check for the minute
+            # watcher's budgeted rechecks: after an outage many channels can
+            # change broadcast at once, and checking each here would hold up
+            # minute-watched events.
+            streamer.stream.watch_streak_check_due = True
+
+    def reconcile_watch_streak(self, streamer):
+        """Clear a pending streak Twitch already awarded for this broadcast.
+
+        The local cache only knows about streak awards the miner observed, so a
+        streak granted before the miner connected (or before the first visit to
+        a channel) still looks pending. The milestone's achievement timestamp
+        identifies that case without waiting another five minutes.
+        """
+        settings = getattr(streamer, "settings", None)
+        stream = getattr(streamer, "stream", None)
+        if (
+            getattr(settings, "watch_streak", False) is not True
+            or getattr(stream, "watch_streak_missing", False) is not True
+            or getattr(streamer, "channel_id", None) in (None, "")
+            or getattr(stream, "broadcast_id", None) in (None, "")
+        ):
+            return False
+
+        stream.watch_streak_checked_at = time.time()
+        stream.watch_streak_check_due = False
+        snapshot = getattr(stream, "watch_streak_check_snapshot", None)
+        if callable(snapshot):
+            state_broadcast_id, checked_minutes = snapshot()
+        else:
+            state_broadcast_id = stream.broadcast_id
+            checked_minutes = getattr(stream, "minute_watched", 0) or 0
+        # A check after a streak_only window closed counts as one of its final
+        # checks only once Twitch has answered, so a failed one is retried.
+        final_check = self._is_streak_only(streamer) is True and (
+            checked_minutes or 0
+        ) >= self._streak_only_watch_window(streamer)
+        # Other threads refresh the stream while the lookups run; everything
+        # below is about this broadcast, so never read the live attribute.
+        broadcast_id = state_broadcast_id
+        logger.debug(
+            "[watch-streak] checking Twitch milestone for "
+            f"streamer={streamer.username}; broadcast={broadcast_id}"
+        )
+        try:
+            live_status = self.gql.get_stream_live_status(streamer.channel_id)
+            live_stream = live_status.stream
+            if (
+                live_stream is None
+                or live_stream.id != broadcast_id
+                or live_stream.created_at is None
+            ):
+                logger.debug(
+                    "[watch-streak] broadcast changed while checking "
+                    f"streamer={streamer.username}; local={broadcast_id}, "
+                    f"twitch={getattr(live_stream, 'id', None)}"
+                )
+                return False
+            if self._watch_streak_continues_claimed_stream(
+                streamer, broadcast_id, live_stream.created_at
+            ):
+                if final_check:
+                    self._record_final_watch_streak_check(stream, state_broadcast_id)
+                return True
+            milestone = self.gql.get_reward_list(
+                streamer.channel_id
+            ).watch_streak_milestone
+            if final_check:
+                self._record_final_watch_streak_check(stream, state_broadcast_id)
+        except GQLError as error:
+            logger.warning(
+                "[watch-streak] unable to check Twitch milestone for "
+                f"streamer={streamer.username}: {error}"
+            )
+            return False
+
+        if milestone is None:
+            logger.info(
+                "[watch-streak] no Twitch milestone for "
+                f"streamer={streamer.username}; broadcast={broadcast_id} "
+                "still pending"
+            )
+            return False
+
+        if milestone.achievement_timestamp < live_stream.created_at:
+            logger.info(
+                "[watch-streak] last milestone for "
+                f"streamer={streamer.username} "
+                f"({milestone.achievement_timestamp.isoformat()}Z) predates "
+                f"broadcast={broadcast_id} "
+                f"({live_stream.created_at.isoformat()}Z); still pending"
+            )
+            return False
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if milestone.expires_at is not None and milestone.expires_at <= now:
+            logger.info(
+                "[watch-streak] milestone for "
+                f"streamer={streamer.username} expired at "
+                f"{milestone.expires_at.isoformat()}Z; still pending"
+            )
+            return False
+
+        cache = getattr(streamer, "watch_streak_cache", None)
+        if self._clear_pending_watch_streak(stream, broadcast_id) is not True:
+            # The milestone still confirms the checked broadcast, and a short
+            # continuation inherits its claim. Only for a session the cache
+            # already tracks: creating one now would close the new
+            # broadcast's session.
+            if cache is not None and cache.get(streamer.username, broadcast_id):
+                cache.mark_claimed(streamer.username, broadcast_id)
+            logger.debug(
+                "[watch-streak] broadcast changed while checking "
+                f"streamer={streamer.username}; checked={broadcast_id}, "
+                f"now={stream.broadcast_id}"
+            )
+            return False
+        if cache is not None:
+            cache.mark_claimed(streamer.username, broadcast_id)
+        achieved_at = None
+        achievement = getattr(milestone, "achievement_timestamp", None)
+        if achievement is not None:
+            if achievement.tzinfo is None:
+                achievement = achievement.replace(tzinfo=timezone.utc)
             try:
-                self.update_stream(streamer)
-                # A failed extraction while going online is otherwise never
-                # retried for this broadcast, and minute-watched events need it.
-                if streamer.stream.spade_url is None:
-                    self.get_spade_url(streamer)
-            except StreamerIsOfflineException:
-                streamer.set_offline()
+                achieved_at = achievement.timestamp()
+            except (OverflowError, OSError, ValueError):
+                achieved_at = None
+        # The points message may have been credited to an earlier broadcast
+        # (or never sent at all): tell History that this broadcast's streak is
+        # claimed, so its live streamer badge reflects Twitch's milestone.
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            streamer, broadcast_id, achieved_at=achieved_at
+        )
+        logger.info(
+            "[watch-streak] Twitch already confirmed streak for "
+            f"streamer={streamer.username}; broadcast={broadcast_id}"
+        )
+        return True
+
+    @staticmethod
+    def _record_final_watch_streak_check(stream, broadcast_id):
+        record = getattr(stream, "record_final_watch_streak_check", None)
+        if callable(record):
+            return record(broadcast_id)
+        if getattr(stream, "broadcast_id", None) != broadcast_id:
+            return False
+        stream.watch_streak_final_checks = (
+            getattr(stream, "watch_streak_final_checks", 0) or 0
+        ) + 1
+        return True
+
+    def _watch_streak_continues_claimed_stream(
+        self, streamer, broadcast_id, created_at
+    ):
+        """Clear a pending streak whose broadcast continues a claimed stream.
+
+        set_online() measures the gap to the previous broadcast from the moment
+        the miner noticed this one, which can be long after it started (a
+        missed stream-up, or a miner restarted mid-stream). Twitch's own start
+        time gives the real gap, so a continuation of an already-claimed stream
+        is not farmed again. The previous broadcast's milestone predates this
+        broadcast's start, so the milestone check alone cannot tell.
+        """
+        cache = getattr(streamer, "watch_streak_cache", None)
+        if cache is None or created_at is None:
+            return False
+        started_at = created_at.replace(tzinfo=timezone.utc).timestamp()
+        cache.record_started_at(streamer.username, broadcast_id, started_at)
+        claimed_at = cache.claimed_at_for_logical_stream(
+            streamer.username, broadcast_id, started_at=started_at
+        )
+        if (
+            claimed_at is None
+            or self._clear_pending_watch_streak(streamer.stream, broadcast_id)
+            is not True
+        ):
+            return False
+        # Twitch counts this broadcast as part of the claimed stream, even
+        # when the award was credited to an earlier one: show the badge here.
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            streamer, broadcast_id, achieved_at=claimed_at
+        )
+        logger.info(
+            "[watch-streak] broadcast continues an already-claimed stream for "
+            f"streamer={streamer.username}; broadcast={broadcast_id}"
+        )
+        return True
+
+    @staticmethod
+    def _clear_pending_watch_streak(stream, broadcast_id):
+        confirm = getattr(stream, "confirm_watch_streak_for", None)
+        if callable(confirm):
+            return confirm(broadcast_id)
+        if getattr(stream, "broadcast_id", None) != broadcast_id:
+            return False
+        stream.watch_streak_missing = False
+        return True
+
+    def _reconcile_due_watch_streaks(
+        self,
+        streamers,
+        now=None,
+        max_minutes=WATCH_STREAK_MAX_MINUTES_DEFAULT,
+    ):
+        """Recheck pending streaks that have had time to advance mid-broadcast.
+
+        The first broadcast of a streak moves Twitch's milestone forward
+        without paying a WATCH_STREAK bonus, so no points event clears the
+        pending flag. Waiting for that event would keep the channel prioritized
+        for the whole stream. Once enough time has been watched, poll Twitch's
+        milestone on a cooldown until the streak is confirmed or the broadcast
+        ends.
+
+        A streak Twitch never confirms (a channel without channel points, or
+        watch time that is not credited) stops counting as pending after
+        ``max_minutes`` watched minutes, so it cannot hold a slot and bypass
+        points_limit for the whole broadcast.
+        """
+        current = time.time() if now is None else now
+        # At most one milestone lookup per watch cycle: each is a GQL round
+        # trip on the minute watcher, and a slow Twitch must not hold up
+        # minute-watched events for every other channel. The lookup goes to
+        # the due channel that waited longest (queued checks first), so a
+        # channel late in the list is not starved by earlier ones whose
+        # cooldowns keep expiring.
+        due = []
+        for streamer in streamers:
+            if getattr(self, "running", True) is not True:
+                return
+            if getattr(streamer, "is_online", False) is not True:
+                continue
+            if self._has_pending_watch_streak(streamer) is not True:
+                continue
+            stream = getattr(streamer, "stream", None)
+            minutes = getattr(stream, "minute_watched", 0) or 0
+            # The cap also counts slot time whose minute-watched posts failed,
+            # so a channel Twitch isn't crediting can't keep its slot.
+            cap_minutes = getattr(stream, "watch_streak_minutes", None)
+            cap_minutes = cap_minutes() if callable(cap_minutes) else minutes
+            if cap_minutes >= max_minutes:
+                stop_waiting = getattr(stream, "stop_waiting_for_watch_streak", None)
+                if callable(stop_waiting):
+                    if stop_waiting(max_minutes) is not True:
+                        # A new broadcast reset the state meanwhile.
+                        continue
+                else:
+                    stream.watch_streak_missing = False
+                logger.info(
+                    "[watch-streak] Twitch has not confirmed the streak for "
+                    f"streamer={streamer.username} after {cap_minutes:.0f} "
+                    "minutes in a watch slot "
+                    f"(watch_streak_max_minutes={max_minutes:g}); "
+                    "no longer prioritizing it for this broadcast"
+                )
+                continue
+            check_due = getattr(stream, "watch_streak_check_due", False) is True
+            final_check = False
+            if self._is_streak_only(streamer) is True:
+                window = self._streak_only_watch_window(streamer)
+                if minutes >= window:
+                    # Past its window a streak-only channel is no longer
+                    # watched, so its milestone can't advance any more. A few
+                    # last checks cover the window's final minutes; after
+                    # that only a late WATCH_STREAK event clears it.
+                    final_checks = getattr(stream, "watch_streak_final_checks", 0) or 0
+                    if final_checks >= WATCH_STREAK_FINAL_CHECKS:
+                        continue
+                    final_check = True
+            if (
+                not check_due
+                and not final_check
+                and minutes < WATCH_STREAK_RECONCILE_AFTER_MINUTES
+            ):
+                continue
+            checked_at = getattr(stream, "watch_streak_checked_at", 0) or 0
+            if (
+                not check_due
+                and checked_at
+                and current - checked_at < WATCH_STREAK_RECONCILE_INTERVAL_SECONDS
+            ):
+                continue
+            due.append((not check_due, checked_at, len(due), streamer))
+        if not due or getattr(self, "gql", None) is None:
+            return
+        if getattr(self, "running", True) is not True:
+            return
+        self.reconcile_watch_streak(min(due)[-1])
 
     def __streamer_drops_description(self, streamer):
         if not is_drop_discovered(streamer):
@@ -1883,7 +3139,9 @@ class Twitch(object):
         candidate_scopes = []
         for campaign in [
             *self.twitchdrops_app_campaigns.get(game_slug, []),
-            *getattr(self, "active_drop_campaigns", {}).get(game_slug, []),
+            *self.__without_quests_named_closed(
+                getattr(self, "active_drop_campaigns", {}).get(game_slug, [])
+            ),
         ]:
             scope, channel_logins = campaign_channel_scope(campaign)
             if scope is not CampaignChannelScope.UNKNOWN:
@@ -1944,15 +3202,24 @@ class Twitch(object):
         return response.id
 
     def get_followers(
-        self, limit: int = 100, order: FollowersOrder = FollowersOrder.ASC
+        self,
+        limit: int = 100,
+        order: FollowersOrder = FollowersOrder.ASC,
+        none_on_error: bool = False,
     ):
+        """The logins of the channels the user follows.
+
+        A failed request is logged and returns [] (startup then loads no
+        followed channel), or None with `none_on_error`, so a caller can tell
+        it from an empty follow list.
+        """
         try:
             return [login.lower() for login in self.gql.channel_follows(limit, order)]
         except RetryError as error:
             logger.error(
                 f"Error getting followed channels. Limit: {limit}, order: {order}: {error}"
             )
-            return []
+            return None if none_on_error else []
 
     def __normalize_category(self, category: str) -> str:
         if category is None:
@@ -2053,9 +3320,18 @@ class Twitch(object):
                 if drop_self.get("isClaimed") is True and drop.get("id"):
                     completed_ids.add(str(drop["id"]))
 
-        # Claims Twitch accepted count too: the inventory may never confirm
-        # them (for example, when the game account is not linked).
-        return completed_ids | set(getattr(self, "accepted_drop_ids", None) or ())
+        # Claims Twitch accepted and drops a previous session's report showed
+        # captured count too: the inventory may never confirm them (for
+        # example, when the game account is not linked, or once Twitch has
+        # dropped the finished campaign from its in-progress list). So do
+        # drops a channel's progress listing reports finished: the inventory
+        # may never list their campaign at all.
+        return (
+            completed_ids
+            | set(getattr(self, "accepted_drop_ids", None) or ())
+            | set(getattr(self, "restored_finished_drop_ids", None) or ())
+            | set(self.__reward_group_finished_ids())
+        )
 
     def __completed_campaign_ids_from_inventory(self, inventory: dict) -> set:
         completed_ids = set()
@@ -2157,6 +3433,16 @@ class Twitch(object):
             self.completed_drop_campaigns = (
                 previous_ids - reopened_ids
             ) | completed_ids
+            # The inventory now backs these completions, so a later listing
+            # must not take them back (see __remember_claimed_listed_campaigns).
+            claims = getattr(self, "listing_campaign_claims", None) or {}
+            backed = {
+                campaign_id: (record[0], record[1], False, record[3])
+                for campaign_id, record in claims.items()
+                if record[2] and campaign_id in completed_ids
+            }
+            if backed:
+                self.listing_campaign_claims = {**claims, **backed}
         if reopened_ids:
             self.__forget_completed_badge_signatures(
                 reopened_ids,
@@ -2175,6 +3461,106 @@ class Twitch(object):
                 logging.DEBUG,
             )
         return completed_ids
+
+    def __remember_claimed_listed_campaigns(self, campaigns, requested=None) -> None:
+        """Count a campaign as completed once a channel's progress listing
+        reports every one of its reward groups claimed (CAMPAIGN_CLAIMED_KEY).
+        Twitch takes a finished campaign out of the inventory, so the
+        inventory never says so, and a category verdict made before any
+        listing arrived would otherwise keep the channel in the Drops slot
+        until the next category refresh. The flag is read from the listing's
+        raw reward groups, not from timeBasedDrops: those leave out the track,
+        repeatable and other groups the miner does not model, which may still
+        be unfinished. A group that is only claimable (waiting for a game
+        account link) does not count: that state can lapse.
+
+        A later listing of the same campaign that is no longer all claimed
+        (Twitch added a drop to it) takes the completion back, but only one
+        a listing added: the inventory's own completions are left to the
+        inventory. The newest listing of a campaign decides (`requested`, the
+        order its request was sent in; None for now), as in
+        __remember_finished_reward_groups: requests to several channels
+        finish out of order. listing_campaign_claims keeps, per listed
+        campaign, (request order, claimed, added by a listing, end time or
+        None). A listing of a campaign that ended more than the prune grace
+        ago (__reward_group_prune_grace_seconds) is not recorded, and once
+        this listing is applied, so a newer end time counts, the record of
+        such a campaign is dropped, as __prune_ended_reward_groups does for
+        drops: nothing watches it any more. A completion the record's listing
+        owned goes with it, so an extension of the campaign starts clean and
+        no stale completion outlives the record that could take it back.
+        Nothing should depend on it, since an ended campaign has no
+        watchable drops. A cached positive category verdict can still admit
+        an ended campaign while category refreshes keep failing, as it does
+        without listings. listing_claims_pruned_order keeps the newest request
+        order among pruned records, so a listing in flight across a prune
+        cannot complete a campaign over the verdict its record held."""
+        listed = {}
+        for campaign in campaigns or []:
+            if not isinstance(campaign, dict) or not campaign.get("id"):
+                continue
+            listed[str(campaign["id"])] = (
+                campaign.get(CAMPAIGN_CLAIMED_KEY) is True,
+                self.__parse_twitch_datetime(campaign.get("endAt")),
+            )
+        if not listed:
+            return
+        if requested is None:
+            requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
+        order = requested[1]
+        now = utc_now()
+        grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
+
+        def ended(ends_at):
+            return ends_at is not None and now > ends_at + grace
+
+        with self.__completed_drop_campaigns_lock():
+            claims = dict(getattr(self, "listing_campaign_claims", None) or {})
+            pruned_order = getattr(self, "listing_claims_pruned_order", None) or 0
+            previous_ids = set(getattr(self, "completed_drop_campaigns", None) or ())
+            completed_ids = set(previous_ids)
+            for campaign_id, (claimed, ends_at) in listed.items():
+                if ended(ends_at):
+                    continue
+                previous = claims.get(campaign_id)
+                # An unfinished listing is recorded too, even for a campaign
+                # no listing has completed: an older all-claimed listing that
+                # lands after it must not complete the campaign.
+                # The request counter, not the clock (see
+                # __remember_finished_reward_groups).
+                if previous is not None and previous[0] > order:
+                    continue
+                # A pruned record took its request order with it. A listing
+                # sent no later than the newest pruned record may be one that
+                # was in flight across the prune, older than the verdict the
+                # record held, so it is not recorded. The next listing is.
+                if previous is None and order <= pruned_order:
+                    continue
+                if claimed:
+                    # A listing owns the completion when it is the one that
+                    # puts the id in the set, whatever an earlier record says:
+                    # an inventory reopen may have taken the id out since.
+                    # Otherwise it keeps what an earlier claimed listing owned.
+                    added = campaign_id not in completed_ids or (
+                        previous is not None and previous[1] and previous[2]
+                    )
+                    claims[campaign_id] = (order, True, added, ends_at)
+                    completed_ids.add(campaign_id)
+                else:
+                    if previous is not None and previous[1] and previous[2]:
+                        completed_ids.discard(campaign_id)
+                    claims[campaign_id] = (order, False, False, ends_at)
+            for campaign_id, record in list(claims.items()):
+                if ended(record[3]):
+                    if record[1] and record[2]:
+                        completed_ids.discard(campaign_id)
+                    pruned_order = max(pruned_order, record[0])
+                    del claims[campaign_id]
+            self.listing_campaign_claims = claims
+            self.listing_claims_pruned_order = pruned_order
+            # Replace the set, as __merge_completed_drop_campaigns does.
+            if completed_ids != previous_ids:
+                self.completed_drop_campaigns = completed_ids
 
     def __forget_completed_badge_signatures(self, campaign_ids, signatures=()):
         # The badge and gist matching keeps its own record of completed
@@ -2444,6 +3830,11 @@ class Twitch(object):
     ) -> Optional[datetime]:
         now = utc_now()
         earliest_deadline = None
+        # A quest drop on a lane that isn't the one selected now is nothing
+        # to watch for (see RewardCampaign.lane_drop_selected), whenever its
+        # record was stored: one read of the lanes for the whole campaign.
+        lanes = getattr(self, "reward_track_selections", None)
+        lanes = None if lanes is None else lanes.snapshot()
         campaign_game = campaign.get("game") or {}
         if isinstance(campaign_game, dict):
             game_name = (
@@ -2475,6 +3866,8 @@ class Twitch(object):
 
             drop_id = drop.get("id")
             if drop_id not in [None, ""] and str(drop_id) in completed_drop_ids:
+                continue
+            if not lane_drop_selected(drop, lanes):
                 continue
 
             minutes_required = drop.get("requiredMinutesWatched") or 0
@@ -2610,23 +4003,39 @@ class Twitch(object):
 
         with self.__inventory_completions_lock():
             completed_campaign_ids = self.__merge_completed_drop_campaigns(inventory)
-        dashboard_campaigns = self.__get_drops_dashboard(status="OPEN")
+        # Each taken before its listing is requested: a listing that says a
+        # quest asks for no watch time is as new as that, not as the moment
+        # it is read (see __forget_watch_reward_lookup).
+        dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
+        # Unfiltered: the loop below sets the closed campaigns aside, and
+        # notes the quests it names as closed.
+        dashboard_campaigns = self.__get_drops_dashboard(status=None)
         # Snapshot this thread's dashboard outcome for the discovery filters.
         # Stubs that never write the thread-local count as a loaded dashboard.
         self.campaign_lookup_unavailable = getattr(
             _drops_dashboard_state, "unavailable", False
         )
+        raw_query_order = next(_WATCH_REWARD_REQUEST_ORDER)
         raw_query_campaigns, _ = self.__get_reward_campaigns_raw_query()
         campaigns_by_id = {}
-        for campaign in dashboard_campaigns + raw_query_campaigns:
+        # The request order of the listing each kept record's requirements
+        # came from.
+        requirements_order = {}
+        # The quests a listing of this pass names as closed, as it names
+        # them: each is logged (see closed_quests below).
+        listed_closed = {}
+        for source_order, campaign in [
+            (dashboard_order, campaign) for campaign in dashboard_campaigns
+        ] + [(raw_query_order, campaign) for campaign in raw_query_campaigns]:
             if not isinstance(campaign, dict):
                 continue
             campaign_id = campaign.get("id")
             if campaign_id in [None, ""]:
                 continue
-            if self.__is_open_drop_campaign(campaign) is not True:
-                continue
             campaign_id = str(campaign_id)
+            if self.__is_open_drop_campaign(campaign) is not True:
+                listed_closed.setdefault(campaign_id, campaign)
+                continue
             existing = campaigns_by_id.get(campaign_id)
             if existing is None or (
                 not existing.get("timeBasedDrops") and campaign.get("timeBasedDrops")
@@ -2640,12 +4049,67 @@ class Twitch(object):
                         existing.get("_is_reward_campaign", False),
                     )
                 campaigns_by_id[campaign_id] = campaign
+                requirements_order[campaign_id] = source_order
             else:
                 # What says a reward campaign is earned by watching may come
                 # from either source; the record kept must not lose it.
                 for key in ("unlockRequirements", "isSitewide"):
                     if existing.get(key) is None and campaign.get(key) is not None:
                         existing[key] = campaign[key]
+                        if key == "unlockRequirements":
+                            requirements_order[campaign_id] = source_order
+        # The record kept above is what the miner acts on this pass (it looks
+        # up the groups of one whose requirements say watch time), so the
+        # reason logged for a quest follows that record, not a source the
+        # merge left out.
+        for campaign_id, campaign in campaigns_by_id.items():
+            if campaign.get("_is_reward_campaign") is True and (
+                asks_for_no_watch_time(campaign)
+            ):
+                # Before any other source can replace the listing that says
+                # so (a completed record with a game, say).
+                self.__forget_watch_reward_lookup(
+                    campaign_id, requirements_order[campaign_id]
+                )
+        # Each listing's word, in the order they were requested in.
+        self.__note_listing_word(dashboard_order, dashboard_campaigns)
+        self.__note_listing_word(raw_query_order, raw_query_campaigns)
+        # The quests the newest listing to name them named as closed (by ID,
+        # with the name it gave), read once: this pass's one check of whether
+        # Twitch closed a quest. A listing on another thread that names one
+        # as closed after this (while this pass looks groups up, rechecks
+        # them, reads progress or resolves details) is the next pass's to act
+        # on: a pass acts on what it read. So is one an evaluation that
+        # started later has acted on already, when this one finishes after
+        # it: what each publishes stands until the next pass. A quest named
+        # as closed is never mined here, never stood in for, and is logged
+        # as completed from whichever record of it the pass meets first: a
+        # listing of this pass, its stored record, its completed record in
+        # the inventory (see _closed_quest). The sync and the channel
+        # listings leave it out on their own (see __quest_named_closed).
+        closed_quests = self.__quests_named_closed()
+
+        def _closed_quest(campaign):
+            return {**campaign, "_quest_closed": True}
+
+        for campaign_id in closed_quests.keys() & set(campaigns_by_id):
+            # Named as open by an older listing: this pass's dashboard, when
+            # its listing query, or another evaluation's listing, requested
+            # after it, names the quest as closed.
+            campaigns_by_id[campaign_id] = _closed_quest(campaigns_by_id[campaign_id])
+        for campaign_id in closed_quests.keys() & set(listed_closed):
+            campaigns_by_id.setdefault(
+                campaign_id, _closed_quest(listed_closed[campaign_id])
+            )
+        # What the reward-group lookup said of each campaign, read once a
+        # pass (or as this pass's own lookup answered), so that another
+        # thread's evaluation cannot change it between the steps below.
+        pass_lookups = {}
+
+        def _pass_lookup(campaign_id):
+            if campaign_id not in pass_lookups:
+                pass_lookups[campaign_id] = self.__watch_reward_lookup(campaign_id)
+            return pass_lookups[campaign_id]
 
         advertised_campaigns = getattr(self, "advertised_drop_campaigns", {})
         for campaign_id, campaign in list(advertised_campaigns.items()):
@@ -2663,6 +4127,9 @@ class Twitch(object):
             if is_watch_reward_campaign(campaign):
                 # Its stored record is added below, where one the listings
                 # no longer name is dropped once channels stop reporting it.
+                continue
+            if str(campaign_id) in closed_quests:
+                # A channel's listing doesn't say Twitch opened it again.
                 continue
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
@@ -2687,15 +4154,33 @@ class Twitch(object):
             ):
                 continue
             listed = campaigns_by_id.get(str(campaign_id))
+            if str(campaign_id) in closed_quests:
+                if listed is None:
+                    campaigns_by_id[str(campaign_id)] = _closed_quest(campaign)
+                continue
+            # Known to ask for watch time from an earlier listing, as in the
+            # evaluation below. None for one a listing of this pass says
+            # asks for none (see __forget_watch_reward_lookup).
+            lookup = _pass_lookup(str(campaign_id))
             if str(campaign_id) in self.__watch_reward_campaigns() or (
                 isinstance(listed, dict)
                 and listed.get("_is_reward_campaign") is True
-                and is_watch_reward_listing(listed)
+                and (is_watch_reward_listing(listed) or lookup is not None)
             ):
                 # Twitch reports a reward campaign as completed once any of
                 # its groups is; the listing is what the evaluation below
                 # needs to judge one that watching earns by its own groups.
                 continue
+            if lookup is not None and self.__is_open_drop_campaign(campaign) is True:
+                # No listing names it this pass: the completed record stands
+                # in for it, still a reward campaign, and not a Drop campaign
+                # of the category it is filed under ("Special Events"). One
+                # that has ended is reported completed, as before.
+                campaign = {
+                    **campaign,
+                    "_is_reward_campaign": True,
+                    "_quest_stand_in": True,
+                }
             campaigns_by_id[str(campaign_id)] = campaign
 
         # A reward campaign (quest) that watching can earn is evaluated as a
@@ -2708,7 +4193,21 @@ class Twitch(object):
         # the repeats of its rewards is not known, and nothing else would see
         # the next repeat open.
         unlisted_reward_ids = set()
-        for campaign_id, stored in list(self.__watch_reward_campaigns().items()):
+        reward_claims_tried = set()
+        # The stored campaigns as this evaluation converts them: one a
+        # channel listing on another thread stores after this is met again
+        # only as resolved details below.
+        stored_at_conversion = dict(self.__watch_reward_campaigns())
+        for campaign_id, stored in stored_at_conversion.items():
+            if campaign_id in closed_quests:
+                # Named as not open is not the same as not named: closed
+                # early (ahead of the end date the stored record still has)
+                # or ended, it can't be earned any more. That holds for the
+                # listings after it that leave the campaign out, until one
+                # names it as open again.
+                if campaign_id not in campaigns_by_id:
+                    campaigns_by_id[campaign_id] = _closed_quest(stored)
+                continue
             if (
                 campaign_id not in campaigns_by_id
                 and self.__is_open_drop_campaign(stored) is True
@@ -2716,6 +4215,10 @@ class Twitch(object):
                 campaigns_by_id[campaign_id] = stored
                 unlisted_reward_ids.add(campaign_id)
         for campaign_id, campaign in list(campaigns_by_id.items()):
+            if campaign.get("_quest_closed") is True:
+                # Not mined, nor judged by its groups: logged as completed
+                # below.
+                continue
             if (
                 is_watch_reward_campaign(campaign)
                 # Known from an earlier listing: one that names it without
@@ -2727,12 +4230,25 @@ class Twitch(object):
             elif campaign.get(
                 "_is_reward_campaign"
             ) is True and is_watch_reward_listing(campaign):
-                stored = self.__load_watch_reward_campaign(campaign)
+                stored, lookup = self.__load_watch_reward_campaign(
+                    campaign, requirements_order.get(campaign_id)
+                )
+                if stored is None and lookup is not None:
+                    # This pass's own answer.
+                    pass_lookups[campaign_id] = lookup
+                else:
+                    _pass_lookup(campaign_id)
             else:
+                if campaign.get("_is_reward_campaign") is True:
+                    _pass_lookup(campaign_id)
                 continue
             if stored is None:
                 continue
-            self.__recheck_watch_reward_categories(stored)
+            # The record stored once the recheck is done: a channel listing
+            # may have replaced it meanwhile.
+            stored = self.__recheck_watch_reward_categories(stored)
+            if stored is None:
+                continue
             views = reward_category_views(
                 stored, requested_category_slugs, self.__slugify
             )
@@ -2745,8 +4261,12 @@ class Twitch(object):
                 # A channel listing claims what it finds claimable. This
                 # covers a claim that failed then, when no later listing or
                 # campaign sync comes along to try it again: a reward waiting
-                # to be claimed gives no reason to load a streamer.
-                self.__claim_watch_reward_drops(stored)
+                # to be claimed gives no reason to load a streamer. Every
+                # stored campaign's, the least time left first, and each once
+                # an evaluation. What is refused here too is sent again by
+                # the claim thread.
+                self.__claim_waiting_watch_rewards_by_deadline(reward_claims_tried)
+                self.__retry_unaccepted_reward_claims(campaign_id)
                 views = reward_category_views(
                     stored, requested_category_slugs, self.__slugify
                 )
@@ -2785,7 +4305,10 @@ class Twitch(object):
         # is not hidden by that stale summary.
         campaigns_to_refresh = []
         for campaign in campaigns_by_id.values():
-            if str(campaign.get("id")) in completed_campaign_ids:
+            if (
+                str(campaign.get("id")) in completed_campaign_ids
+                or campaign.get("_quest_closed") is True
+            ):
                 continue
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
@@ -2824,6 +4347,13 @@ class Twitch(object):
 
         # Older inventory variants expose only campaign IDs. Resolve any IDs
         # missing from the available records so their games remain authoritative.
+        for campaign_id in closed_quests.keys() & completed_campaign_ids:
+            # Only its ID in the inventory: what the listing called it is
+            # enough to log it, with no details to ask for.
+            campaigns_by_id.setdefault(
+                campaign_id,
+                _closed_quest({"id": campaign_id, "name": closed_quests[campaign_id]}),
+            )
         completed_campaigns_to_resolve = [
             {"id": campaign_id}
             for campaign_id in completed_campaign_ids
@@ -2837,6 +4367,29 @@ class Twitch(object):
                 continue
             campaign_id = campaign.get("id")
             if campaign_id not in [None, ""]:
+                stored_now = str(campaign_id) in self.__watch_reward_campaigns()
+                if stored_now and str(campaign_id) not in stored_at_conversion:
+                    # A channel listing on another thread stored it while
+                    # this evaluation ran, before or after its details were
+                    # requested: Twitch's completed flag does not say what
+                    # is left to watch for, and neither these details nor
+                    # its record were checked against the listings and the
+                    # configured categories as the stored campaigns above
+                    # were. The next evaluation converts it as one of them.
+                    continue
+                if (
+                    _pass_lookup(str(campaign_id)) is not None
+                    and not is_watch_reward_campaign(campaign)
+                    and not stored_now
+                    and self.__is_open_drop_campaign(campaign) is True
+                ):
+                    # A quest the reward-group lookup knows, as for a
+                    # completed record with a game above.
+                    campaign = {
+                        **campaign,
+                        "_is_reward_campaign": True,
+                        "_quest_stand_in": True,
+                    }
                 campaigns_by_id[str(campaign_id)] = campaign
 
         inventory_campaigns = {
@@ -2847,6 +4400,10 @@ class Twitch(object):
         for campaign_id, campaign in inventory_campaigns.items():
             if campaign_id not in campaigns_by_id:
                 campaigns_by_id[campaign_id] = campaign
+        # A campaign Twitch extended keeps its finished drops recorded for
+        # longer, though this evaluation leaves it out and no channel check
+        # may ever see it.
+        self.__extend_finished_drops(campaigns_by_id.values())
         completed_drop_ids = self.__completed_drop_ids_from_inventory(inventory)
         # Completed campaigns can disappear from both the dashboard and the
         # in-progress inventory immediately after their final reward is claimed.
@@ -2855,7 +4412,14 @@ class Twitch(object):
         # eligible through the catalog.
         for campaign_id in tuple(self.completed_drop_campaigns):
             game_slug = self.campaign_game_slugs.get(str(campaign_id))
-            if game_slug:
+            # A quest the reward-group lookup knows, or a listing named, is no
+            # Drop campaign of the category an earlier pass filed it under
+            # (see the stand-ins and _closed_quest).
+            if (
+                game_slug
+                and _pass_lookup(str(campaign_id)) is None
+                and not self.__known_quest(campaign_id)
+            ):
                 _record_twitch_campaign(game_slug, campaign_id)
         awarded_benefit_ids, awarded_benefit_fingerprints = self.__awarded_benefits(
             inventory
@@ -2870,15 +4434,85 @@ class Twitch(object):
             if not isinstance(campaign, dict):
                 continue
             is_reward_campaign = campaign.get("_is_reward_campaign") is True
-            if is_reward_campaign is True:
+            if (
+                is_reward_campaign is True
+                and campaign.get("_quest_stand_in") is not True
+            ):
+                # A stand-in for an unlisted quest is tagged only for its
+                # label here: no listing named it, so, as before, it is not
+                # recorded (a channel listing on another thread may have
+                # stored the quest since).
+                #
                 # Record this globally (independent of completion/category
                 # match below) so per-channel discovery -- which has no
                 # earn-mechanism field of its own -- can also recognize and
-                # exclude it.
-                self.reward_campaign_ids.add(campaign_id)
+                # exclude it. Not one a channel listing on another thread
+                # has stored since: storing it takes it out of this set
+                # after the record is in.
+                with _watch_reward_lock(self):
+                    if campaign_id not in self.__watch_reward_campaigns():
+                        self.reward_campaign_ids.add(campaign_id)
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
             game_slug = self.__slugify(game_name) if game_name else ""
+            if campaign.get("_quest_closed") is True:
+                # Twitch closed it (see closed_quests): completed, whichever
+                # record of it reached here, and no Drop campaign of the
+                # category that record may be filed under ("Special Events").
+                campaign_evaluations.append(
+                    {
+                        "campaign": campaign.get("name"),
+                        "campaign_id": campaign_id,
+                        "game": game.get("displayName"),
+                        "active_incomplete": False,
+                        "skip_reason": "completed_campaign",
+                    }
+                )
+                continue
+            lookup = _pass_lookup(campaign_id)
+            unwatchable = lookup.get("groups") if lookup is not None else None
+            if is_reward_campaign is True and (
+                is_watch_reward_listing(campaign)
+                # An earlier listing said so: one without its requirements
+                # (the source that sends them can fail) changes nothing,
+                # unlike one that says it asks for no watch time now.
+                or (lookup is not None and not asks_for_no_watch_time(campaign))
+            ):
+                # A reward campaign that asks for watch time but was not
+                # converted above: its reward groups found nothing watching
+                # a category can earn, or have not been loaded. Either says
+                # more than the checks below, which would read Twitch's
+                # completed flag (set once any one reward is claimed) or its
+                # missing game.
+                evaluation = {
+                    "campaign": campaign.get("name"),
+                    "campaign_id": campaign_id,
+                    "game": game_name,
+                    "game_slug": game_slug,
+                    "matches_configured_category": _slug_requested(game_slug),
+                    "drops": [],
+                    "active_incomplete": None,
+                    "skip_reason": (
+                        "reward_groups_not_loaded"
+                        if unwatchable is None
+                        # Every group left out is on a lane the account
+                        # has to pick.
+                        else (
+                            "waiting_for_lane_selection"
+                            if waits_for_lane_selection(unwatchable)
+                            else "reward_campaign_not_watchable"
+                        )
+                    ),
+                }
+                if unwatchable is not None:
+                    evaluation["excluded_reward_groups"] = copy.deepcopy(unwatchable)
+                campaign_evaluations.append(evaluation)
+                if campaign.get("_quest_stand_in") is True and game_slug:
+                    # Its details resolved, as a completed Drop campaign's
+                    # are below: not asked for again (and, as the reward-
+                    # group lookup knows it, not counted in that category).
+                    self.campaign_game_slugs[campaign_id] = game_slug
+                continue
             if campaign_id in completed_campaign_ids:
                 # A purchase-gated reward campaign's completion status says
                 # nothing about a separate, still-incomplete drop campaign
@@ -2927,11 +4561,22 @@ class Twitch(object):
             }
             if not _slug_requested(game_slug):
                 evaluation["active_incomplete"] = None
-                evaluation["skip_reason"] = (
-                    "missing_game_metadata"
-                    if game_slug == ""
-                    else "category_not_configured"
-                )
+                if game_slug != "" and self.__reward_groups_may_count_here(
+                    campaign, _slug_requested
+                ):
+                    # Its record holds only the groups that loaded: one that
+                    # did not may count in a configured category.
+                    evaluation["skip_reason"] = "reward_groups_not_loaded"
+                elif game_slug != "":
+                    evaluation["skip_reason"] = "category_not_configured"
+                elif is_reward_campaign is True and asks_for_no_watch_time(campaign):
+                    # A reward campaign has no game of its own; one that
+                    # says it asks for no watch time is skipped for that,
+                    # under the label any reward campaign that watching
+                    # does not earn gets (below).
+                    evaluation["skip_reason"] = "requires_subscription_or_purchase"
+                else:
+                    evaluation["skip_reason"] = "missing_game_metadata"
                 campaign_evaluations.append(evaluation)
                 continue
 
@@ -2953,6 +4598,18 @@ class Twitch(object):
                 ambiguous_benefit_names=ambiguous_benefit_names,
             )
             evaluation["active_incomplete"] = deadline is not None
+            if deadline is None and any(
+                isinstance(drop, dict)
+                and (drop.get("_reward_group") or {}).get("claimable") is not True
+                and (drop.get("_reward_group") or {}).get("finished") is not True
+                and not lane_drop_selected(
+                    drop, getattr(self, "reward_track_selections", None)
+                )
+                for drop in campaign.get("timeBasedDrops") or []
+            ):
+                # A stored quest whose lane stopped being the one selected:
+                # watched for again once it is (see lane_drop_selected).
+                evaluation["skip_reason"] = "waiting_for_lane_selection"
             campaign_evaluations.append(evaluation)
             if deadline is None:
                 continue
@@ -3117,6 +4774,8 @@ class Twitch(object):
             self.__get_available_badge_names(refresh=True)
             | self.__get_viewer_reward_drop_earned_names()
         )
+        # Saves what the match below reads, for a restart without analytics.
+        self.sync_finished_drop_evidence()
         captured_drop_history = self.__captured_drop_history()
         self.__log_drop_check_json(
             "completedRewardCampaigns signatures available for gist matching",
@@ -3426,8 +5085,12 @@ class Twitch(object):
 
     def __note_watch_reward_starts(self, moments):
         """Remember when the windows of reward campaign repeats open, for
-        take_opened_watch_reward_start. Called with the watch-reward lock
-        held."""
+        take_opened_watch_reward_start: the moments that call for a category
+        refresh. Called with the watch-reward lock held.
+
+        A claim to send again is not among them. The claim thread keeps
+        those moments itself (see __retry_unaccepted_reward_claims): the
+        main loop can be busy for longer than such a reward has left."""
         pending = getattr(self, "watch_reward_pending_starts", None)
         if pending is None:
             pending = self.watch_reward_pending_starts = set()
@@ -3449,6 +5112,41 @@ class Twitch(object):
                 self.watch_reward_pending_starts = pending - opened
                 self.watch_reward_opening_unevaluated = True
         return bool(opened)
+
+    def start_unattended_watch_reward_claims(self):
+        """Start the claim thread if a refused claim is due to be sent
+        again and no thread is there to send it.
+
+        The claim thread waits for those moments itself, so there is
+        nothing to do here unless none could be started when the moment was
+        noted (see __start_reward_claim_thread). The main loop calls this
+        while it waits between passes: it is the one thread sure to be
+        there. It only starts the thread and sends nothing itself. Should
+        none be had this time either, the moment is put off as after a
+        claim that was refused."""
+        now = utc_now()
+        with _watch_reward_lock(self):
+            if (
+                getattr(self, "running", True) is not True
+                or getattr(self, "watch_reward_claim_thread", None) is not None
+                or not any(
+                    moment <= now for moment in self.__reward_claim_retries().values()
+                )
+            ):
+                return
+        self.__start_reward_claim_thread()
+
+    def watch_reward_start_due(self) -> bool:
+        """Whether take_opened_watch_reward_start has a moment to report.
+        The main loop asks while it waits between passes: a window opened
+        in a campaign's last minutes may be closed again after the full
+        wait."""
+        now = utc_now()
+        with _watch_reward_lock(self):
+            return any(
+                moment <= now
+                for moment in getattr(self, "watch_reward_pending_starts", None) or ()
+            )
 
     def retry_unevaluated_watch_reward_opening(self):
         """Called after a category refresh. If one was made for an opened
@@ -3475,10 +5173,14 @@ class Twitch(object):
         if not slugs:
             return
         now = utc_now()
+        lanes = getattr(self, "reward_track_selections", None)
+        lanes = None if lanes is None else lanes.snapshot()
         for campaign in list(
             (getattr(self, "watch_reward_campaigns", None) or {}).values()
         ):
-            if self.__is_open_drop_campaign(campaign) is not True:
+            if self.__is_open_drop_campaign(
+                campaign
+            ) is not True or self.__quest_named_closed(campaign.get("id")):
                 continue
             for drop in campaign.get("timeBasedDrops") or []:
                 group = drop["_reward_group"]
@@ -3488,6 +5190,10 @@ class Twitch(object):
                     or group.get("finished") is True
                     # Not open yet: its start is already waited for.
                     or (starts_at is not None and starts_at > now)
+                    # On a lane not selected: nothing to watch for (a lane
+                    # picked again wakes the refresh itself, see
+                    # __wake_for_lane_changes).
+                    or not lane_drop_selected(drop, lanes)
                 ):
                     continue
                 if slugs & {
@@ -3572,19 +5278,26 @@ class Twitch(object):
                 return True
         return False
 
-    @staticmethod
-    def __captured_drop_history():
+    def __captured_drop_history(self):
+        """The captured drop report rows the gist match reads (see
+        __fallback_reward_was_captured): the analytics file's when analytics
+        is on; otherwise the ones this session holds in memory (the file is
+        only their copy on disk) and the evidence saved with the finished
+        drops, in the same shape, so a gist campaign finished in an earlier
+        session stays finished without analytics (#479)."""
         if Settings.enable_analytics is not True:
-            return []
+            return self.__captured_drop_history_without_analytics()
 
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         if os.path.isfile(analytics_file) is False:
             return []
 
         try:
-            with open(analytics_file, "r", encoding="utf-8") as current:
-                data = json.load(current)
-        except (OSError, json.JSONDecodeError):
+            with DROPS_FILE_MUTEX:
+                with open(analytics_file, "rb") as current:
+                    raw = current.read()
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return []
 
         drops = data.get("drops") if isinstance(data, dict) else None
@@ -3595,6 +5308,20 @@ class Twitch(object):
             for item in drops
             if isinstance(item, dict) and item.get("status") == "captured"
         ]
+
+    def __captured_drop_history_without_analytics(self):
+        mutex = getattr(self, "analytics_mutex", None)
+        with mutex if mutex is not None else nullcontext():
+            rows = [
+                dict(row)
+                for row in (getattr(self, "drop_report_state", None) or {}).values()
+                if isinstance(row, dict) and row.get("status") == "captured"
+            ]
+        for entry in sorted(self.__finished_drop_evidence()):
+            row = dict(zip(FINISHED_DROP_EVIDENCE_FIELDS, entry))
+            row["status"] = "captured"
+            rows.append(row)
+        return rows
 
     def __fallback_reward_was_captured(
         self, reward_name, campaign, game_name, captured_drop_history
@@ -4286,6 +6013,86 @@ class Twitch(object):
 
         return filtered_categories
 
+    def __without_badge_skipped_drops(self, view: dict) -> dict:
+        """A quest's category view less the drops the campaign sync takes
+        out with the badge catalog (__drop_badge_skip_reason: a badge the
+        account owns, or one not earned by watching), judged on the entities
+        the sync builds, with the view's category as their game. Reads only
+        the cached badge inventory and catalog, never Twitch."""
+        entity = Campaign(view)
+        return {
+            **view,
+            "timeBasedDrops": [
+                drop
+                for drop, drop_entity in zip(view["timeBasedDrops"], entity.drops)
+                if self.__drop_badge_skip_reason(entity, drop_entity) is None
+            ],
+        }
+
+    def __quest_watchable_in(self, stored, slug: str) -> bool:
+        """Whether a stored quest record still has something to watch for in
+        the game `slug`: an unfinished drop that counts in that category,
+        has started and has time left. The evaluation's own rule (quest
+        drops carry a "self" built from the group's progress, so the
+        inventory sets it takes don't apply). With the badge catalog on, a
+        drop the campaign sync takes out (a badge the account owns, or one
+        not earned by watching, see __drop_badge_skip_reason) doesn't count
+        either. Only the cached badge inventory is read, so before it has
+        been read an owned badge isn't recognised and its drop still
+        counts. A malformed record doesn't count."""
+        if not isinstance(stored, dict):
+            return False
+        try:
+            views = reward_category_views(stored, {slug}, self.__slugify)
+            if getattr(self, "drop_badge_rewards", None):
+                views = [self.__without_badge_skipped_drops(view) for view in views]
+            return any(
+                self.__active_incomplete_drop_deadline(
+                    view, set(), set(), set(), log_status=False
+                )
+                is not None
+                for view in views
+            )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+
+    def __quest_category_slugs(self) -> set:
+        """The games of active_drop_campaigns that list a stored quest (a
+        reward campaign earned by watching, see watch_reward_campaigns), as
+        the latest evaluation left them, where that quest still has
+        something to watch for: one of its own drops counting in that game
+        is unfinished and has time left, and isn't a badge reward the badge
+        catalog filter skips (owned, or not earned by watching). Being
+        listed is not enough: when the drops dashboard is unavailable the
+        evaluation puts back last cycle's campaigns that no source reported,
+        a quest finished since included, and the game's deadline may come
+        from one of its Drop campaigns rather than the quest. The quest
+        records are copied under watch_reward_lock, held only for that
+        copy."""
+        with _watch_reward_lock(self):
+            quests = {
+                str(key): copy.deepcopy(record)
+                for key, record in self.__watch_reward_campaigns().items()
+            }
+        if not quests:
+            return set()
+        slugs = set()
+        for slug, campaigns in (
+            getattr(self, "active_drop_campaigns", None) or {}
+        ).items():
+            listed_ids = {
+                str(campaign.get("id"))
+                for campaign in campaigns or ()
+                if isinstance(campaign, dict)
+            }
+            if any(
+                self.__quest_watchable_in(quests[quest_id], slug)
+                for quest_id in listed_ids
+                if quest_id in quests
+            ):
+                slugs.add(slug)
+        return slugs
+
     def get_wildcard_categories_with_active_drops(
         self,
         exclude_category_slugs: set | None = None,
@@ -4296,11 +6103,25 @@ class Twitch(object):
         inventory: dict | None = None,
         refresh_external_catalog: bool = True,
         tracked_category_slugs: set | None = None,
+        quests_only: bool = False,
     ) -> List[str]:
         """Return game slugs with an active incomplete drop campaign,
         unfiltered by any configured category list. Used by the
         wildcard-categories fallback once the preferred category list has no
         eligible categories left this cycle.
+
+        `quests_only` (MINE_CONFIG["wildcard_quests"] with
+        wildcard_categories off): evaluate and record deadlines exactly as
+        without it, but return only the games in which the evaluation found
+        a stored quest (a reward campaign earned by watching) that still has
+        something to watch for there: one of the quest's own drops counting
+        in that game is unfinished and has time left. A game with only Drop
+        campaigns is left out; one with such a quest and a Drop campaign is
+        kept. A quest that is merely listed is not enough, since the game's
+        deadline may come from its Drop campaign and a dashboard outage puts
+        back last cycle's campaigns, a quest finished since included (see
+        __quest_category_slugs). Pinned games that run no such quest are
+        left out too.
 
         pinned_category_slugs (when pin_active is True) are kept regardless
         of the expiration sort/limit as long as they're still eligible --
@@ -4421,6 +6242,13 @@ class Twitch(object):
             for slug, deadline in active_category_deadlines.items()
             if slug not in exclude
         }
+        if quests_only:
+            quest_slugs = self.__quest_category_slugs()
+            eligible = {
+                slug: deadline
+                for slug, deadline in eligible.items()
+                if slug in quest_slugs
+            }
         pinned = (pinned_category_slugs or set()) if pin_active else set()
 
         still_pinned = [slug for slug in pinned if slug in eligible]
@@ -4443,8 +6271,13 @@ class Twitch(object):
 
         top_candidates = ", ".join(describe_deadline(slug) for slug in ranked[:5])
         self.__log_category(
-            "Wildcard candidate catalog: "
-            f"{twitch_candidate_count} Twitch, "
+            "Wildcard candidate catalog"
+            + (
+                f" (quests only, {len(eligible)} quest categories): "
+                if quests_only
+                else ": "
+            )
+            + f"{twitch_candidate_count} Twitch, "
             f"{len(external_additions)} external additions, "
             f"{len(set(active_category_deadlines).intersection(exclude))} "
             "configured exclusions; top by expiration: "
@@ -4554,7 +6387,11 @@ class Twitch(object):
     def __campaign_for_stream(self, campaign, stream):
         """The campaign as this stream earns it, or None when it is not for
         the stream's game. A watch-earned reward campaign counts in several
-        categories: the stream gets the part that counts in its own."""
+        categories: the stream gets the part that counts in its own, less
+        the drops on a lane that isn't the one selected now (see
+        RewardCampaign.lane_drop_selected). That is decided on every pass
+        from the lanes last read, and the campaign itself keeps those
+        drops, so a lane picked again is watched for from the next pass."""
         if getattr(campaign, "reward_categories", None):
             stream_game = getattr(stream, "game", None) or {}
             category = campaign.reward_category_for(
@@ -4564,7 +6401,11 @@ class Twitch(object):
                 ),
                 self.__slugify,
             )
-            return None if category is None else campaign.in_reward_category(category)
+            if category is None:
+                return None
+            return campaign.in_reward_category(category).without_unselected_lanes(
+                getattr(self, "reward_track_selections", None)
+            )
         return campaign if self.__campaign_matches_stream(campaign, stream) else None
 
     def __category_drops_condition(self, streamer):
@@ -4577,18 +6418,63 @@ class Twitch(object):
 
         game_slug = self.__slugify(game_name)
         campaign_ids = set(getattr(streamer.stream, "campaigns_ids", []) or [])
-        if campaign_ids and campaign_ids.issubset(self.completed_drop_campaigns):
+        if campaign_ids and all(
+            campaign_id in self.completed_drop_campaigns
+            # Twitch ended it: the channel's last check, which counted it,
+            # is no reason to keep watching (see __quest_named_closed).
+            or self.__quest_named_closed(campaign_id)
+            for campaign_id in campaign_ids
+        ):
             return False
-
+        eligibility_slug = game_slug
         eligibility = self.category_campaign_eligibility.get(
             (game_slug, streamer.username)
         )
         if eligibility is None and StreamerSource.BADGES in discovery_sources(streamer):
+            eligibility_slug = "special-events"
             eligibility = self.category_campaign_eligibility.get(
                 ("special-events", streamer.username)
             )
         if eligibility is not None:
             eligible_campaigns, _ = eligibility
+            if eligible_campaigns > 0:
+                closing = (
+                    {str(c) for c in campaign_ids if self.__quest_named_closed(c)}
+                    if campaign_ids
+                    else self.__closed_quests_counting_in(eligibility_slug)
+                )
+                stream = streamer.stream
+                requested = getattr(stream, "closed_quest_refresh_ids", None)
+                requested = requested or frozenset()
+                if not closing <= requested:
+                    # The count may include a quest a listing has named as
+                    # closed since: the channel's last check counted it with
+                    # other campaigns, or discovery counted the category's
+                    # campaigns with no check since. Only a channel check
+                    # can say what is left to earn there (it leaves the
+                    # quest out), so the minute watcher's next online check
+                    # makes one now, not at the end of the usual wait. The
+                    # count stands until it answers: a failed check is no
+                    # verdict, here as for any other campaign.
+                    #
+                    # Asked for once per closed quest on this broadcast, not
+                    # on every evaluation: a failed check keeps the quest's
+                    # ID, and a check that answers can leave a count that
+                    # still includes it, so asking each time would fetch
+                    # stream info every cycle. Later checks come on the
+                    # usual staleness window. Stream.update clears the
+                    # record for a new broadcast. Two threads that race
+                    # here at most ask twice.
+                    stream.closed_quest_refresh_ids = frozenset(requested | closing)
+                    request_refresh = getattr(stream, "request_refresh", None)
+                    if callable(request_refresh):
+                        request_refresh()
+                if self.__eligibility_waits_for_lanes(
+                    campaign_ids, eligibility_slug, streamer.stream
+                ):
+                    # Counted only for quests whose lane is no longer the
+                    # one selected (see __eligibility_waits_for_lanes).
+                    return False
             return eligible_campaigns > 0
 
         # A refresh can prove that a previously selected category has no
@@ -4609,9 +6495,24 @@ class Twitch(object):
         # Twitch reported -- and, for campaign-restricted categories, Twitch's
         # own authoritative allow-list when Twitch's private campaign query
         # fails to populate Stream.campaigns.
-        authoritative_campaigns = getattr(self, "active_drop_campaigns", {}).get(
-            game_slug, []
+        # The last evaluation's, less a quest named closed since (see
+        # closed_quests in __active_drop_category_slugs_from_campaigns).
+        authoritative_campaigns = self.__without_quests_named_closed(
+            getattr(self, "active_drop_campaigns", {}).get(game_slug, [])
         )
+        # Nor a stored quest whose lane is no longer the one selected (see
+        # __eligibility_waits_for_lanes): the next evaluation leaves it out.
+        authoritative_campaigns = [
+            campaign
+            for campaign in authoritative_campaigns
+            if not (
+                isinstance(campaign, dict)
+                and campaign.get("id") not in [None, ""]
+                and self.__eligibility_waits_for_lanes(
+                    [campaign["id"]], game_slug, streamer.stream
+                )
+            )
+        ]
         # A catalog record whose channels are unknown vouches for nobody
         # (Twitch's own campaigns are stored with a known or open scope).
         for campaign in list(self.twitchdrops_app_campaigns.get(game_slug, [])) + list(
@@ -4624,6 +6525,200 @@ class Twitch(object):
             ):
                 return True
 
+        return False
+
+    def __eligibility_waits_for_lanes(self, campaign_ids, game_slug, stream) -> bool:
+        """Whether a channel's cached positive eligibility in a category
+        rests only on quests that have nothing to watch for on a lane
+        selected now in the channel's category (see __quest_waits_for_lane),
+        so that it is no reason to watch the channel.
+
+        The campaigns it rests on are campaign_ids, those the channel's last
+        check counted, or, before any check, the last evaluation's campaigns
+        for game_slug, which discovery counted. One completed, or a quest a
+        listing has named as closed, counts for nothing (as above), and so
+        does a quest with no stored record whose reward-group lookup found
+        every group waiting for a lane (see __waiting_lane_lookups). Any
+        other campaign (a Drop campaign, a quest with no stored record or
+        none with progress, one on no lane, one with a drop to watch for in
+        the category) keeps the count. stream is the channel's: its
+        category is the one a quest's drops are matched with.
+
+        Decided from the lanes known now, each time the channel is judged:
+        the count is only replaced by the next check or discovery pass, and
+        a lane un-picked meanwhile must not leave the channel watched for
+        it. A lane picked again counts again once a listing has the drop
+        back (__wake_for_lane_changes has the categories refreshed)."""
+        if campaign_ids:
+            counted = {str(campaign_id) for campaign_id in campaign_ids}
+        else:
+            counted = {
+                str(campaign.get("id"))
+                for campaign in (
+                    (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug)
+                    or []
+                )
+                if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
+            }
+        if not counted:
+            return False
+        completed = getattr(self, "completed_drop_campaigns", None) or set()
+        records = getattr(self, "watch_reward_campaigns", None) or {}
+        waiting_lookups = None
+        selections = getattr(self, "reward_track_selections", None)
+        lanes = None if selections is None else selections.snapshot()
+        game = getattr(stream, "game", None)
+        game = game if isinstance(game, dict) else {}
+        category_id = game.get("id")
+        category_id = None if category_id in [None, ""] else str(category_id)
+        category_slug = self.__slugify(
+            game.get("displayName") or game.get("name") or ""
+        )
+        waiting = False
+        for campaign_id in counted:
+            if campaign_id in completed or self.__quest_named_closed(campaign_id):
+                continue
+            record = records.get(campaign_id)
+            if isinstance(record, dict):
+                if not self.__quest_waits_for_lane(
+                    record, category_id, category_slug, lanes
+                ):
+                    return False
+            else:
+                if waiting_lookups is None:
+                    waiting_lookups = self.__waiting_lane_lookups()
+                if campaign_id not in waiting_lookups:
+                    return False
+            waiting = True
+        return waiting
+
+    def __badge_skipped_drop_ids(self, record, counts_in_category) -> set:
+        """The id()s of a stored quest record's drops that the badge catalog
+        filter (see __without_badge_skipped_drops) takes out of every view
+        of the record holding them for its categories that
+        counts_in_category accepts (see in_reward_category), each judged
+        with that category as the campaign's game. A drop no such view holds
+        isn't judged, and a record too malformed to build or judge the views
+        of has none skipped: its drops count as they would without the
+        filter."""
+        try:
+            judged, kept = set(), set()
+            for category in watch_reward_categories(record):
+                if not counts_in_category(category):
+                    continue
+                view = in_reward_category(record, category)
+                judged.update(id(drop) for drop in view["timeBasedDrops"])
+                kept.update(
+                    id(drop)
+                    for drop in self.__without_badge_skipped_drops(view)[
+                        "timeBasedDrops"
+                    ]
+                )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return set()
+        return judged - kept
+
+    def __quest_waits_for_lane(self, record, category_id, category_slug, lanes):
+        """Whether a stored quest record, one with a lane (see
+        __stored_quest_lane_tracks), has no unfinished drop that counts in
+        the category (by its ID, category_id, or its slugified name,
+        category_slug) on a lane selected now or on none (see
+        RewardCampaign.lane_drop_selected; lanes are a snapshot of the
+        selections). A reward waiting to be claimed counts, on such a lane:
+        a repeat may follow its claim. A drop in another category,
+        or one a listing has left out (earlier_drops), is no reason to watch
+        a channel of this one. A quest on no lane is never waiting for one,
+        and neither is a record without progress (from the reward-group
+        lookup alone, with no drops): it says nothing of what is left.
+
+        With the badge catalog on, a drop the campaign sync takes out (a
+        badge the account owns, or one not earned by watching, see
+        __drop_badge_skip_reason), judged with the channel's category as
+        its game, doesn't count either, a reward waiting to be claimed
+        included: a repeat that may follow its claim is the same badge, and
+        the claim isn't decided here (a reward waiting to be claimed is
+        claimed whatever this says). Only the cached badge inventory is
+        read, never Twitch, so before it has been read an owned badge isn't
+        recognised and its drop still counts. A record too malformed for
+        that filter is judged without it. Read without a lock: a stored
+        record is replaced, not changed in place."""
+        details = record.get("_watch_reward") or {}
+        if details.get("progress_known") is not True:
+            return False
+        if not Twitch.__stored_quest_lane_tracks(record):
+            return False
+
+        def counts_in_category(category):
+            if not isinstance(category, dict):
+                return False
+            if category_id is not None and str(category.get("id")) == category_id:
+                return True
+            name = (category.get("displayName") or category.get("name") or "").strip()
+            return bool(
+                name and category_slug and self.__slugify(name) == category_slug
+            )
+
+        def counts_here(drop):
+            return any(
+                counts_in_category(category)
+                for category in (drop.get("_reward_group") or {}).get("categories")
+                or []
+            )
+
+        drops = list(record.get("timeBasedDrops") or [])
+        if getattr(self, "drop_badge_rewards", None):
+            skipped = self.__badge_skipped_drop_ids(record, counts_in_category)
+            drops = [drop for drop in drops if id(drop) not in skipped]
+        return not any(
+            isinstance(drop, dict)
+            and (drop.get("_reward_group") or {}).get("finished") is not True
+            and counts_here(drop)
+            and lane_drop_selected(drop, lanes)
+            for drop in drops
+        )
+
+    def __closed_quests_counting_in(self, game_slug) -> frozenset:
+        """The IDs of the quests a listing has named as closed that count in
+        the category: each is among the last evaluation's campaigns for it,
+        its stored record has drops that count in it, or a pass filed it
+        under it. Read from what stays known of the quest, not only from the
+        evaluation's campaigns: the next evaluation leaves it out of them."""
+        closed = {
+            str(campaign.get("id"))
+            for campaign in (
+                (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug)
+                or []
+            )
+            if isinstance(campaign, dict)
+            and self.__quest_named_closed(campaign.get("id"))
+        }
+        closed.update(
+            campaign_id
+            for campaign_id in self.__quests_named_closed()
+            if self.__quest_counts_in(campaign_id, game_slug)
+        )
+        return frozenset(closed)
+
+    def __quest_counts_in(self, campaign_id, game_slug) -> bool:
+        """Whether the quest's stored record has drops that count in the
+        category, or a pass filed the quest under it. Read without a lock:
+        a stored record is replaced, not changed in place."""
+        if (getattr(self, "campaign_game_slugs", None) or {}).get(
+            campaign_id
+        ) == game_slug:
+            return True
+        record = (getattr(self, "watch_reward_campaigns", None) or {}).get(campaign_id)
+        if not isinstance(record, dict):
+            return False
+        for drop in list(record.get("timeBasedDrops") or []):
+            for category in (drop.get("_reward_group") or {}).get("categories") or []:
+                name = (
+                    (category.get("displayName") or category.get("name") or "")
+                    if isinstance(category, dict)
+                    else ""
+                ).strip()
+                if name and self.__slugify(name) == game_slug:
+                    return True
         return False
 
     def __drops_condition(self, streamer):
@@ -4639,8 +6734,26 @@ class Twitch(object):
         # sync. Re-apply ownership here so a newly cataloged badge campaign does
         # not remain Drop-eligible until that much slower cycle runs again.
         self.__remove_ineligible_badge_drops(streamer.stream.campaigns)
-        if streamer.drops_condition() is True:
-            return True
+        completed_campaign_ids = (
+            getattr(self, "completed_drop_campaigns", None) or set()
+        )
+        if (
+            streamer.drops_condition(completed_campaign_ids=completed_campaign_ids)
+            is True
+        ):
+            watchable = [
+                campaign
+                for campaign in streamer.stream.campaigns
+                if str(campaign.id) not in completed_campaign_ids
+                and campaign.has_watchable_drops()
+            ]
+            # The sync leaves a quest named closed out of the stream's
+            # campaigns on its next pass; until then it is no reason either.
+            if not watchable or not all(
+                self.__quest_named_closed(getattr(campaign, "id", None))
+                for campaign in watchable
+            ):
+                return True
 
         return False
 
@@ -4758,6 +6871,36 @@ class Twitch(object):
                 labels.append(f"{len(candidate_indexes) - 5} more")
             return ", ".join(labels)
 
+        def counted(amount, singular, plural):
+            return f"{amount} {singular if amount == 1 else plural}"
+
+        def category_key(index):
+            # The same key the deadline is looked up by (see category_expiration
+            # in the watch loop): candidates are ranked per category, and every
+            # stream of one category shares that category's soonest deadline.
+            return self.__slugify(streamers[index].stream.game_name() or "")
+
+        def describe_pool(indexes, streams_word):
+            # "5 eligible streams in 1 category": the candidates are streams,
+            # not campaigns, and several of them can serve the same category.
+            categories = len({category_key(index) for index in indexes})
+            return (
+                f"{counted(len(indexes), streams_word, streams_word + 's')} in "
+                f"{counted(categories, 'category', 'categories')}"
+            )
+
+        def pick_lead(indexes):
+            # "soonest-expiring" only says something when the deadlines differ;
+            # with one shared deadline any of the streams would have done.
+            deadlines = {category_expiration(index) for index in indexes}
+            if len(deadlines) > 1:
+                return "soonest-expiring of", ""
+            if len({category_key(index) for index in indexes}) < 2:
+                return "one of", ""
+            if deadlines == {datetime.max}:
+                return "one of", ", none with a known deadline"
+            return "one of", ", all with the same deadline"
+
         if chosen_index is None:
             if candidate_indexes and covered_by is None:
                 # Eligible category streams exist but none of them were given
@@ -4785,13 +6928,14 @@ class Twitch(object):
             ):
                 # The picked stream really is the soonest-expiring of the whole
                 # eligible tier (or slot-allocation details are unknown).
-                reason_text = (
-                    f"soonest-expiring of {len(candidate_indexes)} eligible "
-                    "campaigns "
-                    f"({describe_candidates()})"
-                    if len(candidate_indexes) > 1
-                    else f"only eligible {label} drops stream currently live"
-                )
+                if len(candidate_indexes) > 1:
+                    lead, same_deadline = pick_lead(candidate_indexes)
+                    reason_text = (
+                        f"{lead} {describe_pool(candidate_indexes, 'eligible stream')}"
+                        f"{same_deadline} ({describe_candidates()})"
+                    )
+                else:
+                    reason_text = f"only eligible {label} drops stream currently live"
             else:
                 slotted = [
                     index for index in candidate_indexes if index in slotted_candidates
@@ -4811,23 +6955,45 @@ class Twitch(object):
                         if unslotted
                         else "none"
                     )
+                    lead, same_deadline = pick_lead(slotted)
+                    slotted_pool = describe_pool(slotted, f"slotted {label} stream")
+                    unslotted_count = counted(
+                        len(unslotted), "eligible stream", "eligible streams"
+                    )
                     reason_text = (
-                        f"soonest-expiring of {len(slotted)} slotted {label} "
-                        f"campaigns ({', '.join(slotted_labels)}); "
-                        f"{len(unslotted)} eligible campaigns not slotted this "
+                        f"{lead} {slotted_pool}{same_deadline} "
+                        f"({', '.join(slotted_labels)}); "
+                        f"{unslotted_count} not slotted this "
                         f"cycle (soonest: {unslotted_best})"
                     )
                 else:
                     # Only one discovered stream received a watch slot - the
                     # remaining tier never competed for it this cycle.
+                    unslotted_index = (
+                        min(unslotted, key=category_expiration) if unslotted else None
+                    )
                     unslotted_best = (
-                        describe(min(unslotted, key=category_expiration))
-                        if unslotted
+                        describe(unslotted_index)
+                        if unslotted_index is not None
                         else "none"
                     )
+                    # A stream that only ties with the pick is not "sooner", and
+                    # two unknown deadlines are not "the same deadline".
+                    unslotted_deadline = (
+                        category_expiration(unslotted_index)
+                        if unslotted_index is not None
+                        else None
+                    )
+                    if unslotted_deadline != category_expiration(chosen_index):
+                        unslotted_word = "soonest-expiring eligible stream"
+                    elif unslotted_deadline == datetime.max:
+                        # Its label already reads "no known deadline".
+                        unslotted_word = "eligible stream"
+                    else:
+                        unslotted_word = "eligible stream with the same deadline"
                     reason_text = (
                         f"only slotted {label} candidate ({chosen_username}); "
-                        "soonest-expiring eligible campaign "
+                        f"{unslotted_word} "
                         f"({unslotted_best}) got no watch slot this cycle "
                         "(slot allocated by higher priority)"
                     )
@@ -4844,6 +7010,7 @@ class Twitch(object):
         streamer_source,
         is_drop_stream,
         interval_minutes=15,
+        streak_selected_indexes=None,
     ):
         def watch_reason(index):
             source = streamer_source(index)
@@ -4857,9 +7024,26 @@ class Twitch(object):
                 return "followed channel"
             return "streamer"
 
+        # A pending watch streak is the reason that stream holds its slot, even
+        # when the user's fallback priority would otherwise farm it for points.
+        # List it only under "watch streak" so the points line does not imply a
+        # second, lower-priority reason for the same channel.
+        streak_indexes = {
+            index
+            for index in streamers_watching
+            if self._watching_for_streak(
+                streamers[index], index in (streak_selected_indexes or ())
+            )
+        }
         points_streams = [
             f"{streamers[index].username} ({watch_reason(index)})"
             for index in streamers_watching
+            if index not in streak_indexes
+        ]
+        streak_streams = [
+            f"{streamers[index].username} ({watch_reason(index)})"
+            for index in streamers_watching
+            if index in streak_indexes
         ]
         drops_streams = []
 
@@ -4904,7 +7088,9 @@ class Twitch(object):
             "Watching for points: "
             f"{', '.join(points_streams) if points_streams else 'none'}; "
             "watching for drops: "
-            f"{', '.join(drops_streams) if drops_streams else 'none'}"
+            f"{', '.join(drops_streams) if drops_streams else 'none'}; "
+            "watching for watch streak: "
+            f"{', '.join(streak_streams) if streak_streams else 'none'}"
         )
         # Log at INFO only when the line changes, or as a reminder once
         # interval_minutes pass (0 disables the reminder). Repeats in between
@@ -4994,7 +7180,17 @@ class Twitch(object):
         respect_campaign_restrictions: bool = True,
         restricted_campaigns=None,
         ignore_drops_tag: bool = False,
+        include_watch_rewards: bool = True,
+        keep_usernames=None,
     ) -> List[str]:
+        """Live channels to track for a category, allow-listed ones first.
+
+        keep_usernames are the channels the caller already tracks from this
+        source for this game. A RANDOM sort keeps those still admissible this
+        cycle ahead of its draw, so a refresh does not retire channels that
+        are still live with Drops and replace them by others (#515). Every
+        other sort ignores them.
+        """
         if not category:
             return []
 
@@ -5053,9 +7249,10 @@ class Twitch(object):
 
         game_slug = self.__slugify(game_name)
         active_campaigns_by_game = getattr(self, "active_drop_campaigns", {})
-        active_twitch_campaigns = active_campaigns_by_game.get(
-            game_slug
-        ) or active_campaigns_by_game.get(requested_slug, [])
+        active_twitch_campaigns = self.__without_quests_named_closed(
+            active_campaigns_by_game.get(game_slug)
+            or active_campaigns_by_game.get(requested_slug, [])
+        )
         fallback_catalog_campaigns = self.twitchdrops_app_campaigns.get(
             game_slug
         ) or self.twitchdrops_app_campaigns.get(requested_slug, [])
@@ -5082,10 +7279,17 @@ class Twitch(object):
         # Any channel of the category counts toward a reward campaign, with
         # the Drops tag or without: such a category is searched like one with
         # Drops turned off, yet its channels are still watched for the reward.
+        # Not when the search is for a Drop campaign of the caller's own
+        # (include_watch_rewards is False: a badge Drop, which the account's
+        # campaign list need not name): only a Drops-tagged channel earns
+        # that one, whatever else the category runs.
         watch_rewards_only = drops_enabled is True and (
             ignore_drops_tag
-            or self.__category_runs_only_watch_rewards(
-                active_twitch_campaigns, fallback_catalog_campaigns
+            or (
+                include_watch_rewards
+                and self.__category_runs_only_watch_rewards(
+                    active_twitch_campaigns, fallback_catalog_campaigns
+                )
             )
         )
         if watch_rewards_only:
@@ -5094,7 +7298,8 @@ class Twitch(object):
         # channels earn both and are searched for first; without any, the
         # others still earn the reward.
         has_watch_reward = (
-            restricted_campaigns is None
+            include_watch_rewards
+            and restricted_campaigns is None
             and self.__category_has_watch_reward(active_twitch_campaigns)
         )
         max_results = max(limit, 1)
@@ -5180,8 +7385,16 @@ class Twitch(object):
                 # leaves the allow-lists as they are, and so, as a precaution,
                 # does an empty one: it would drop every allow-listed channel
                 # on the word of a response that lists no channel at all.
+                # Only a few pages of the directory are read and Twitch
+                # re-ranks it between them, so a Drops-enabled channel can be
+                # missing from it (#494). Left out, a live pick that is earning
+                # was retired once the vetted channels filled the limit, so the
+                # current Drops pick is still looked up, unvetted: the
+                # restricted lookup keeps it only when its own channel lists a
+                # campaign for this game.
                 lookup_logins = campaign_logins
                 lookup_login_sets = campaign_login_sets
+                unvetted_pick = None
                 if (
                     open_campaigns
                     and drops_enabled is True
@@ -5197,12 +7410,28 @@ class Twitch(object):
                             level=logging.DEBUG,
                         )
                     else:
+                        drop_pick = getattr(self, "last_drop_pick_streamer", None)
+                        if drop_pick is not None and drop_pick not in drops_logins:
+                            if any(
+                                logins is not None and drop_pick in logins
+                                for logins in campaign_login_sets
+                            ):
+                                unvetted_pick = drop_pick
+                                self.__log_drop_check(
+                                    f"Looking up Drops pick '{drop_pick}' for "
+                                    f"'{game_name}' although Twitch's "
+                                    "Drops-enabled directory does not list it; "
+                                    "its own campaigns will be checked",
+                                    level=logging.DEBUG,
+                                )
                         lookup_logins = [
                             (
                                 None
                                 if logins is None
                                 else [
-                                    login for login in logins if login in drops_logins
+                                    login
+                                    for login in logins
+                                    if login in drops_logins or login == unvetted_pick
                                 ]
                             )
                             for logins in campaign_logins
@@ -5234,6 +7463,7 @@ class Twitch(object):
                         max_total=restricted_cap,
                         campaign_logins_by_campaign=lookup_logins,
                         campaign_login_sets_by_campaign=lookup_login_sets,
+                        unvetted_pick=unvetted_pick,
                     )
                 if not open_campaigns:
                     selection = with_unverified_pick(
@@ -5395,6 +7625,71 @@ class Twitch(object):
 
         total_campaigns = len(fallback_campaigns) or 1
 
+        # The channels the caller tracks from this source for this game, less
+        # the allow-listed ones, which are already placed.
+        keep_logins = [
+            login
+            for login in dict.fromkeys(
+                str(username or "").lower().strip()
+                for username in (keep_usernames or ())
+            )
+            if login and login not in usernames_seen
+        ]
+
+        # Every login in the Helix streams pages read for game_id this cycle,
+        # admitted as a candidate or not: Helix shows each one live here.
+        helix_game_logins = set()
+        # admissible_incumbents()'s answer, worked out at most once per lookup.
+        incumbents_result = {}
+
+        def admissible_incumbents():
+            """The tracked channels a RANDOM sort keeps ahead of its draw:
+            those in the Drops-enabled directory read this cycle (in a game
+            with allow-listed campaigns, only while they can still earn one of
+            its campaigns) that Helix also shows live in this game this
+            cycle. The directory alone is not enough: when its slug does not
+            resolve to this game it can list another game's channels. One
+            listed in the Helix pages discovery read is confirmed; the others
+            are looked up together (__logins_live_in_game), and when that
+            lookup fails or Twitch rejects it they are not kept, so they can
+            be retired and drawn again as before #515. A channel is never kept
+            on an earlier cycle's word: without a directory read this cycle
+            (Drops filter off, a reward-only search, no live channel, nothing
+            left to discover) nothing is kept and the draw is the same as
+            before."""
+            if "result" in incumbents_result:
+                return incumbents_result["result"]
+            if (
+                sort_key != "RANDOM"
+                or not keep_logins
+                or discovered_room <= 0
+                or drops_enabled is not True
+                or drops_enabled_logins is None
+            ):
+                incumbents_result["result"] = []
+                return []
+            listed = [
+                login
+                for login in keep_logins
+                if login in drops_enabled_logins
+                and (
+                    not campaign_login_sets
+                    or self.__campaign_eligibility(login, campaign_login_sets)[0] > 0
+                )
+            ]
+            unconfirmed = [login for login in listed if login not in helix_game_logins]
+            confirmed_live = (
+                self.__logins_live_in_game(unconfirmed, game_id, game_name)
+                if unconfirmed
+                else set()
+            )
+            incumbents_result["result"] = [
+                login
+                for login in listed
+                if login in helix_game_logins or login in confirmed_live
+            ]
+            return incumbents_result["result"]
+
         def selection_eligibility(discovered):
             # Twitch's own allow-list vouches for the allow-listed channels;
             # discovery's directory filter does not apply to them (any vetting
@@ -5412,6 +7707,13 @@ class Twitch(object):
                     )
             return eligibility
 
+        def candidate_logins(streams):
+            return [
+                username
+                for stream in streams
+                if (username := (stream.get("user_login") or "").lower().strip())
+            ]
+
         def lookup_failed(reason):
             """The exception for a lookup that failed part-way. The category
             stays unevaluated (nothing is retired for it), but the channels
@@ -5422,13 +7724,22 @@ class Twitch(object):
                 (stream.get("user_login") or "").lower().strip()
                 for stream in stream_candidates
             }
+            ordered_candidates = self.__order_stream_candidates(
+                stream_candidates, sort_key
+            )
             partial_discovered = [
                 username
-                for stream in self.__order_stream_candidates(
-                    stream_candidates, sort_key
-                )[: max(discovered_room, 0)]
+                for stream in ordered_candidates[: max(discovered_room, 0)]
                 if (username := (stream.get("user_login") or "").lower().strip())
             ]
+            # A random sort keeps what it tracks here too, so the channels
+            # added from a partial result do not crowd past the limit beside
+            # the tracked ones, which an unevaluated category keeps anyway.
+            incumbents = admissible_incumbents()
+            if incumbents:
+                partial_discovered = self.__keep_incumbents(
+                    candidate_logins(ordered_candidates), incumbents, discovered_room
+                )
             drop_pick = getattr(self, "last_drop_pick_streamer", None)
             if drops_enabled is True and drop_pick in found_logins:
                 partial_discovered = self.__keep_drop_pick(
@@ -5475,6 +7786,9 @@ class Twitch(object):
             streams = streams_response.get("data", []) or []
             if streams == []:
                 break
+            # The loop below can stop part-way through the page; a tracked
+            # channel past that point is still shown live in this game.
+            helix_game_logins.update(candidate_logins(streams))
 
             if drops_enabled is True and drops_enabled_logins is None:
                 drops_enabled_logins = drops_directory(required=True)[0]
@@ -5512,6 +7826,13 @@ class Twitch(object):
             username = (stream.get("user_login") or "").lower().strip()
             if username:
                 discovered.append(username)
+        # A RANDOM sort draws anew every refresh, so without this it retired
+        # the tracked channels still live with Drops and drew others (#515).
+        incumbents = admissible_incumbents()
+        if incumbents:
+            discovered = self.__keep_incumbents(
+                candidate_logins(stream_candidates), incumbents, discovered_room
+            )
 
         # Only a few pages of the Drops-enabled directory are read, so in a
         # busy game the pick can be missing from it. Its own positive eligibility,
@@ -5525,9 +7846,10 @@ class Twitch(object):
             and drop_pick is not None
             and drop_pick not in discovered
             and discovered_room > 0
-            # An allow-listed pick was either checked (and not selected) by
-            # the restricted lookup or left out of it as not Drops-enabled,
-            # so do not ask Helix about it again.
+            # The restricted lookup already checked an allow-listed pick, even
+            # one the Drops-enabled directory omitted (confirmed there against
+            # its own channel's campaigns), and did not select it, so do not
+            # ask Helix about it again.
             and not any(
                 logins is not None and drop_pick in logins
                 for logins in campaign_login_sets
@@ -5595,10 +7917,13 @@ class Twitch(object):
             allow_listed_note = (
                 f"{len(allow_listed)} allow-listed plus " if allow_listed else ""
             )
+            # The Drops pick can take an incumbent's place.
+            kept_count = len(set(incumbents) & set(discovered))
+            kept_note = f", {kept_count} already tracked kept" if kept_count else ""
             message = (
                 f"Selected {allow_listed_note}{len(discovered)} of {eligible_label} "
                 f"Drops-enabled live channels for '{game_name}' "
-                f"(limit: {max_results}, sort: {sort_key})"
+                f"(limit: {max_results}, sort: {sort_key}{kept_note})"
             )
         else:
             message = (
@@ -5721,6 +8046,55 @@ class Twitch(object):
             usernames = usernames[: limit - 1]
         return usernames + [drop_pick]
 
+    @staticmethod
+    def __keep_incumbents(usernames, incumbents, limit):
+        """The discovered share of the limit with the incumbents first.
+
+        A RANDOM sort's draw differs every refresh, so the channels already
+        tracked from it were retired and replaced while still live with Drops
+        (#515). The incumbents (already checked admissible, in the caller's
+        order) take the first places and the draw, usernames, fills the rest;
+        none goes past the limit. The Drops pick is applied afterwards and can
+        still take the last place (__keep_drop_pick).
+        """
+        limit = max(limit, 0)
+        kept = list(dict.fromkeys(incumbents))[:limit]
+        kept_set = set(kept)
+        fill = [username for username in usernames if username not in kept_set]
+        return kept + fill[: limit - len(kept)]
+
+    def __logins_live_in_game(self, logins, game_id, game_name):
+        """Which of logins Helix shows live in game_id, looked up in batches
+        of 100 (one request for a RANDOM sort's incumbents in practice).
+
+        Only an incumbent the Helix pages for the game did not list is looked
+        up here (see admissible_incumbents in get_live_streamers_for_category).
+        A malformed login cannot be live and would get the whole batch
+        rejected, so it is left out. A failed or rejected batch confirms none
+        of its channels and ends the lookup: those channels are then not kept,
+        as before #515, rather than kept on the directory's word alone."""
+        live = set()
+        queried = [login for login in logins if TWITCH_LOGIN_PATTERN.fullmatch(login)]
+        for login_chunk in create_chunks(queried, 100):
+            response = self.__helix_get(
+                "streams", {"user_login": login_chunk, "first": 100}
+            )
+            if self.__helix_request_failed(response) or "rejected_status" in response:
+                self.__log_category(
+                    f"Live check for channels tracked from '{game_name}' failed; "
+                    "drawing their places at random instead",
+                    extra={"emoji": ":warning:"},
+                )
+                break
+            chunk_logins = set(login_chunk)
+            for stream in response.get("data", []) or []:
+                login = (stream.get("user_login") or "").lower().strip()
+                if login in chunk_logins and str(stream.get("game_id") or "") == str(
+                    game_id
+                ):
+                    live.add(login)
+        return live
+
     def __get_live_restricted_campaign_streamers(
         self,
         campaigns,
@@ -5731,6 +8105,7 @@ class Twitch(object):
         max_total=None,
         campaign_logins_by_campaign=None,
         campaign_login_sets_by_campaign=None,
+        unvetted_pick=None,
     ):
         """Live channels from the campaigns' allow-lists, most widely eligible
         first, plus each one's (eligible campaigns, total campaigns), plus
@@ -5741,6 +8116,13 @@ class Twitch(object):
         limit. Recording the eligibility is
         left to the caller, which may merge these with channels discovered
         for campaigns open to every channel.
+
+        unvetted_pick is the Drops pick when it is looked up although the
+        Drops-enabled directory that vetted the other logins did not list it.
+        Found live in this game, it is kept only when its channel lists a
+        campaign for the game (one channel-campaign request); when that
+        request goes unanswered it is returned like a pick whose live check
+        failed.
 
         campaigns must already exclude catalog records without a channel list
         (see __campaign_channels_unknown); campaign_logins_by_campaign is
@@ -5874,6 +8256,63 @@ class Twitch(object):
                     usernames.append(drop_pick)
             return usernames
 
+        # (login, carried eligibility) of a Drops pick whose live or campaign
+        # check failed; see the docstring.
+        unverified_pick = None
+        unvetted_pick_checked = False
+
+        def confirm_unvetted_pick():
+            """Keep an unvetted pick found live in live_streams only when its
+            channel lists a campaign for this game. Runs as soon as the pick
+            is found, so a pick left out never counts toward the batching's
+            stopping conditions, and asks Twitch at most once."""
+            nonlocal unverified_pick, unvetted_pick_checked
+            if (
+                unvetted_pick is None
+                or unvetted_pick_checked
+                or unvetted_pick not in live_streams
+            ):
+                return
+            unvetted_pick_checked = True
+            # The directory did not list the pick, and an allow-list says who
+            # may earn a campaign, not whose stream has Drops enabled. Ask
+            # Twitch which campaigns the channel itself offers, as for a
+            # forced category streamer the directory omits.
+            pick_stream = live_streams.pop(unvetted_pick)
+            channel_id = str(pick_stream.get("user_id") or "")
+            channel_campaigns, _, answered = (
+                self.__get_campaigns_from_channel_id(channel_id)
+                if channel_id
+                else ([], False, False)
+            )
+            if not answered:
+                # Unknown, as after a failed live check: the caller keeps the
+                # pick for this refresh only, outside every limit.
+                carried = self.__unverified_pick_eligibility(game_slug, unvetted_pick)
+                if carried is not None:
+                    self.__log_category(
+                        f"Keeping Drops pick '{unvetted_pick}' although its "
+                        "Drops campaign check failed",
+                        extra={"emoji": ":warning:"},
+                    )
+                unverified_pick = (unvetted_pick, carried)
+            elif any(
+                # The lookup can add the stored quests for the game, which
+                # every channel in the category earns: a quest does not show
+                # that this stream has Drops enabled.
+                not is_watch_reward_campaign(campaign)
+                and self.__campaign_is_for_game(campaign, game_id, game_slug)
+                for campaign in channel_campaigns
+            ):
+                live_streams[unvetted_pick] = pick_stream
+            else:
+                self.__log_category(
+                    f"Leaving out Drops pick '{unvetted_pick}': it is live in "
+                    f"'{game_name}' but Twitch lists no '{game_name}' Drops "
+                    "campaign on that channel",
+                    extra={"emoji": ":no_entry:"},
+                )
+
         for login_chunk in create_chunks(queried_logins, 100):
             response = self.__helix_get(
                 "streams", {"user_login": login_chunk, "first": 100}
@@ -5881,7 +8320,8 @@ class Twitch(object):
             if self.__helix_request_failed(response):
                 # The category stays unevaluated (nothing is retired for it),
                 # but the live channels found so far are still added, chosen
-                # the same way as a complete lookup's.
+                # the same way as a complete lookup's (an unvetted pick among
+                # them was confirmed when its batch came back).
                 partial_usernames = select_usernames()
                 if partial_usernames:
                     self.__replace_category_campaign_eligibility(
@@ -5910,6 +8350,7 @@ class Twitch(object):
                 login = (stream.get("user_login") or "").lower().strip()
                 if login:
                     live_streams[login] = stream
+            confirm_unvetted_pick()
 
             if all(
                 len(logins.intersection(live_streams)) >= target_per_campaign
@@ -5930,7 +8371,6 @@ class Twitch(object):
 
         # The pick only needs its own lookup when the chunked search stopped
         # before reaching it; a pick it did check and not find is offline.
-        unverified_pick = None
         if (
             drop_pick in overlap_counts
             and drop_pick not in live_streams
@@ -5957,6 +8397,8 @@ class Twitch(object):
                 or str(pick_stream.get("game_id") or "") == str(game_id)
             ):
                 live_streams[drop_pick] = pick_stream
+
+        confirm_unvetted_pick()
 
         usernames = select_usernames()
         self.__log_category(
@@ -6417,18 +8859,57 @@ class Twitch(object):
         extended = eranio_streak.is_pending(streamer, now)
         if extended is not None:
             return extended
+        # The streamer state is authoritative here. A short restart that
+        # continues an already-claimed Twitch stream clears
+        # watch_streak_missing in Streamer.set_online(), while a continuation
+        # that was not claimed yet stays pending and can be watched at once.
         settings = getattr(streamer, "settings", None)
         stream = getattr(streamer, "stream", None)
-        if (
-            getattr(settings, "watch_streak", False) is not True
-            or getattr(stream, "watch_streak_missing", False) is not True
-            or getattr(stream, "minute_watched", 0) >= 11
-        ):
-            return False
+        return (
+            getattr(settings, "watch_streak", False) is True
+            and getattr(stream, "watch_streak_missing", False) is True
+        )
 
-        offline_at = getattr(streamer, "offline_at", 0)
-        timestamp = time.time() if now is None else now
-        return offline_at == 0 or ((timestamp - offline_at) // 60) > 30
+    @classmethod
+    def _watching_for_streak(cls, streamer, selected_by_streak):
+        """Is a pending watch streak why this channel holds its slot?
+
+        Only when the streak decides it: Priority.STREAK filled the slot, the
+        channel is streak_only, or its points_limit is reached and the streak
+        is what lets it be watched. Otherwise it would be watched anyway.
+        """
+        if cls._has_pending_watch_streak(streamer) is not True:
+            return False
+        return (
+            selected_by_streak is True
+            or cls._is_streak_only(streamer) is True
+            or cls._has_reached_points_limit(streamer)
+        )
+
+    @staticmethod
+    def _is_streak_only(streamer):
+        settings = getattr(streamer, "settings", None)
+        return getattr(settings, "streak_only", False) not in (None, False)
+
+    @staticmethod
+    def _streak_only_watch_window(streamer):
+        # streak_only accepts a Boolean (STREAK_ONLY_WATCH_MINUTES per
+        # broadcast) or an integer minute count; the dashboard writes the
+        # Boolean, config.py can set a custom window.
+        streak_only = getattr(getattr(streamer, "settings", None), "streak_only", False)
+        return streak_only if type(streak_only) is int else STREAK_ONLY_WATCH_MINUTES
+
+    def _streak_worth_watching(self, streamer):
+        # A streamer's pending streak is worth a slot for anyone, but a
+        # streak-only channel only needs the first minutes of a broadcast to
+        # advance a multi-broadcast streak: stop camping the whole stream
+        # until Twitch finally pays out on the last broadcast.
+        if not self._has_pending_watch_streak(streamer):
+            return False
+        if self._is_streak_only(streamer) is not True:
+            return True
+        minutes = getattr(getattr(streamer, "stream", None), "minute_watched", 0) or 0
+        return minutes < self._streak_only_watch_window(streamer)
 
     @staticmethod
     def _has_reached_points_limit(streamer):
@@ -6610,6 +9091,23 @@ class Twitch(object):
                 extra={"emoji": ":white_check_mark:"},
             )
 
+    class _MinuteWatchedLoopState:
+        """State one minute-watcher cycle hands to the next:
+        ``spade_url_warned`` (streamers already warned about a missing spade
+        URL, so the warning is not repeated every cycle) and
+        ``source_priority`` (each cycle normalizes the source order starting
+        from the previous cycle's normalized list, not the caller's)."""
+
+        __slots__ = ("spade_url_warned", "source_priority")
+
+        def __init__(self, source_priority=None):
+            # Streamers already warned about a missing spade URL, so the warning
+            # is logged once per outage instead of on every watch cycle.
+            self.spade_url_warned = set()
+            self.source_priority = source_priority
+
+    _MinuteWatchedSelection = MinuteWatchedSelection
+
     def send_minute_watched_events(
         self,
         streamers,
@@ -6620,1115 +9118,507 @@ class Twitch(object):
         drop_progress_stall_minutes=10,
         drop_pick_stickiness_minutes=0,
         watch_status_interval_minutes=15,
+        watch_streak_max_minutes=WATCH_STREAK_MAX_MINUTES_DEFAULT,
     ):
-        from TwitchChannelPointsMiner.eranio import drops as eranio_drops
-        from TwitchChannelPointsMiner.eranio import points as eranio_points
-        from TwitchChannelPointsMiner.eranio import streak as eranio_streak
+        """Run the minute watcher until the miner stops.
 
-        # Streamers already warned about a missing spade URL, so the warning
-        # is logged once per outage instead of on every watch cycle.
-        spade_url_warned = set()
+        This loop owns the timing: the stop check, the exception guard and
+        the per-cycle 20 s floor sleep in ``finally``.
+        ``_send_minute_watched_cycle`` does one iteration.
+        """
+        state = self._MinuteWatchedLoopState(source_priority)
         while self.running:
             iteration_started_at = time.time()
             try:
-                now = time.time()
-                # Snapshot the shared streamers list once per iteration - it can be
-                # reassigned in-place (self.streamers[:] = ...) from other threads
-                # (config reload / category reconciliation), and indexing into a
-                # list that shrinks mid-iteration raises IndexError.
-                streamers_snapshot = list(streamers)
-                drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
-                    streamers_snapshot,
-                    now,
-                    max(float(drop_progress_stall_minutes), 0) * 60,
-                )
-                # Refresh eligibility for every online streamer before filtering
-                # streamers_index below - a category streamer excluded here for a
-                # stale/negative __drops_condition result would otherwise never be
-                # passed to check_streamer_online again (that used to only run for
-                # streamers already in streamers_index), leaving a flaky negative
-                # cached until the next full category refresh (minutes later).
-                # Category streams use a tighter 2-minute gate matching the
-                # underlying Stream.update_required() granularity, so a false
-                # negative self-heals quickly instead of waiting up to 10 minutes.
-                for i in range(0, len(streamers_snapshot)):
-                    if streamers_snapshot[i].is_online is not True:
-                        continue
-                    stale_after_seconds = (
-                        120 if is_drop_discovered(streamers_snapshot[i]) else 600
-                    )
-                    if (
-                        streamers_snapshot[i].stream.update_elapsed()
-                        >= stale_after_seconds
-                    ):
-                        # The last stream/eligibility update is older than the
-                        # staleness window for this streamer's source - refresh it
-                        # now instead of watching it drift further out of date.
-                        self.check_streamer_online(streamers_snapshot[i])
-
-                try:
-                    self.__refresh_channel_bans(streamers_snapshot, now)
-                except Exception as e:
-                    # Never let the ban check stop the watcher; channels keep
-                    # their last known state.
-                    logger.debug(f"Channel ban check failed: {e}")
-
-                streamers_index = [
-                    i
-                    for i in range(0, len(streamers_snapshot))
-                    if streamers_snapshot[i].is_online is True
-                    and not self.__channel_ban_active(streamers_snapshot[i], now)
-                    and eranio_drops.allows_watch(streamers_snapshot[i])
-                    and (
-                        eranio_points.has_points(streamers_snapshot[i])
-                        or self.__drops_condition(streamers_snapshot[i]) is True
-                    )
-                    and (
-                        not is_drop_discovered(streamers_snapshot[i])
-                        or self.__drops_condition(streamers_snapshot[i]) is True
-                        # A transient per-channel eligibility failure must not
-                        # exclude the previous drop pick before the rescue
-                        # check below (Priority.DROPS) ever gets to see it -
-                        # without this, __previous_pick_still_farming's
-                        # streamer was already filtered out here and the
-                        # rescue path could never run.
-                        or self.__previous_pick_still_farming(streamers_snapshot[i])
-                        is True
-                    )
-                    and (
-                        streamers_snapshot[i].online_at == 0
-                        or (now - streamers_snapshot[i].online_at) > 30
-                    )
-                    and (
-                        self._has_reached_points_limit(streamers_snapshot[i]) is False
-                        or self._has_pending_watch_streak(streamers_snapshot[i], now)
-                    )
-                    and (
-                        (
-                            self.__slugify(
-                                streamers_snapshot[i].stream.game_name() or ""
-                            ),
-                            streamers_snapshot[i].username,
-                        )
-                        not in drop_progress_cooldowns
-                    )
-                ]
-
-                """
-                Twitch has a limit - you can't watch more than 2 channels at one time.
-                Take the configured number of streamers from the final list in priority order.
-                """
-                # Twitch counts watch time on up to two streams, but Drops progress
-                # applies to only one. The category safety net below reserves at
-                # most one selection for a discovered Drops stream.
-                max_watch_amount = streams_watched
-                streamers_watching = set()
-
-                default_source_priority = [
-                    StreamerSource.STREAMERS,
-                    StreamerSource.FOLLOWERS,
-                    StreamerSource.CATEGORIES,
-                    StreamerSource.BADGES,
-                    StreamerSource.WILDCARD_CATEGORIES,
-                ]
-                normalized_source_priority = []
-                for source in source_priority or default_source_priority:
-                    if (
-                        isinstance(source, StreamerSource)
-                        and source not in normalized_source_priority
-                    ):
-                        normalized_source_priority.append(source)
-                for source in default_source_priority:
-                    if source not in normalized_source_priority:
-                        normalized_source_priority.append(source)
-                source_priority = normalized_source_priority
-
-                def streamer_source(index):
-                    return discovery_source(streamers_snapshot[index], source_priority)
-
-                def remaining_watch_amount():
-                    return max_watch_amount - len(streamers_watching)
-
-                category_deadlines = getattr(self, "category_campaign_deadlines", {})
-
-                def category_expiration(index):
-                    game_slug = self.__slugify(
-                        streamers_snapshot[index].stream.game_name() or ""
-                    )
-                    return category_deadlines.get(game_slug, datetime.max)
-
-                category_order = eranio_drops.pick_key(
-                    streamers_snapshot, category_expiration
-                )
-
-                indexes_by_source = {
-                    source: [
-                        index
-                        for index in streamers_index
-                        if streamer_source(index) == source
-                    ]
-                    for source in source_priority
-                }
-                # Category-discovered streams don't get a slot each in priority
-                # order like the other sources do (only one is ever watched at
-                # a time, below) - order them so whichever campaign is closest
-                # to expiring is always the one considered/selected first.
-                indexes_by_source[StreamerSource.CATEGORIES].sort(key=category_order)
-                # Wildcard-discovered streams get the same soonest-expiring-first
-                # ordering as preferred categories, but as an independent tier --
-                # see the safety net below, which caps each tier at one watch
-                # slot per cycle separately so neither can crowd out the other.
-                indexes_by_source[StreamerSource.WILDCARD_CATEGORIES].sort(
-                    key=category_order
-                )
-
-                # Stickiness: a bare expiration sort hands the tier's watch
-                # slot to whichever campaign happens to be closest to expiring
-                # this cycle, so the watched campaign churns every time
-                # deadlines re-rank by a minute or the discovered channel set
-                # changes. When the previously picked streamer is still
-                # eligible and the best alternative is not more than the
-                # stickiness margin closer to expiring, move the previous pick
-                # to the front of the tier so it keeps the slot (0 disables
-                # the behavior).
-                stickiness_margin = timedelta(
-                    minutes=max(float(drop_pick_stickiness_minutes), 0)
-                )
-                previous_drop_pick = getattr(self, "last_drop_pick_streamer", None)
-
-                def _sticky_order(indexes):
-                    # Returns (indexes, sticky_held): sticky_held is True when
-                    # the previous pick was moved to the front by the margin
-                    # rule, so the final pick log can attribute the choice to
-                    # stickiness instead of plain expiration order. Works on a
-                    # copy: the caller's tier list must stay untouched.
-                    indexes = list(indexes)
-                    if (
-                        not indexes
-                        or stickiness_margin <= timedelta(0)
-                        or previous_drop_pick is None
-                    ):
-                        return indexes, False
-                    previous_index = next(
-                        (
-                            index
-                            for index in indexes
-                            if streamers_snapshot[index].username == previous_drop_pick
-                        ),
-                        None,
-                    )
-                    if previous_index is None:
-                        return indexes, False
-                    best_index = min(indexes, key=category_expiration)
-                    if best_index == previous_index:
-                        return indexes, False
-                    best_deadline = category_expiration(best_index)
-                    previous_deadline = category_expiration(previous_index)
-                    if (
-                        best_deadline < previous_deadline
-                        and (previous_deadline - best_deadline) > stickiness_margin
-                    ):
-                        # The alternative expires sooner by more than the
-                        # margin - let the expiration sort win.
-                        return indexes, False
-                    # The previous pick is at least as urgent (this also
-                    # covers both deadlines being unknown) - keep it.
-                    indexes.remove(previous_index)
-                    indexes.insert(0, previous_index)
-                    return indexes, True
-
-                def _stickiness_hold_reason(previous_index, best_index):
-                    return (
-                        "held by stickiness (margin "
-                        f"{stickiness_margin.total_seconds() / 60:.0f}m): "
-                        f"{streamers_snapshot[previous_index].username} kept "
-                        f"({_deadline_label(category_expiration(previous_index))} "
-                        "vs "
-                        f"{_deadline_label(category_expiration(best_index))} for "
-                        f"{streamers_snapshot[best_index].username})"
-                    )
-
-                def _deadline_label(deadline):
-                    if deadline == datetime.max:
-                        return "no known deadline"
-                    minutes = max((deadline - utc_now()).total_seconds() / 60, 0)
-                    return f"{minutes:.0f}m left"
-
-                (
-                    indexes_by_source[StreamerSource.CATEGORIES],
-                    category_sticky_held,
-                ) = _sticky_order(indexes_by_source[StreamerSource.CATEGORIES])
-                (
-                    indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
-                    wildcard_sticky_held,
-                ) = _sticky_order(indexes_by_source[StreamerSource.WILDCARD_CATEGORIES])
-
-                def _hold_reason(index, deadline, challenger_deadline):
-                    # Why the previously picked streamer must keep the slot:
-                    # its game still has an in-progress drop that can finish
-                    # before the campaign deadline. Returns None when there is
-                    # no such drop (or it can no longer complete in time).
-                    stream = getattr(streamers_snapshot[index], "stream", None)
-                    if stream is None:
-                        return None
-                    needs = self.__in_progress_drop_needs(
-                        self.__slugify(stream.game_name() or ""),
-                        streamers_snapshot[index].username,
-                    )
-                    if needs is None:
-                        return None
-                    needs_minutes, drop_name = needs
-                    if deadline == datetime.max:
-                        if challenger_deadline != datetime.max:
-                            # A real, known deadline on the challenger should
-                            # not lose to a hold with nothing to actually
-                            # measure feasibility against.
-                            return None
-                        return (
-                            f"holding in-progress drop '{drop_name}' "
-                            f"(needs {needs_minutes:.0f}m, no campaign deadline)"
-                        )
-                    minutes_to_deadline = max(
-                        (deadline - utc_now()).total_seconds() / 60, 0
-                    )
-                    if needs_minutes > minutes_to_deadline:
-                        return None
-                    return (
-                        f"holding in-progress drop '{drop_name}' "
-                        f"(needs {needs_minutes:.0f}m, campaign deadline in "
-                        f"{minutes_to_deadline:.0f}m)"
-                    )
-
-                def _prefer_sticky(candidates, best_index):
-                    # Same margin rule as _sticky_order, applied to the final
-                    # per-tier choice once the watch slots are allocated.
-                    if (
-                        not candidates
-                        or best_index is None
-                        or stickiness_margin <= timedelta(0)
-                    ):
-                        return best_index, None
-                    previous_index = next(
-                        (
-                            index
-                            for index in candidates
-                            if streamers_snapshot[index].username == previous_drop_pick
-                        ),
-                        None,
-                    )
-                    if previous_index is None or previous_index == best_index:
-                        return best_index, None
-                    best_deadline = category_expiration(best_index)
-                    previous_deadline = category_expiration(previous_index)
-                    if best_deadline >= previous_deadline:
-                        # The previous pick is at least as urgent (this also
-                        # covers both deadlines being unknown) - keep it.
-                        return previous_index, None
-                    if (previous_deadline - best_deadline) > stickiness_margin:
-                        # Normally the more urgent campaign wins - but a drop
-                        # that is still being farmed and can finish before its
-                        # deadline is worth more than switching to another
-                        # campaign and restarting its progress from zero.
-                        hold_reason = _hold_reason(
-                            previous_index, previous_deadline, best_deadline
-                        )
-                        if hold_reason is not None:
-                            return previous_index, hold_reason
-                        return best_index, None
-                    # The previous pick stays within the stickiness margin, so
-                    # it keeps the slot over the more urgent challenger - say
-                    # so, instead of falling back to the soonest-expiring text.
-                    return (
-                        previous_index,
-                        _stickiness_hold_reason(previous_index, best_index),
-                    )
-
-                for prior in priority:
-                    if remaining_watch_amount() <= 0:
-                        break
-
-                    for source in source_priority:
-                        if remaining_watch_amount() <= 0:
-                            break
-
-                        available_source_indexes = [
-                            index
-                            for index in indexes_by_source[source]
-                            if index not in streamers_watching
-                        ]
-
-                        if prior == Priority.ORDER:
-                            streamers_watching.update(
-                                available_source_indexes[: remaining_watch_amount()]
-                            )
-
-                        elif prior == Priority.FAVORITE:
-                            favorite_indexes = [
-                                index
-                                for index in available_source_indexes
-                                if streamers_snapshot[index].settings.favorite
-                            ]
-                            streamers_watching.update(
-                                favorite_indexes[: remaining_watch_amount()]
-                            )
-
-                        elif prior in [
-                            Priority.POINTS_ASCENDING,
-                            Priority.POINTS_DESCENDING,
-                        ]:
-                            items = [
-                                {
-                                    "points": streamers_snapshot[index].channel_points,
-                                    "index": index,
-                                }
-                                for index in available_source_indexes
-                            ]
-                            items = sorted(
-                                items,
-                                key=lambda x: x["points"],
-                                reverse=(prior == Priority.POINTS_DESCENDING),
-                            )
-                            streamers_watching.update(
-                                [item["index"] for item in items][
-                                    : remaining_watch_amount()
-                                ]
-                            )
-
-                        elif prior == Priority.STREAK:
-                            for index in available_source_indexes:
-                                if self._has_pending_watch_streak(
-                                    streamers_snapshot[index], now
-                                ):
-                                    streamers_watching.add(index)
-                                    if remaining_watch_amount() <= 0:
-                                        break
-
-                        elif prior == Priority.DROPS:
-                            for index in available_source_indexes:
-                                streamer = streamers_snapshot[index]
-                                if (
-                                    self.__drops_condition(streamer) is True
-                                    or self.__previous_pick_still_farming(streamer)
-                                    is True
-                                ):
-                                    streamers_watching.add(index)
-                                    if remaining_watch_amount() <= 0:
-                                        break
-
-                        elif prior == Priority.SUBSCRIBED:
-                            streamers_with_multiplier = [
-                                index
-                                for index in available_source_indexes
-                                if streamers_snapshot[
-                                    index
-                                ].viewer_has_points_multiplier()
-                            ]
-                            streamers_with_multiplier = sorted(
-                                streamers_with_multiplier,
-                                key=lambda x: streamers_snapshot[
-                                    x
-                                ].total_points_multiplier(),
-                                reverse=True,
-                            )
-                            streamers_watching.update(
-                                streamers_with_multiplier[: remaining_watch_amount()]
-                            )
-
-                source_rank = {
-                    source: rank for rank, source in enumerate(source_priority)
-                }
-                streamers_watching = sorted(
-                    streamers_watching,
-                    key=lambda index: (
-                        source_rank[streamer_source(index)],
-                        streamers_index.index(index),
-                    ),
-                )[:max_watch_amount]
-
-                # Tier membership (not the from_category/from_wildcard_category
-                # attributes alone) decides who can win the shared discovered
-                # slot below and who the later trim loop evicts - a
-                # BADGES-source streamer can also carry from_category=True, so
-                # an attribute-only check here let a badge stream win the slot
-                # and then evade the trim loop (which already used tier
-                # membership), silently dropping a genuine category/wildcard
-                # candidate for the whole cycle.
-                preferred_tier = set(indexes_by_source[StreamerSource.CATEGORIES])
-                wildcard_tier = set(
-                    indexes_by_source[StreamerSource.WILDCARD_CATEGORIES]
-                )
-
-                # Safety net: never watch more than one discovered ("not
-                # explicitly chosen by the user") Drops stream per cycle in
-                # total, across the preferred-category and wildcard-category
-                # tiers combined. Twitch only accrues Drops progress on one of
-                # the (up to two) watched streams regardless of source, so
-                # letting each tier keep its own slot would waste a slot that
-                # could otherwise go to an explicit/follower stream. When
-                # candidates exist in both tiers this cycle, the shared slot
-                # goes to whichever tier the user ranks higher in
-                # source_priority (see kept_discovered_index below) - only
-                # when just one tier has a candidate does that one get it
-                # unconditionally.
-
-                # Final choice per tier: min() by expiration, but keep the
-                # previously picked streamer while it is still within the
-                # stickiness margin (the tier ordering above already fronted
-                # it for slot allocation).
-                category_candidates = [
-                    index for index in streamers_watching if index in preferred_tier
-                ]
-                best_category_index = (
-                    min(category_candidates, key=category_order)
-                    if category_candidates
-                    else None
-                )
-                best_category_index, category_hold_reason = _prefer_sticky(
-                    category_candidates, best_category_index
-                )
-                if (
-                    category_hold_reason is None
-                    and category_sticky_held
-                    and best_category_index is not None
-                    and previous_drop_pick is not None
-                    and streamers_snapshot[best_category_index].username
-                    == previous_drop_pick
-                ):
-                    # The tier ordering fronted the previous pick (within the
-                    # stickiness margin) and it won the slot over the more
-                    # urgent tier minimum - attribute the choice correctly.
-                    tier_min_index = min(
-                        indexes_by_source[StreamerSource.CATEGORIES],
-                        key=category_expiration,
-                    )
-                    if best_category_index != tier_min_index:
-                        category_hold_reason = _stickiness_hold_reason(
-                            best_category_index, tier_min_index
-                        )
-                wildcard_category_candidates = [
-                    index for index in streamers_watching if index in wildcard_tier
-                ]
-                best_wildcard_category_index = (
-                    min(wildcard_category_candidates, key=category_order)
-                    if wildcard_category_candidates
-                    else None
-                )
-                best_wildcard_category_index, wildcard_hold_reason = _prefer_sticky(
-                    wildcard_category_candidates, best_wildcard_category_index
-                )
-                if (
-                    wildcard_hold_reason is None
-                    and wildcard_sticky_held
-                    and best_wildcard_category_index is not None
-                    and previous_drop_pick is not None
-                    and streamers_snapshot[best_wildcard_category_index].username
-                    == previous_drop_pick
-                ):
-                    tier_min_index = min(
-                        indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
-                        key=category_expiration,
-                    )
-                    if best_wildcard_category_index != tier_min_index:
-                        wildcard_hold_reason = _stickiness_hold_reason(
-                            best_wildcard_category_index, tier_min_index
-                        )
-                # The shared slot goes to whichever tier the user ranks higher
-                # in streamer_source_priority (CATEGORIES before
-                # WILDCARD_CATEGORIES by default) - not a hardcoded
-                # preference for categories, so a user who has deliberately
-                # reordered wildcard categories ahead of preferred ones gets
-                # that honored here too.
-                if best_category_index is None:
-                    kept_discovered_index = best_wildcard_category_index
-                elif best_wildcard_category_index is None:
-                    kept_discovered_index = best_category_index
-                elif (
-                    source_rank[StreamerSource.WILDCARD_CATEGORIES]
-                    < source_rank[StreamerSource.CATEGORIES]
-                ):
-                    kept_discovered_index = best_wildcard_category_index
-                else:
-                    kept_discovered_index = best_category_index
-
-                # Badge campaigns are time-based Drops campaigns too, and
-                # Twitch credits Drops progress to only one watched channel at
-                # a time - watching a badge stream next to the discovered
-                # category/wildcard Drops stream splits progress so neither
-                # campaign reliably advances. Keep whichever the user ranks
-                # higher in source_priority; the freed slot is backfilled with
-                # a non-discovered points stream below.
-                badge_tier = set(indexes_by_source[StreamerSource.BADGES])
-                kept_badge_index = next(
-                    (index for index in streamers_watching if index in badge_tier),
-                    None,
-                )
-                if kept_badge_index is not None and kept_discovered_index is not None:
-                    if (
-                        source_rank[StreamerSource.BADGES]
-                        < source_rank[streamer_source(kept_discovered_index)]
-                    ):
-                        kept_discovered_index = None
-                    else:
-                        kept_badge_index = None
-
-                # Category and badge discovery keep this channel in their
-                # results while it is live in its game, so a refresh cannot
-                # take the slot away from it (see __keep_drop_pick).
-                kept_pick_index = (
-                    kept_discovered_index
-                    if kept_discovered_index is not None
-                    else kept_badge_index
-                )
-                self.last_drop_pick_streamer = (
-                    streamers_snapshot[kept_pick_index].username
-                    if kept_pick_index is not None
-                    else None
-                )
-
-                # Only discovered category/wildcard tier members are trimmed
-                # here - membership in the tier lists (preferred_tier /
-                # wildcard_tier, defined above), not the from_category flag
-                # alone, since a BADGES-source streamer can also carry
-                # from_category=True.
-                # Badge-campaign streamers are capped at one watched stream
-                # (kept_badge_index, chosen above against the discovered Drops
-                # pick): badge discovery keeps adding a fresh live channel for
-                # the same campaign each refresh, so without a cap two channels
-                # for one badge campaign could fill both watch slots.
-                filtered_streamers_watching = []
-                for index in streamers_watching:
-                    if (
-                        index in preferred_tier or index in wildcard_tier
-                    ) and index != kept_discovered_index:
-                        continue
-                    if index in badge_tier and index != kept_badge_index:
-                        continue
-                    filtered_streamers_watching.append(index)
-
-                # Twitch credits Drops progress to only one watched channel at
-                # a time, whatever the source - a configured or followed
-                # streamer playing a Drops game competes with the discovered
-                # Drops pick just like a badge stream does. Keep the single
-                # Drops stream the user ranks highest in source_priority and
-                # evict the rest; their slots are backfilled with points-only
-                # streams below.
-                discovered_tiers = preferred_tier | wildcard_tier | badge_tier
-
-                # The helpers below are memoized per cycle: the same indexes
-                # are asked about repeatedly while the slots are settled.
-                @functools.lru_cache(maxsize=None)
-                def _is_drop_stream(index):
-                    return (
-                        index in discovered_tiers
-                        or self.__drops_condition(streamers_snapshot[index]) is True
-                        or eranio_drops.quest_stream(streamers_snapshot[index])
-                    )
-
-                override_streamer_drops = (
-                    getattr(self, "category_drops_override_streamers", False) is True
-                )
-                configured_category_slugs = (
-                    getattr(self, "configured_category_slugs", None) or set()
-                )
-
-                def _streamer_drops_demoted(index):
-                    # category_drops_override_streamers: a configured or
-                    # followed streamer's Drops for a game outside the
-                    # configured category list rank below every discovered
-                    # Drops source.
-                    return (
-                        override_streamer_drops
-                        and streamer_source(index)
-                        in (StreamerSource.STREAMERS, StreamerSource.FOLLOWERS)
-                        and self.__slugify(
-                            streamers_snapshot[index].stream.game_name() or ""
-                        )
-                        not in configured_category_slugs
-                    )
-
-                def _drop_rank(index):
-                    rank = source_rank[streamer_source(index)]
-                    if _streamer_drops_demoted(index):
-                        rank += len(source_rank)
-                    return eranio_drops.drop_rank(streamers_snapshot[index], rank)
-
-                def _watchable_campaigns(index):
-                    return [
-                        campaign
-                        for campaign in getattr(
-                            streamers_snapshot[index].stream, "campaigns", None
-                        )
-                        or []
-                        if campaign.has_watchable_drops()
-                    ]
-
-                def _earned_parts(campaign):
-                    # What watching a stream earns of a campaign, to compare
-                    # between streams. A Drop campaign is earned whole. A
-                    # reward campaign's stream holds only the groups its
-                    # category counts toward, so two streams of one campaign
-                    # can earn different rewards: each group is a part.
-                    if getattr(campaign, "reward_categories", None) and campaign.drops:
-                        return [(campaign.id, drop.id) for drop in campaign.drops]
-                    return [campaign.id]
-
-                @functools.lru_cache(maxsize=None)
-                def _drop_campaign_key(index):
-                    # The campaign IDs a stream would earn, or None when that
-                    # is unknown or any campaign is limited to listed
-                    # channels (sharing the game is not enough: per-channel
-                    # campaigns of one game are still separate campaigns).
-                    campaigns = _watchable_campaigns(index)
-                    if not campaigns or any(
-                        getattr(campaign, "channels", None) for campaign in campaigns
-                    ):
-                        return None
-                    return frozenset(
-                        part
-                        for campaign in campaigns
-                        for part in _earned_parts(campaign)
-                    )
-
-                drop_cover_revoked = getattr(self, "drop_cover_revoked", None) or set()
-                # The stall check is a covering stream's safety net: it needs
-                # stall detection on and the game's progress in the
-                # inventory, or an uncredited stream would hold the slot
-                # unnoticed.
-                cover_games = (
-                    set(getattr(self, "drop_inventory_progress", None) or {})
-                    if float(drop_progress_stall_minutes) > 0
-                    else set()
-                )
-
-                @functools.lru_cache(maxsize=None)
-                def _channel_earned_campaign_ids(index):
-                    # The campaigns a stream provably earns: ones Twitch's
-                    # channel query advertised for this broadcast (game-level
-                    # fallback IDs do not prove Drops are enabled on it).
-                    # Empty once Twitch failed to credit the stream while it
-                    # stood in for a discovered pick, or while the stall
-                    # check could not watch it.
-                    streamer = streamers_snapshot[index]
-                    game_slug = self.__slugify(streamer.stream.game_name() or "")
-                    if (
-                        game_slug not in cover_games
-                        or (
-                            game_slug,
-                            streamer.username,
-                            getattr(streamer.stream, "broadcast_id", None),
-                        )
-                        in drop_cover_revoked
-                    ):
-                        return frozenset()
-                    advertised = set(
-                        getattr(streamer.stream, "channel_campaign_ids", None) or []
-                    )
-                    return frozenset(
-                        part
-                        for campaign in _watchable_campaigns(index)
-                        if campaign.id in advertised
-                        for part in _earned_parts(campaign)
-                    )
-
-                def _covers_discovered(index, discovered_index):
-                    # A discovered (category/wildcard/badge) stream is only
-                    # watched to earn its campaigns. When a configured or
-                    # followed stream - which also earns the points the user
-                    # wants - provably earns every one of them, watching the
-                    # discovered stream as well adds nothing. A discovered key
-                    # is never None here, so it holds no channel-restricted
-                    # campaign. Cheapest checks first: this runs for every
-                    # online streamer while a discovered pick holds the slot,
-                    # and _is_drop_stream prunes badge campaigns as a side
-                    # effect.
-                    if (
-                        index in discovered_tiers
-                        or discovered_index not in discovered_tiers
-                    ):
-                        return False
-                    discovered_key = _drop_campaign_key(discovered_index)
-                    if discovered_key is None or _streamer_drops_demoted(index):
-                        return False
-                    if not _channel_earned_campaign_ids(index) >= discovered_key:
-                        return False
-                    return _is_drop_stream(index)
-
-                streak_priority = Priority.STREAK in priority
-
-                def _may_share_drop_slot(index, kept_index):
-                    # Two streams earning exactly the same unrestricted
-                    # campaigns cannot split progress, and a pending watch
-                    # streak (when the user prioritizes streaks) is only a
-                    # few minutes of overlap - both may stay watched.
-                    if streak_priority and index not in discovered_tiers:
-                        if self._has_pending_watch_streak(
-                            streamers_snapshot[index], now
-                        ):
-                            return True
-                    kept_key = _drop_campaign_key(kept_index)
-                    return kept_key is not None and kept_key == _drop_campaign_key(
-                        index
-                    )
-
-                drop_streams = [
-                    index
-                    for index in filtered_streamers_watching
-                    if _is_drop_stream(index)
-                ]
-                kept_drop_index = (
-                    min(drop_streams, key=_drop_rank) if drop_streams else None
-                )
-                # Hand a discovered Drops pick's slot to a configured or
-                # followed stream that covers it, whichever ranks higher and
-                # even when that stream missed the initial capped selection:
-                # it takes the discovered pick's place, so no other watched
-                # stream is displaced.
-                if kept_drop_index in discovered_tiers:
-                    watching = set(filtered_streamers_watching)
-                    # In streamers_index order, so min() breaks ties by it.
-                    covering = [
-                        index
-                        for index in streamers_index
-                        if _covers_discovered(index, kept_drop_index)
-                    ]
-                    if covering:
-                        replaced_discovered_index = kept_drop_index
-                        kept_drop_index = min(
-                            covering,
-                            key=lambda index: (
-                                index not in watching,
-                                _drop_rank(index),
-                            ),
-                        )
-                        if kept_drop_index not in watching:
-                            filtered_streamers_watching[
-                                filtered_streamers_watching.index(
-                                    replaced_discovered_index
-                                )
-                            ] = kept_drop_index
-                            drop_streams.append(kept_drop_index)
-                # Every discovered Drops stream the kept stream covers,
-                # including a pick it just replaced.
-                redundant = [
-                    index
-                    for index in drop_streams
-                    if _covers_discovered(kept_drop_index, index)
-                ]
-                conflicting = [
-                    index
-                    for index in drop_streams
-                    if index != kept_drop_index
-                    and index not in redundant
-                    and not _may_share_drop_slot(index, kept_drop_index)
-                ]
-                evicted = set(redundant) | set(conflicting)
-                filtered_streamers_watching = [
-                    index
-                    for index in filtered_streamers_watching
-                    if index not in evicted
-                ]
-                # A redundant pick stays the remembered pick, so stickiness
-                # and discovery keep the same verified channel for when the
-                # covering stream stops covering it.
-                if kept_pick_index in conflicting:
-                    self.last_drop_pick_streamer = None
-                covering_username = (
-                    streamers_snapshot[kept_drop_index].username if redundant else None
-                )
-                self.drop_slot_covering_streamer = covering_username
-
-                def _describe(indexes):
-                    return ", ".join(
-                        f"{streamers_snapshot[index].username} "
-                        f"({streamer_source(index).name.lower()})"
-                        for index in indexes
-                    )
-
-                drop_conflict_parts = []
-                if redundant:
-                    drop_conflict_parts.append(
-                        f"{_describe([kept_drop_index])} already earns the same "
-                        "Drops campaign(s) as the discovered Drops pick: "
-                        f"skipping {_describe(redundant)}"
-                    )
-                if conflicting:
-                    drop_conflict_parts.append(
-                        "Drops progress only counts on one channel at a time: "
-                        f"keeping {_describe([kept_drop_index])}, "
-                        f"skipping {_describe(conflicting)}"
-                    )
-                # Discovery can offer a different channel for the same game
-                # on each refresh; the redundant channels it offers are left
-                # out of the key so the same decision is logged only once.
-                drop_conflict_key = (
-                    (
-                        bool(redundant),
-                        streamers_snapshot[kept_drop_index].username,
-                        tuple(
-                            streamers_snapshot[index].username for index in conflicting
-                        ),
-                    )
-                    if drop_conflict_parts
-                    else None
-                )
-                if drop_conflict_key != getattr(self, "last_drop_conflict_key", None):
-                    self.last_drop_conflict_key = drop_conflict_key
-                    if drop_conflict_parts:
-                        logger.info(
-                            "; ".join(drop_conflict_parts),
-                            extra={"emoji": ":dart:"},
-                        )
-
-                # Use any freed slot for a points-only stream - never another
-                # discovered stream, and never a second Drops stream unless it
-                # may share the Drops slot with the kept one.
-                for index in streamers_index:
-                    if len(filtered_streamers_watching) >= max_watch_amount:
-                        break
-                    if index in filtered_streamers_watching:
-                        continue
-                    if index in discovered_tiers:
-                        continue
-                    if _is_drop_stream(index):
-                        if kept_drop_index is None:
-                            kept_drop_index = index
-                        elif not _may_share_drop_slot(index, kept_drop_index):
-                            continue
-                    filtered_streamers_watching.append(index)
-                streamers_watching = eranio_streak.apply(
-                    self,
-                    streamers_snapshot,
-                    eranio_drops.reserve(
-                        self,
-                        streamers_snapshot,
-                        filtered_streamers_watching,
-                        streamers_index,
-                        streams_watched,
-                        _is_drop_stream,
-                        now,
-                    ),
-                    streamers_index,
+                self._send_minute_watched_cycle(
+                    streamers,
                     priority,
-                    streams_watched,
-                    _is_drop_stream,
-                    now,
+                    state,
+                    chunk_size=chunk_size,
+                    streams_watched=streams_watched,
+                    drop_progress_stall_minutes=drop_progress_stall_minutes,
+                    drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
+                    watch_status_interval_minutes=watch_status_interval_minutes,
+                    watch_streak_max_minutes=watch_streak_max_minutes,
                 )
-
-                # Log the category/wildcard picks only now that every slot
-                # decision is final - a badge or higher-ranked Drops stream can
-                # evict the discovered pick after it was chosen, and reporting
-                # it as watched would be wrong (and would suppress the "no
-                # watch slot free" message on later cycles).
-                final_watched = set(streamers_watching)
-                self.__log_category_drop_pick(
-                    streamers_snapshot,
-                    (
-                        best_category_index
-                        if best_category_index in final_watched
-                        else None
-                    ),
-                    indexes_by_source[StreamerSource.CATEGORIES],
-                    category_expiration,
-                    reason=category_hold_reason,
-                    slotted_candidates=category_candidates,
-                    covered_by=(
-                        covering_username if best_category_index in redundant else None
-                    ),
-                )
-                self.__log_category_drop_pick(
-                    streamers_snapshot,
-                    (
-                        best_wildcard_category_index
-                        if best_wildcard_category_index in final_watched
-                        else None
-                    ),
-                    indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
-                    category_expiration,
-                    label="wildcard category",
-                    state_attr="last_wildcard_category_drop_selection",
-                    reason=wildcard_hold_reason,
-                    slotted_candidates=wildcard_category_candidates,
-                    covered_by=(
-                        covering_username
-                        if best_wildcard_category_index in redundant
-                        else None
-                    ),
-                )
-
-                watched_indexes = set(streamers_watching)
-                for index, streamer in enumerate(streamers_snapshot):
-                    streamer.is_watching = index in watched_indexes
-
-                self._forget_idle_stream_segment_watchers()
-
-                self.__save_now_watching_analytics(
-                    streamers_snapshot, streamers_watching, streamer_source
-                )
-
-                self.__log_watched_streamers(
-                    streamers_snapshot,
-                    streamers_watching,
-                    streamer_source,
-                    is_drop_stream=_is_drop_stream,
-                    interval_minutes=watch_status_interval_minutes,
-                )
-
-                # Segment requests are what earn Drop progress now, so start
-                # every watched stream's (background) poll before the
-                # minute-watched requests: an unexpected error there aborts
-                # the rest of this cycle and must not skip them.
-                for index in streamers_watching:
-                    self._poll_stream_segments(
-                        streamers_snapshot[index], _is_drop_stream(index)
-                    )
-
-                for index in streamers_watching:
-                    # next_iteration = time.time() + 60 / len(streamers_watching)
-                    next_iteration = time.time() + 20 / len(streamers_watching)
-
-                    try:
-                        streamer = streamers_snapshot[index]
-                        if streamer.stream.spade_url is None:
-                            # Posting to a None URL raises MissingSchema, which
-                            # would abort this loop for every later streamer.
-                            # check_streamer_online() retries the extraction.
-                            message = f"Skipping minute watched for {streamer}: spade URL not loaded yet"
-                            if streamer.username in spade_url_warned:
-                                logger.debug(message)
-                            else:
-                                spade_url_warned.add(streamer.username)
-                                logger.warning(message)
-                            self.__chuncked_sleep(
-                                next_iteration - time.time(), chunk_size=chunk_size
-                            )
-                            continue
-                        spade_url_warned.discard(streamer.username)
-                        for attempt in range(2):
-                            try:
-                                response = HttpSession.post(
-                                    streamer.stream.spade_url,
-                                    data=streamer.stream.encode_payload(),
-                                    headers={"User-Agent": self.user_agent},
-                                    # timeout=60,
-                                    timeout=20,
-                                )
-                                break
-                            except requests.exceptions.ConnectionError as e:
-                                if attempt == 0:
-                                    logger.warning(
-                                        f"Connection error sending minute watched for {streamer}, retrying once: {e}"
-                                    )
-                                    continue
-                                raise
-                        logger.debug(
-                            f"Send minute watched request for {streamer} - Status code: {response.status_code}"
-                        )
-                        if response.status_code == 204:
-                            streamer.stream.update_minute_watched()
-
-                            """
-                            Remember, you can only earn progress towards a time-based Drop on one participating channel at a time.  [ ! ! ! ]
-                            You can also check your progress towards Drops within a campaign anytime by viewing the Drops Inventory.
-                            For time-based Drops, if you are unable to claim the Drop in time, you will be able to claim it from the inventory page until the Drops campaign ends.
-                            """
-
-                            for campaign in streamer.stream.campaigns:
-                                for drop in campaign.drops:
-                                    if (
-                                        drop.has_preconditions_met is not False
-                                        and drop.is_claimed is False
-                                        and drop.current_minutes_watched > 0
-                                    ):
-                                        last_saved_minutes = self.__save_watched_drop_progress_if_new(
-                                            drop,
-                                            functools.partial(
-                                                self.__save_drop_progress_analytics,
-                                                drop,
-                                                campaign=campaign,
-                                                streamer_username=streamer.username,
-                                                # A reward campaign's drop has
-                                                # one category it is reported
-                                                # under, which need not be the
-                                                # one being watched.
-                                                category_name_override=(
-                                                    getattr(
-                                                        campaign,
-                                                        "reward_drop_report_categories",
-                                                        None,
-                                                    )
-                                                    or {}
-                                                ).get(drop.id),
-                                            ),
-                                        )
-                                        if last_saved_minutes is not None:
-                                            if (
-                                                last_saved_minutes
-                                                < drop.minutes_required
-                                                and drop.current_minutes_watched
-                                                >= drop.minutes_required
-                                            ):
-                                                self.__claim_completed_drop_promptly(
-                                                    drop,
-                                                    campaign,
-                                                )
-
-                                    # We could add .has_preconditions_met condition inside is_printable
-                                    if (
-                                        drop.has_preconditions_met is not False
-                                        and drop.is_printable is True
-                                    ):
-                                        drop_messages = [
-                                            f"{streamer} is streaming {streamer.stream}",
-                                            f"Campaign: {campaign}",
-                                            f"Drop: {drop}",
-                                            f"{drop.progress_bar()}",
-                                        ]
-                                        for single_line in drop_messages:
-                                            logger.info(
-                                                single_line,
-                                                extra={
-                                                    "event": Events.DROP_STATUS,
-                                                    **SKIP_NOTIFICATIONS,
-                                                },
-                                            )
-
-                                        # One summary for notifiers instead of
-                                        # a notification per console line.
-                                        logger.info(
-                                            "\n".join(drop_messages),
-                                            extra={
-                                                "event": Events.DROP_STATUS,
-                                                "notification_only": True,
-                                            },
-                                        )
-
-                    except requests.exceptions.ConnectionError as e:
-                        logger.error(f"Error while trying to send minute watched: {e}")
-                        self.__check_connection_handler(chunk_size)
-                    except requests.exceptions.Timeout as e:
-                        logger.error(f"Error while trying to send minute watched: {e}")
-
-                    self.__chuncked_sleep(
-                        next_iteration - time.time(), chunk_size=chunk_size
-                    )
-
-                if streamers_watching == []:
-                    # self.__chuncked_sleep(60, chunk_size=chunk_size)
-                    self.__chuncked_sleep(20, chunk_size=chunk_size)
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
             finally:
-                # Early failures use ``continue`` and skip the per-stream sleep.
-                # Keep the watcher from hammering Twitch when an upstream request
-                # or persisted query fails.
+                # Early failures raise out of the cycle before its per-stream
+                # sleeps. Keep the watcher from hammering Twitch when an
+                # remote request or persisted query fails.
                 self.__chuncked_sleep(
                     20 - (time.time() - iteration_started_at),
                     chunk_size=chunk_size,
                 )
 
+    def _send_minute_watched_cycle(
+        self,
+        streamers,
+        priority,
+        state,
+        *,
+        chunk_size,
+        streams_watched,
+        drop_progress_stall_minutes,
+        drop_pick_stickiness_minutes,
+        watch_status_interval_minutes,
+        watch_streak_max_minutes,
+    ):
+        """Run one polling iteration of the minute watcher: the selection
+        step (``_select_minute_watched_streamers``: streamer selection and
+        Drops arbitration), then the posting step
+        (``_post_minute_watched``: watch-state updates, segment polls and
+        the minute-watched posts with their per-stream sleeps, plus the
+        idle 20 s sleep when nothing is watched).
+
+        Exceptions from either step propagate to the caller's loop, which
+        logs them and applies the cycle sleep. ``state`` (a
+        ``_MinuteWatchedLoopState``) carries ``spade_url_warned`` and the
+        normalized ``source_priority`` to the next cycle.
+        """
+        selection = self._select_minute_watched_streamers(
+            streamers,
+            priority,
+            state,
+            streams_watched=streams_watched,
+            drop_progress_stall_minutes=drop_progress_stall_minutes,
+            drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
+            watch_streak_max_minutes=watch_streak_max_minutes,
+        )
+        self._post_minute_watched(
+            selection,
+            state,
+            chunk_size=chunk_size,
+            watch_status_interval_minutes=watch_status_interval_minutes,
+        )
+
+    def __report_drop_conflict(self, drop_conflict_key, drop_conflict_parts):
+        """Log the minute watcher's Drops conflict (``drop_conflict_parts``)
+        once per decision: only when ``drop_conflict_key`` differs from the
+        last one, which is stored in ``last_drop_conflict_key``. A ``None``
+        key (no conflict) resets it without logging."""
+        if drop_conflict_key != getattr(self, "last_drop_conflict_key", None):
+            self.last_drop_conflict_key = drop_conflict_key
+            if drop_conflict_parts:
+                logger.info(
+                    "; ".join(drop_conflict_parts),
+                    extra={"emoji": ":dart:"},
+                )
+
+    def _select_minute_watched_streamers(
+        self,
+        streamers,
+        priority,
+        state,
+        *,
+        streams_watched,
+        drop_progress_stall_minutes,
+        drop_pick_stickiness_minutes,
+        watch_streak_max_minutes,
+    ):
+        """Choose the channels one minute-watcher cycle watches and return
+        them as a ``MinuteWatchedSelection`` for ``_post_minute_watched``.
+        It neither posts nor sleeps.
+
+        These steps stay here because they are Twitch requests or Twitch
+        state updates that come before any slot decision, in this order:
+
+        - ``_reconcile_due_watch_streaks`` clears confirmed pending streaks
+          before the slots are chosen;
+        - the Drops stall check (``__drop_progress_streamer_cooldowns``)
+          updates ``drop_watch_health`` and ``drop_cover_revoked`` and may
+          log, reading the previous cycle's ``is_watching``. Its result
+          feeds the eligibility filter;
+        - ``check_streamer_online`` (Twitch requests) refreshes stale
+          streamers before they are filtered;
+        - ``__refresh_channel_bans`` (Twitch requests) updates ban state.
+
+        The decisions themselves (the eligibility filter, the priority and
+        source order, Drops stickiness, the one-Drops-slot arbitration and
+        storing the normalized source order in ``state.source_priority``)
+        moved to ``MinuteWatchedSelector.select``. It calls back into this
+        instance through ``MinuteWatchedSelectionHooks`` at the same points
+        as before, so the order of side effects is unchanged:
+        ``__drops_condition`` (which may prune badge campaigns and ask for a
+        stream refresh), the Drops pick state (``last_drop_pick_streamer``,
+        ``drop_slot_covering_streamer``), ``__report_drop_conflict``
+        (``last_drop_conflict_key`` and the Drops conflict log) and the
+        category and wildcard category pick logs
+        (``__log_category_drop_pick``).
+        """
+        now = time.time()
+        # Snapshot the shared streamers list once per iteration - it can be
+        # reassigned in-place (self.streamers[:] = ...) from other threads
+        # (config reload / category reconciliation), and indexing into a
+        # list that shrinks mid-iteration raises IndexError.
+        streamers_snapshot = list(streamers)
+        # A pending streak can be confirmed mid-broadcast without a
+        # WATCH_STREAK event; clear it before choosing this cycle's
+        # slots so it stops bypassing points_limit and priority order.
+        self._reconcile_due_watch_streaks(
+            streamers_snapshot, now, max_minutes=watch_streak_max_minutes
+        )
+        drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
+            streamers_snapshot,
+            now,
+            max(float(drop_progress_stall_minutes), 0) * 60,
+        )
+        # Refresh eligibility for every online streamer before filtering
+        # streamers_index below - a category streamer excluded here for a
+        # stale/negative __drops_condition result would otherwise never be
+        # passed to check_streamer_online again (that used to only run for
+        # streamers already in streamers_index), leaving a flaky negative
+        # cached until the next full category refresh (minutes later).
+        # Category streams use a tighter 2-minute gate matching the
+        # underlying Stream.update_required() granularity, so a false
+        # negative self-heals quickly instead of waiting up to 10 minutes.
+        for i in range(0, len(streamers_snapshot)):
+            if streamers_snapshot[i].is_online is not True:
+                continue
+            stale_after_seconds = (
+                120 if is_drop_discovered(streamers_snapshot[i]) else 600
+            )
+            refresh_requested = getattr(
+                streamers_snapshot[i].stream, "refresh_requested", None
+            )
+            if (callable(refresh_requested) and refresh_requested() is True) or (
+                streamers_snapshot[i].stream.update_elapsed() >= stale_after_seconds
+            ):
+                # The last stream/eligibility update is older than the
+                # staleness window for this streamer's source - refresh it
+                # now instead of watching it drift further out of date.
+                self.check_streamer_online(streamers_snapshot[i])
+
+        try:
+            self.__refresh_channel_bans(streamers_snapshot, now)
+        except Exception as e:
+            # Never let the ban check stop the watcher; channels keep
+            # their last known state.
+            logger.debug(f"Channel ban check failed: {e}")
+
+        hooks = MinuteWatchedSelectionHooks(
+            drop_state=self,
+            slugify=self.__slugify,
+            channel_ban_active=self.__channel_ban_active,
+            drops_condition=self.__drops_condition,
+            previous_pick_still_farming=self.__previous_pick_still_farming,
+            has_reached_points_limit=self._has_reached_points_limit,
+            is_streak_only=self._is_streak_only,
+            streak_worth_watching=self._streak_worth_watching,
+            has_pending_watch_streak=self._has_pending_watch_streak,
+            in_progress_drop_needs=self.__in_progress_drop_needs,
+            log_category_drop_pick=self.__log_category_drop_pick,
+            report_drop_conflict=self.__report_drop_conflict,
+        )
+        return MinuteWatchedSelector(hooks).select(
+            streamers_snapshot,
+            priority,
+            state,
+            now=now,
+            drop_progress_cooldowns=drop_progress_cooldowns,
+            streams_watched=streams_watched,
+            drop_progress_stall_minutes=drop_progress_stall_minutes,
+            drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
+        )
+
+    def _post_minute_watched(
+        self, selection, state, *, chunk_size, watch_status_interval_minutes
+    ):
+        """Watch the channels ``selection`` (a ``_MinuteWatchedSelection``)
+        chose: update each streamer's watch state (``is_watching``, the
+        stream's watch-slot hold or pause), forget idle segment watchers,
+        record the History selection and the now-watching analytics, log
+        the watched streamers, start the segment polls, then post minute
+        watched for each chosen stream with its History attempt, Drops
+        progress, prompt claim and DROP_STATUS logs and its share of the
+        cycle's sleep. When nothing is chosen, it sleeps the idle 20 s.
+
+        ``state.spade_url_warned`` carries the missing-spade-URL warnings
+        to the next cycle. The selection's side effects stay in
+        ``_select_minute_watched_streamers`` (see its docstring).
+        """
+        streamers_snapshot = selection.streamers_snapshot
+        streamers_watching = selection.streamers_watching
+        streamer_source = selection.streamer_source
+        streak_selected_indexes = selection.streak_selected_indexes
+        _is_drop_stream = selection.is_drop_stream
+
+        watched_indexes = set(streamers_watching)
+        for index, streamer in enumerate(streamers_snapshot):
+            streamer.is_watching = index in watched_indexes
+            if streamer.is_watching is True:
+                hold = getattr(
+                    getattr(streamer, "stream", None),
+                    "hold_watch_slot",
+                    None,
+                )
+                if callable(hold):
+                    hold()
+            else:
+                # Time out of a watch slot is not watch time: the next
+                # post after the channel gets a slot back starts
+                # counting again instead of adding the whole gap.
+                pause = getattr(
+                    getattr(streamer, "stream", None),
+                    "pause_minute_watched",
+                    None,
+                )
+                if callable(pause):
+                    pause()
+
+        self._forget_idle_stream_segment_watchers()
+
+        history_journal.JOURNAL.watch_selection(
+            {
+                streamers_snapshot[index].username: (
+                    streamers_snapshot[index],
+                    self._watch_reason(
+                        streamers_snapshot[index],
+                        index,
+                        streamer_source,
+                        streak_selected_indexes,
+                    ),
+                )
+                for index in streamers_watching
+            }
+        )
+
+        self.__save_now_watching_analytics(
+            streamers_snapshot,
+            streamers_watching,
+            streamer_source,
+            streak_selected_indexes=streak_selected_indexes,
+        )
+
+        self.__log_watched_streamers(
+            streamers_snapshot,
+            streamers_watching,
+            streamer_source,
+            is_drop_stream=_is_drop_stream,
+            interval_minutes=watch_status_interval_minutes,
+            streak_selected_indexes=streak_selected_indexes,
+        )
+
+        # Segment requests are what earn Drop progress now, so start
+        # every watched stream's (background) poll before the
+        # minute-watched requests: an unexpected error there aborts
+        # the rest of this cycle and must not skip them.
+        for index in streamers_watching:
+            self._poll_stream_segments(
+                streamers_snapshot[index], _is_drop_stream(index)
+            )
+
+        for index in streamers_watching:
+            # next_iteration = time.time() + 60 / len(streamers_watching)
+            next_iteration = time.time() + 20 / len(streamers_watching)
+
+            # History credits watch time only for an accepted
+            # request; every other outcome, including a skip or an
+            # exception, only moves its accounting boundary.
+            history_attempt = None
+            try:
+                streamer = streamers_snapshot[index]
+                # Under the lifecycle lock, where a stream update
+                # changes both: the broadcast and the token agree.
+                with history_journal.lifecycle_lock(streamer.username):
+                    history_attempt = (
+                        streamer,
+                        getattr(streamer.stream, "broadcast_id", None),
+                        history_journal.JOURNAL.watch_token(streamer),
+                    )
+                if streamer.stream.spade_url is None:
+                    # Posting to a None URL raises MissingSchema, which
+                    # would abort this loop for every later streamer.
+                    # check_streamer_online() retries the extraction.
+                    message = f"Skipping minute watched for {streamer}: spade URL not loaded yet"
+                    if streamer.username in state.spade_url_warned:
+                        logger.debug(message)
+                    else:
+                        state.spade_url_warned.add(streamer.username)
+                        logger.warning(message)
+                    # The skip is this slot's attempt: move History's
+                    # boundary now, not after the sleep.
+                    history_journal.JOURNAL.watch_attempt(
+                        history_attempt[0],
+                        False,
+                        broadcast_id=history_attempt[1],
+                        token=history_attempt[2],
+                    )
+                    history_attempt = None
+                    self.__chuncked_sleep(
+                        next_iteration - time.time(), chunk_size=chunk_size
+                    )
+                    continue
+                state.spade_url_warned.discard(streamer.username)
+                # The broadcast this post's watch time belongs to,
+                # in case the state is reset for the next one before
+                # Twitch answers.
+                posted_for = getattr(streamer.stream, "watch_streak_broadcast_id", None)
+                for attempt in range(2):
+                    # One snapshot per request: its body and the
+                    # broadcast History credits come from the same
+                    # payload, even if a refresh replaces it.
+                    # Under the lifecycle lock, where a stream update
+                    # replaces the payload and moves History to the
+                    # new broadcast: the body and token agree.
+                    with history_journal.lifecycle_lock(streamer.username):
+                        data, sent_for = _minute_watched_request(streamer.stream)
+                        history_attempt = (
+                            streamer,
+                            sent_for,
+                            history_journal.JOURNAL.watch_token(streamer),
+                        )
+                    try:
+                        response = HttpSession.post(
+                            streamer.stream.spade_url,
+                            data=data,
+                            headers={"User-Agent": self.user_agent},
+                            # timeout=60,
+                            timeout=20,
+                        )
+                        break
+                    except requests.exceptions.ConnectionError as e:
+                        if attempt == 0:
+                            logger.warning(
+                                f"Connection error sending minute watched for {streamer}, retrying once: {e}"
+                            )
+                            # The time until this failure is not
+                            # watch time, whatever the retry gets.
+                            history_journal.JOURNAL.watch_attempt(
+                                streamer,
+                                False,
+                                broadcast_id=history_attempt[1],
+                                token=history_attempt[2],
+                            )
+                            continue
+                        raise
+                logger.debug(
+                    f"Send minute watched request for {streamer} - "
+                    f"Status code: {response.status_code}"
+                )
+                if response.status_code == 204:
+                    history_journal.JOURNAL.watch_attempt(
+                        streamer,
+                        True,
+                        broadcast_id=history_attempt[1],
+                        token=history_attempt[2],
+                    )
+                    history_attempt = None
+                    streamer.stream.update_minute_watched(broadcast_id=posted_for)
+
+                    """
+                    Remember, you can only earn progress towards a time-based Drop on one participating channel at a time.  [ ! ! ! ]
+                    You can also check your progress towards Drops within a campaign anytime by viewing the Drops Inventory.
+                    For time-based Drops, if you are unable to claim the Drop in time, you will be able to claim it from the inventory page until the Drops campaign ends.
+                    """
+
+                    for campaign in streamer.stream.campaigns:
+                        for drop in campaign.drops:
+                            if (
+                                drop.has_preconditions_met is not False
+                                and drop.is_claimed is False
+                                and drop.current_minutes_watched > 0
+                            ):
+                                last_saved_minutes = self.__save_watched_drop_progress_if_new(
+                                    drop,
+                                    functools.partial(
+                                        self.__save_drop_progress_analytics,
+                                        drop,
+                                        campaign=campaign,
+                                        streamer_username=streamer.username,
+                                        # A reward campaign's drop has
+                                        # one category it is reported
+                                        # under, which need not be the
+                                        # one being watched.
+                                        category_name_override=(
+                                            getattr(
+                                                campaign,
+                                                "reward_drop_report_categories",
+                                                None,
+                                            )
+                                            or {}
+                                        ).get(drop.id),
+                                    ),
+                                )
+                                if last_saved_minutes is not None:
+                                    if (
+                                        last_saved_minutes < drop.minutes_required
+                                        and drop.current_minutes_watched
+                                        >= drop.minutes_required
+                                    ):
+                                        self.__claim_completed_drop_promptly(
+                                            drop,
+                                            campaign,
+                                        )
+
+                            # We could add .has_preconditions_met condition inside is_printable
+                            if (
+                                drop.has_preconditions_met is not False
+                                and drop.is_printable is True
+                            ):
+                                drop_messages = [
+                                    f"{streamer} is streaming {streamer.stream}",
+                                    f"Campaign: {campaign}",
+                                    f"Drop: {drop}",
+                                    f"{drop.progress_bar()}",
+                                ]
+                                for single_line in drop_messages:
+                                    logger.info(
+                                        single_line,
+                                        extra={
+                                            "event": Events.DROP_STATUS,
+                                            **SKIP_NOTIFICATIONS,
+                                        },
+                                    )
+
+                                # One summary for notifiers instead of
+                                # a notification per console line.
+                                logger.info(
+                                    "\n".join(drop_messages),
+                                    extra={
+                                        "event": Events.DROP_STATUS,
+                                        "notification_only": True,
+                                    },
+                                )
+
+            except requests.exceptions.ConnectionError as e:
+                logger.error(f"Error while trying to send minute watched: {e}")
+                # The failure is the attempt: move History's boundary
+                # now, not after waiting for the connection.
+                if history_attempt is not None:
+                    history_journal.JOURNAL.watch_attempt(
+                        history_attempt[0],
+                        False,
+                        broadcast_id=history_attempt[1],
+                        token=history_attempt[2],
+                    )
+                    history_attempt = None
+                self.__check_connection_handler(chunk_size)
+            except requests.exceptions.Timeout as e:
+                logger.error(f"Error while trying to send minute watched: {e}")
+            finally:
+                if history_attempt is not None:
+                    history_journal.JOURNAL.watch_attempt(
+                        history_attempt[0],
+                        False,
+                        broadcast_id=history_attempt[1],
+                        token=history_attempt[2],
+                    )
+
+            self.__chuncked_sleep(next_iteration - time.time(), chunk_size=chunk_size)
+
+        if streamers_watching == []:
+            # self.__chuncked_sleep(60, chunk_size=chunk_size)
+            self.__chuncked_sleep(20, chunk_size=chunk_size)
+
     # === CHANNEL POINTS / PREDICTION === #
     # Load the amount of current points for a channel, check if a bonus is available
-    def load_channel_points_context(self, streamer):
+    def load_channel_points_context(self, streamer, claim=True):
+        """Load the channel's points (and its community goals). With
+        `claim`, also claim a bonus waiting there and contribute to its
+        goals; without, the channel may not be mined (a config reload that
+        builds it before it is tracked)."""
         try:
             semaphore = getattr(self, "channel_points_semaphore", None)
             if semaphore is None:
@@ -7777,6 +9667,9 @@ class Twitch(object):
                 goal.id: CommunityGoal.from_gql(goal) for goal in goals
             }
 
+        if not claim:
+            return
+
         available_claim = community_points.available_claim
         if available_claim is not None:
             self.claim_bonus(streamer, available_claim.id)
@@ -7823,27 +9716,60 @@ class Twitch(object):
                         },
                     )
 
-                    try:
-                        response = self.gql.make_prediction(
-                            event.event_id, decision["id"], decision["amount"]
-                        )
-                    except RetryError as error:
-                        logger.error(
-                            f"Failed to place bet: {error}",
-                            extra={
-                                "emoji": ":four_leaf_clover:",
-                                "event": Events.BET_FAILED,
-                            },
-                        )
-                    else:
-                        if response.error is not None:
+                    # The amount actually sent, for History's spend record.
+                    amount = decision["amount"]
+                    # Registered while it runs, so stopping the miner waits
+                    # for its spend record (see Journal.spend_in_progress).
+                    with history_journal.JOURNAL.spend_in_progress() as admitted:
+                        if not admitted:
+                            logger.info(
+                                f"Not placing the bet for {event}: the miner is stopping",
+                                extra={
+                                    "emoji": ":four_leaf_clover:",
+                                    "event": Events.BET_GENERAL,
+                                },
+                            )
+                            return
+                        # Before the request: Twitch's report of this bet,
+                        # even its result, can arrive before its answer.
+                        before = event.begin_miner_bet()
+                        try:
+                            response = self.gql.make_prediction(
+                                event.event_id, decision["id"], amount
+                            )
+                        except RetryError as error:
+                            # Twitch may have placed it all the same.
+                            event.miner_bet_indeterminate()
                             logger.error(
-                                f"Failed to place bet, error: {response.error.code}",
+                                f"Failed to place bet: {error}",
                                 extra={
                                     "emoji": ":four_leaf_clover:",
                                     "event": Events.BET_FAILED,
                                 },
                             )
+                        else:
+                            if response.error is not None:
+                                logger.error(
+                                    f"Failed to place bet, error: {response.error.code}",
+                                    extra={
+                                        "emoji": ":four_leaf_clover:",
+                                        "event": Events.BET_FAILED,
+                                    },
+                                )
+                            else:
+                                event.miner_bet_accepted(before, amount)
+                                # Only the miner's own accepted bet: a bet placed
+                                # by hand also confirms the event, and the
+                                # decision is calculated before filters skip it.
+                                history_journal.JOURNAL.record_spend(
+                                    event.streamer,
+                                    "prediction",
+                                    amount,
+                                    f"prediction:{event.event_id}",
+                                    title=getattr(event, "title", None),
+                                )
+                        finally:
+                            event.miner_bet_settled()
                 else:
                     logger.info(
                         f"Bet won't be placed as the amount {_millify(decision['amount'])} is less than the minimum required 10",
@@ -7888,10 +9814,16 @@ class Twitch(object):
 
     # === CAMPAIGNS / DROPS / INVENTORY === #
     def log_open_drop_campaigns(self):
+        dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
         dashboard_campaigns, dashboard_response = self.__get_drops_dashboard(
             return_raw=True
         )
+        raw_query_order = next(_WATCH_REWARD_REQUEST_ORDER)
         raw_query_campaigns, raw_query_debug = self.__get_reward_campaigns_raw_query()
+        # Account-wide listings like the evaluation's: what they say of a
+        # quest Twitch closed counts as theirs does.
+        self.__note_listing_word(dashboard_order, dashboard_campaigns)
+        self.__note_listing_word(raw_query_order, raw_query_campaigns)
         campaigns_by_id = {}
         for campaign in dashboard_campaigns + raw_query_campaigns:
             if not isinstance(campaign, dict):
@@ -7995,6 +9927,41 @@ class Twitch(object):
                 if campaign_id in campaign_ids
             ]
         streamer.stream.channel_campaign_ids = channel_campaign_ids
+        prior_ids = list(getattr(streamer.stream, "campaigns_ids", None) or [])
+        prior_game_slug = getattr(streamer.stream, "campaigns_ids_game_slug", None)
+        game_name = streamer.stream.game_name()
+        game_slug = self.__slugify(game_name) if game_name else ""
+        # Recorded for the next check, which reads the IDs as this game's.
+        streamer.stream.campaigns_ids_game_slug = game_slug
+        if (
+            not channel_query_answered
+            and game_slug
+            and prior_game_slug == game_slug
+            and any(
+                self.__quest_named_closed(campaign_id)
+                and self.__quest_counts_in(campaign_id, game_slug)
+                for campaign_id in prior_ids
+            )
+        ):
+            # Nor does it undo what is known of a channel whose IDs held a
+            # quest of its current category that a listing has named as
+            # closed since: its IDs are kept, so the watch check still sees
+            # whether the channel has anything else (see
+            # __category_drops_condition). Left to the fallback, an empty
+            # list would leave the channel's last count, which included the
+            # quest, in charge, and a list of only the quest would drop the
+            # channel's other campaigns. Only IDs a check resolved for the
+            # game the channel plays now are kept, as what was resolved for
+            # a game it has left says nothing of this one whether or not the
+            # campaign's game is known, and of those none known to be
+            # another game's.
+            game_slugs = getattr(self, "campaign_game_slugs", None) or {}
+            campaign_ids = list(campaign_ids) + [
+                campaign_id
+                for campaign_id in prior_ids
+                if campaign_id not in campaign_ids
+                and game_slugs.get(campaign_id) in (None, game_slug)
+            ]
         return campaign_ids
 
     def __resolve_campaign_ids_from_streamer(self, streamer):
@@ -8166,8 +10133,8 @@ class Twitch(object):
                     )
                     self.advertised_drop_campaigns[campaign_id] = normalized_campaign
 
-        authoritative_campaigns = getattr(self, "active_drop_campaigns", {}).get(
-            game_slug, []
+        authoritative_campaigns = self.__without_quests_named_closed(
+            getattr(self, "active_drop_campaigns", {}).get(game_slug, [])
         )
         # The gist listing one for all channels does vouch for it. Twitch's
         # channel query (for this client) can omit such a campaign on every
@@ -8241,6 +10208,7 @@ class Twitch(object):
             # already passed the account-wide evaluation, which stored them
             # in active_drop_campaigns, so only completion is checked here.
             gist_open_extra_ids = sorted(gist_open_ids - set(advertised_ids))
+            self.__extend_finished_drops(advertised_campaigns)
             if is_drop_discovered(streamer):
                 completed_drop_ids = self.__finished_drop_ids()
                 (
@@ -8503,6 +10471,7 @@ class Twitch(object):
                 is not None
             }
             if full_campaigns:
+                self.__extend_finished_drops(full_campaigns.values())
                 finished_drop_ids = self.__finished_drop_ids()
                 (
                     awarded_benefit_ids,
@@ -8682,6 +10651,20 @@ class Twitch(object):
             extra={"emoji": ":warning:"},
         )
 
+    @staticmethod
+    def __accepts_before_send(query) -> bool:
+        # Whether a channel query takes the before_send hook: test stubs and
+        # older callers don't, and are called as before.
+        try:
+            parameters = inspect.signature(query).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.name == "before_send"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+
     def __get_campaigns_from_channel_id(
         self, channel_id: str
     ) -> Tuple[List[dict], bool, bool]:
@@ -8696,6 +10679,17 @@ class Twitch(object):
         query_answered is True whenever Twitch answered the channel query,
         including a null campaign list, and False only when the request or
         its parsing failed.
+
+        Only DropChannelCampaignsProgress says which drops the account has
+        finished (FINISHED_GROUP_KEY, see __remember_finished_reward_groups).
+        The fallback listing carries no per-account status (its campaigns
+        list timeBasedDrops without "self" or rewardGroups), so nothing is
+        recorded from it, and what the progress query recorded stays as it
+        was: a claimed drop stays finished, and one waiting for a game
+        account link lapses once no progress listing confirmed it for
+        __reward_group_link_wait_seconds. Until the progress query answers
+        again, such a drop then reads as watchable, as it did before
+        progress listings were read.
         """
         # getattr keeps gql stubs that only implement get_available_drops working.
         progress_query = getattr(self.gql, "get_channel_drop_campaigns_progress", None)
@@ -8707,16 +10701,39 @@ class Twitch(object):
             )
         elif callable(progress_query):
             try:
-                requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
-                response = progress_query(str(channel_id))
+                # Stamped again right before every send, retries included:
+                # the answer comes from the last one, and a retry can answer
+                # after a listing that started later (issue #362). The
+                # stamp taken here stands for queries without the hook.
+                stamp = [(time.time(), next(_WATCH_REWARD_REQUEST_ORDER))]
+
+                def before_send():
+                    stamp[0] = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
+
+                if self.__accepts_before_send(progress_query):
+                    response = progress_query(str(channel_id), before_send=before_send)
+                else:
+                    response = progress_query(str(channel_id))
+                requested = stamp[0]
                 if response.campaigns_available:
-                    return (
-                        self.__store_listed_watch_rewards(
-                            response.campaigns, requested
-                        ),
-                        True,
-                        True,
+                    self.__remember_finished_reward_groups(
+                        response.campaigns, requested
                     )
+                    self.__remember_claimed_listed_campaigns(
+                        response.campaigns, requested
+                    )
+                    # Stored all the same: what it says of progress and
+                    # claims still holds.
+                    campaigns = self.__without_quests_named_closed(
+                        self.__store_listed_watch_rewards(response.campaigns, requested)
+                    )
+                    # The conversion noted its quests' tracks.
+                    self.__refresh_track_selections()
+                    return campaigns, True, True
+                # A null list is an answer too: the tracks earlier listings
+                # noted are read when due all the same, or a channel that
+                # keeps answering so would hold every read back.
+                self.__refresh_track_selections()
             except RetryError as error:
                 if is_persisted_query_not_found(error):
                     self.__retire_channel_progress_query()
@@ -8757,9 +10774,470 @@ class Twitch(object):
             )
             return [], False, False
 
+    def __refresh_track_selections(self):
+        """Read which lane the account selected on each quest track the
+        conversions have named, when a read is due (see
+        TrackSelections.begin_read): every track in one request, and one
+        read at a time. Called after a listing (one that answered, a null
+        list included) or a reward-group lookup is converted, and on every
+        pass of the campaign sync (see __follow_quest_lanes), it raises no
+        Exception, so a failed read can't break either; a BaseException
+        (KeyboardInterrupt, SystemExit) propagates once the read is
+        released (see TrackSelections.end_read).
+
+        What it reads takes effect from the next conversion (channel
+        listings come every few seconds); the listing isn't asked for
+        again. Drops stored before are judged by it at once wherever the
+        miner decides what to watch for (see
+        RewardCampaign.lane_drop_selected), and a change on a track a stored
+        quest has a drop on has the categories refreshed (see
+        __wake_for_lane_changes). A failed read keeps every lane last
+        known, and a track never read stays unknown, so its choice lanes
+        stay left out; the next read waits out a backoff (see TrackSelections.fail_read). Only
+        reads: the miner never changes the account's selection."""
+        selections = getattr(self, "reward_track_selections", None)
+        if selections is None:
+            return
+        tracks = selections.begin_read()
+        if not tracks:
+            return
+        try:
+            try:
+                lanes = self.gql.get_reward_track_selections(tracks)
+                # Taking the answer can fail too (an answer that is no
+                # mapping): a failed read like any other.
+                changes = selections.finish_read(tracks, lanes)
+            except Exception as error:
+                failures, delay = selections.fail_read()
+                message = (
+                    f"Unable to read the lanes selected on {len(tracks)} reward "
+                    f"track{'' if len(tracks) == 1 else 's'}: {error}; trying "
+                    f"again in {delay}s"
+                )
+                logger.debug(message)
+                if failures == 1:
+                    # Once per run of failures; the lanes last known stand.
+                    logger.warning(message, extra={"emoji": ":warning:"})
+                return
+        finally:
+            # A read cut short otherwise (KeyboardInterrupt, SystemExit) is
+            # released before that propagates, with no backoff: it was no
+            # answer from Twitch, and left out, it would hold every later
+            # read back for good. After finish_read or fail_read, nothing.
+            selections.end_read(tracks)
+        self.__wake_for_lane_changes(
+            {change[0] for change in changes},
+            {change[0] for change in changes if change[3] is not None},
+        )
+        if changes:
+            self.__wake_waiting_lane_lookups()
+        for track, known, before, lane in changes:
+            if lane is not None:
+                logger.info(
+                    f"Reward track {track}: following the lane selected on "
+                    f"the account ({lane})",
+                    extra={"emoji": ":mag:"},
+                )
+            elif known:
+                logger.info(
+                    f"Reward track {track}: no lane is selected on the "
+                    "account any more",
+                    extra={"emoji": ":mag:"},
+                )
+            else:
+                # A track with one lane usually has no selection: the lane
+                # wait log says when a choice waits for one.
+                logger.debug(f"Reward track {track}: no lane selected")
+
+    def __open_stored_quests(self) -> list:
+        """The stored quest records still running that no listing has named
+        as closed. Records are replaced whole, never changed in place, so
+        they are read without the lock."""
+        return [
+            stored
+            for campaign_id, stored in list(self.__watch_reward_campaigns().items())
+            if self.__is_open_drop_campaign(stored) is True
+            and not self.__quest_named_closed(campaign_id)
+        ]
+
+    def __wake_for_lane_changes(self, tracks, picked=()):
+        """Have the categories refreshed now when the lane selected on one
+        of tracks changed and a stored quest that still runs names that
+        track (see __stored_quest_lane_tracks), whether or not it has a
+        drop on it: one picked again is watchable from now on, and one
+        un-picked or switched is not.
+
+        Without this nothing would look at the category again before the
+        ordinary refresh, hours off: once nothing was left to watch for in
+        it, the miner left it, and no channel of it is checked. The
+        evaluation the refresh makes judges the stored drops by the lanes
+        read (see __active_incomplete_drop_deadline).
+
+        A quest naming one of picked, the tracks now read with a lane
+        selected, also has its reward-group lookup and its progress read
+        ordered (see __order_lane_reads): its record, read before, may hold
+        neither the lane's groups nor the categories they count in."""
+        if not tracks:
+            return
+        with _watch_reward_lock(self):
+            # Read under the lock a listing stores a record under: one
+            # stored just before, converted with the lanes before this
+            # read's, is woken too.
+            woken = [
+                stored
+                for stored in self.__open_stored_quests()
+                if Twitch.__stored_quest_lane_tracks(stored) & set(tracks)
+            ]
+            if not woken:
+                return
+            for stored in woken:
+                if Twitch.__stored_quest_lane_tracks(stored) & set(picked):
+                    self.__order_lane_reads(str(stored["id"]))
+            self.__note_watch_reward_starts({utc_now()})
+
+    def __order_lane_reads(self, campaign_id) -> int:
+        """Have a quest's reward-group lookup and its progress read made at
+        the next evaluation, whatever their usual waits (see
+        __recheck_watch_reward_categories, __refresh_watch_reward_progress,
+        __load_watch_reward_campaign): a lane was picked on a track it
+        names. The record read before may have nothing left to watch for,
+        whose progress is read again only after an hour, and its categories
+        may not hold the one the lane's groups count in, with no configured
+        category left to read its progress from.
+
+        The entry (of watch_reward_lane_reads) stays until each read has
+        answered, requested after it: "lookup" until a lookup whose groups
+        all came back does (see __lane_lookup_done), and the entry itself
+        until a listing stores
+        the record with progress (see __remember_watch_reward_campaign).
+        One that does not answer is made again
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS later (see __retry_lane_read).
+        Returns the entry's request order. Called with watch_reward_lock
+        held; entries are replaced whole, never changed in place."""
+        reads = getattr(self, "watch_reward_lane_reads", None)
+        if reads is None:
+            reads = self.watch_reward_lane_reads = {}
+        order = next(_WATCH_REWARD_REQUEST_ORDER)
+        reads[campaign_id] = {
+            "order": order,
+            "lookup": True,
+            "lookup_tried_at": None,
+            "progress_tried_at": None,
+            "lookup_retries": 0,
+            "progress_retries": 0,
+        }
+        return order
+
+    @staticmethod
+    def __lanes_picked_since_conversion(stored, lanes) -> bool:
+        """Whether lanes (a snapshot of the selections) has a lane picked on
+        a track the stored record's conversion read otherwise ("converted_lanes",
+        see campaign_from_reward_groups): un-picked, another lane, or not
+        known yet. Such a record may hold neither the lane's groups nor the
+        categories they count in.
+
+        A record converted with no selection at all, or stored before records
+        said which lanes they were converted with, is never taken for one:
+        nothing says what it read, and a guess would order reads at every
+        pass. The wake of the read that found the lane covers it (see
+        __wake_for_lane_changes)."""
+        converted = (stored.get("_watch_reward") or {}).get("converted_lanes")
+        if not isinstance(converted, dict) or lanes is None:
+            return False
+        for track, before in converted.items():
+            known, lane = lanes.lane_of(track)
+            if lane is not None and [known, lane] != list(before or ()):
+                return True
+        return False
+
+    def __order_stale_lane_reads(self, stored, lanes) -> bool:
+        """Order a stored quest's reward-group lookup and progress read (see
+        __order_lane_reads) and have the categories refreshed now when its
+        record was converted before a lane picked in lanes (a snapshot; see
+        __lanes_picked_since_conversion) and no lane read is ordered for it
+        yet. Returns whether it ordered them.
+
+        It compares what is known now with what the record was converted
+        with, rather than reacting to a read's changes, so no order of a
+        listing's storage and a read's wake can lose it: the record stored
+        after the wake looked is caught when it is stored, and at the sync's
+        next pass (see __follow_quest_lanes). One already ordered is left as
+        it is, its waits and request order included; a listing converted
+        with the lane read clears it (see __remember_watch_reward_campaign),
+        and one still converted before it orders it again. Called with
+        watch_reward_lock held."""
+        campaign_id = str(stored["id"])
+        if (
+            self.__lane_read(campaign_id) is not None
+            or self.__is_open_drop_campaign(stored) is not True
+            or not Twitch.__lanes_picked_since_conversion(stored, lanes)
+        ):
+            return False
+        self.__order_lane_reads(campaign_id)
+        self.__note_watch_reward_starts({utc_now()})
+        return True
+
+    def __order_reads_for_stale_quests(self):
+        """On every pass of the campaign sync: order the reads of each open
+        stored quest converted before a lane picked now (see
+        __order_stale_lane_reads)."""
+        selections = getattr(self, "reward_track_selections", None)
+        if selections is None:
+            return
+        with _watch_reward_lock(self):
+            # The records and the lanes read together under the lock every
+            # record is stored under.
+            lanes = selections.snapshot()
+            for stored in self.__open_stored_quests():
+                self.__order_stale_lane_reads(stored, lanes)
+
+    def __lane_read(self, campaign_id):
+        """The reads a lane picked still orders for a quest (an entry of
+        watch_reward_lane_reads, see __order_lane_reads), or None."""
+        return (getattr(self, "watch_reward_lane_reads", None) or {}).get(campaign_id)
+
+    @staticmethod
+    def __lane_read_due(lane_read, part) -> bool:
+        """Whether a lane read's part ("lookup" or "progress") is to be
+        made now: never tried since it was ordered, or tried
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS ago without an answer."""
+        tried_at = lane_read[f"{part}_tried_at"]
+        return (
+            tried_at is None
+            or (time.time() - tried_at) >= WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        )
+
+    def __note_lane_read_tried(self, campaign_id, lane_read, part):
+        """Note that the part ("lookup" or "progress") of lane_read is being
+        made now, unless a newer lane read replaced it. Called with
+        watch_reward_lock held."""
+        reads = getattr(self, "watch_reward_lane_reads", None) or {}
+        if reads.get(campaign_id) is lane_read:
+            reads[campaign_id] = {**lane_read, f"{part}_tried_at": time.time()}
+
+    def __lane_lookup_answered(self, campaign_id, request_order):
+        """A reward-group lookup requested as request_order answered: the
+        lookup a lane read ordered before it is made. The progress read is
+        still due for a stored record; with none, nothing is left to read.
+        Called with watch_reward_lock held."""
+        reads = getattr(self, "watch_reward_lane_reads", None) or {}
+        lane_read = reads.get(campaign_id)
+        if lane_read is None or lane_read["order"] > request_order:
+            return
+        if campaign_id in self.__watch_reward_campaigns():
+            if lane_read["lookup"]:
+                reads[campaign_id] = {**lane_read, "lookup": False}
+        else:
+            del reads[campaign_id]
+
+    def __lane_lookup_done(self, campaign_id, request_order, incomplete):
+        """A reward-group lookup requested as request_order came back, with
+        incomplete as __request_watch_reward_groups says it: the lookup a
+        lane read ordered before it is made only when every group answered
+        (incomplete False; see __lane_lookup_answered). One whose groups
+        partly failed may have lost the lane's, and one that found no answer
+        brought none: either is made again soon (see __retry_lane_read),
+        though what it did convert is used as before. Called with
+        watch_reward_lock held."""
+        if incomplete is False:
+            self.__lane_lookup_answered(campaign_id, request_order)
+        else:
+            self.__retry_lane_read(campaign_id, request_order, "lookup")
+
+    def __retry_lane_read(self, campaign_id, request_order, part):
+        """A read requested as request_order, the part ("lookup" or
+        "progress") of the lane read ordered before it, found no answer:
+        have the categories refreshed again when it is next due,
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS from now, up to
+        WATCH_REWARD_UNREAD_RETRIES times in a row. Past that it is still
+        due at every evaluation, which the ordinary refresh makes. A newer
+        lane read has the refresh made already. Called with
+        watch_reward_lock held."""
+        reads = getattr(self, "watch_reward_lane_reads", None) or {}
+        lane_read = reads.get(campaign_id)
+        if lane_read is None or lane_read["order"] > request_order:
+            return
+        retries = lane_read[f"{part}_retries"]
+        if retries >= WATCH_REWARD_UNREAD_RETRIES:
+            return
+        reads[campaign_id] = {**lane_read, f"{part}_retries": retries + 1}
+        self.__note_watch_reward_starts(
+            {utc_now() + timedelta(seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS)}
+        )
+
+    def __forget_lane_reads(self):
+        """Forget the lane reads of quests no longer followed (see
+        __followed_quest_lanes): closed or ended before their reads
+        answered.
+
+        Which quests are followed is read under the lock that every record
+        stored, waiting lookup noted and lane read ordered takes: read
+        before it, a lane read ordered meanwhile for a quest a channel
+        listing just stored would be taken for a closed quest's, and the
+        reads it orders never made."""
+        with _watch_reward_lock(self):
+            reads = getattr(self, "watch_reward_lane_reads", None)
+            if not reads:
+                return
+            _, followed = self.__followed_quest_lanes()
+            for campaign_id in [
+                campaign_id for campaign_id in reads if campaign_id not in followed
+            ]:
+                del reads[campaign_id]
+
+    def __followed_quest_lanes(self):
+        """(the tracks, the quest IDs) of the open stored quests (see
+        __open_stored_quests, __stored_quest_lane_tracks) and the quests
+        waiting for a lane (see __waiting_lane_lookups). Takes no lock."""
+        tracks = set()
+        followed = set()
+        for stored in self.__open_stored_quests():
+            tracks |= Twitch.__stored_quest_lane_tracks(stored)
+            followed.add(str(stored["id"]))
+        for campaign_id, said in self.__waiting_lane_lookups().items():
+            tracks |= set(said["lane_tracks"])
+            followed.add(campaign_id)
+        return tracks, followed
+
+    @staticmethod
+    def __stored_quest_lane_tracks(stored) -> set:
+        """Every track a stored quest record names with a lane: those of all
+        its groups, left out or not (see campaign_from_reward_groups), and
+        those its drops, kept or kept aside (earlier_drops), are on, for a
+        record stored before it said which. A quest whose drops are all on
+        no lane can still have a group waiting for a lane to be picked."""
+        details = stored.get("_watch_reward") or {}
+        return (
+            {str(track) for track in details.get("lane_tracks") or ()}
+            | lane_drop_tracks(stored.get("timeBasedDrops"))
+            | lane_drop_tracks((details.get("earlier_drops") or {}).values())
+        )
+
+    def __waiting_lane_lookups(self) -> dict:
+        """The quests with no stored record whose reward-group lookup found
+        every group waiting for a lane to be picked, by ID: what the lookup
+        said (an entry of watch_reward_unwatchable), whose "lane_tracks" are
+        the lanes it was converted with (see __load_watch_reward_campaign).
+        Not one a listing has named as closed or whose end date has passed:
+        nothing would be watched for in it. Read without the lock: entries
+        are replaced whole, never changed in place."""
+        stored = getattr(self, "watch_reward_campaigns", None) or {}
+        words = getattr(self, "watch_reward_listing_word", None) or {}
+        now = utc_now()
+        waiting = {}
+        for campaign_id, said in list(
+            (getattr(self, "watch_reward_unwatchable", None) or {}).items()
+        ):
+            if (
+                not isinstance(said, dict)
+                or not said.get("lane_tracks")
+                or said.get("asks_for_no_watch_time") is True
+                or campaign_id in stored
+                or self.__quest_named_closed(campaign_id)
+            ):
+                continue
+            word = words.get(campaign_id)
+            ends_at = word[4] if word is not None else None
+            if ends_at is not None and ends_at <= now:
+                continue
+            waiting[campaign_id] = said
+        return waiting
+
+    def __wake_waiting_lane_lookups(self):
+        """End the lookup wait of a quest waiting for a lane (see
+        __waiting_lane_lookups) once a track it waits on has a selection
+        read that differs from the one its lookup was converted with, and
+        have the categories refreshed now: the evaluation that refresh makes
+        looks the quest up again, with the lane read (see
+        __load_watch_reward_campaign). Without this a lane picked on Twitch
+        would wait out WATCH_REWARD_LOOKUP_RETRY_SECONDS, and the ordinary
+        refresh, with no record stored for __wake_for_lane_changes to find.
+
+        It compares what is known now with what the lookup used, rather
+        than reacting to a read's changes, so a read that lands while a
+        lookup is on its way, on another thread, is not missed: the next
+        call sees the difference. Each difference is taken once: the entry
+        is brought up to date with it. A track no longer known (forgotten)
+        wakes nothing."""
+        selections = getattr(self, "reward_track_selections", None)
+        if selections is None:
+            return
+        waiting = self.__waiting_lane_lookups()
+        if not waiting:
+            return
+        lanes = selections.snapshot()
+        woken = False
+        with _watch_reward_lock(self):
+            unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None) or {}
+            for campaign_id, said in waiting.items():
+                if unwatchable_by_id.get(campaign_id) is not said:
+                    # Replaced meanwhile (a newer lookup): judged next time.
+                    continue
+                before = said["lane_tracks"]
+                current = {track: list(lanes.lane_of(track)) for track in before}
+                if current == before:
+                    continue
+                unwatchable_by_id[campaign_id] = {**said, "lane_tracks": current}
+                if any(
+                    current[track] != before[track] and current[track][0]
+                    for track in current
+                ):
+                    failures = getattr(self, "watch_reward_lookup_failures", None)
+                    if failures is not None:
+                        failures.pop(campaign_id, None)
+                    # A lookup on its way, sent before this, was converted
+                    # with the lanes before: its failure sets no new wait
+                    # (see __load_watch_reward_campaign).
+                    wakes = getattr(self, "watch_reward_lane_wakes", None)
+                    if wakes is None:
+                        wakes = self.watch_reward_lane_wakes = {}
+                    # The lookup it calls for is retried soon when Twitch
+                    # doesn't answer it (see __order_lane_reads).
+                    wakes[campaign_id] = self.__order_lane_reads(campaign_id)
+                    woken = True
+            if woken:
+                self.__note_watch_reward_starts({utc_now()})
+
+    def __follow_quest_lanes(self):
+        """On every pass of the campaign sync: keep the tracks the stored
+        quests name (see __stored_quest_lane_tracks), and those quests
+        waiting for a lane wait on
+        (see __waiting_lane_lookups), among those read
+        (TrackSelections.note_tracks), read the lanes selected on them when
+        a read is due (see __refresh_track_selections), order the reads of a
+        stored quest converted before a lane picked now (see
+        __order_reads_for_stale_quests), and end the lookup wait of a quest
+        whose lane was picked (see __wake_waiting_lane_lookups).
+
+        Channel listings read them too, but only when a channel is checked:
+        once nothing is left to watch for in a quest (its lane un-picked,
+        say, or never picked), the miner can leave its categories and check
+        no channel that lists it. A lane picked on Twitch is then read here
+        within TRACK_SELECTION_REFRESH_SECONDS, and the sync's own views
+        (see __campaign_for_stream) and the categories (see
+        __wake_for_lane_changes, __wake_waiting_lane_lookups) follow it.
+
+        A read is due here also for tracks only a lookup or a listing noted
+        (TrackSelections forgets them in time when nothing notes them
+        again); with no track noted, nothing is read."""
+        selections = getattr(self, "reward_track_selections", None)
+        if selections is None:
+            return
+        tracks, _ = self.__followed_quest_lanes()
+        # A quest that closed or ended before its lane reads answered.
+        self.__forget_lane_reads()
+        selections.note_tracks(tracks)
+        self.__refresh_track_selections()
+        # A record stored after the wake of a read looked at the stored
+        # quests, converted with the lanes before it.
+        self.__order_reads_for_stale_quests()
+        self.__wake_waiting_lane_lookups()
+
     def __with_stored_watch_rewards(self, campaigns) -> list:
         """`campaigns` followed by the stored reward campaigns that are
-        still running and not among them."""
+        still running and not among them. One Twitch's account-wide listing
+        named as closed is not running, whatever its end date: the record
+        is all that says it counts on this channel."""
         campaigns = list(campaigns or [])
         listed = {
             str(campaign.get("id"))
@@ -8773,6 +11251,7 @@ class Twitch(object):
             )
             if campaign_id not in listed
             and self.__is_open_drop_campaign(stored) is True
+            and not self.__quest_named_closed(campaign_id)
         ]
 
     def __get_reward_campaigns_raw_query(self):
@@ -9174,6 +11653,54 @@ class Twitch(object):
             campaigns = self.watch_reward_campaigns = {}
         return campaigns
 
+    def __finished_drop_repeat_state(self):
+        # Absent in tests that build Twitch with object.__new__.
+        state = getattr(self, "finished_drop_repeat_state", None)
+        return state if isinstance(state, tuple) else (MappingProxyType({}), 0)
+
+    def __note_repeat_drop_ids(self, stored):
+        """With watch_reward_lock held, once __keep_repeat_drop_ids has
+        numbered `stored`, a record with progress: keep what each of its
+        repeating groups was stored with, for the finished Drops save to
+        write (see FinishedDropsState), so that after a restart the group's
+        next listing is numbered after it (#353). Returns whether that made
+        a new version to save.
+
+        A reconcile: a listing that shows every group as already kept makes
+        no new version, so the steady state saves nothing. A group the
+        listing leaves out keeps its entry, as the record keeps its drop
+        (earlier_drops). An entry of a campaign with no readable end is
+        left out, as it could never be pruned: after a restart its repeats
+        are numbered from Twitch's count, as before.
+
+        Replaced whole, never changed in place: a save reads it without a
+        lock, end()'s from a signal handler included."""
+        campaign_id = str(stored.get("id") or "")
+        current, version = self.__finished_drop_repeat_state()
+        updated = dict(current)
+        for drop in stored.get("timeBasedDrops") or []:
+            group = drop["_reward_group"]
+            if group.get("repeat") is None:
+                continue
+            updated[(campaign_id, str(group["id"]))] = FinishedDropRepeat(
+                repeat=group["repeat"],
+                grants=group.get("grants") or 0,
+                claimable=group.get("claimable") is True,
+                finished=group.get("finished") is True,
+                times=group.get("times"),
+                campaign_end=stored.get("endAt"),
+            )
+        now = time.time()
+        kept = normalize_finished_drop_repeats(current, now)
+        updated = normalize_finished_drop_repeats(updated, now)
+        if updated == kept:
+            if kept != dict(current):
+                # Only ended ones pruned, which no save writes anyway.
+                self.finished_drop_repeat_state = (MappingProxyType(kept), version)
+            return False
+        self.finished_drop_repeat_state = (MappingProxyType(updated), version + 1)
+        return True
+
     def __remember_watch_reward_campaign(self, campaign, requested=None):
         """Record a reward campaign converted by campaign_from_reward_groups
         and return the stored copy, or None when it is not one.
@@ -9184,8 +11711,9 @@ class Twitch(object):
         group is current. A record without progress (from the reward-group
         lookup) never replaces one that has it, and neither does a listing
         requested before the stored one was: two threads list channels, and
-        the slower answer can be the older one. `requested` is the listing
-        request's (time, order number)."""
+        the slower answer can be the older one. `requested` is the (time,
+        order number) of the listing's send that produced the answer, taken
+        again on each retry."""
         if not is_watch_reward_campaign(campaign):
             return None
         campaign_id = str(campaign.get("id") or "")
@@ -9229,15 +11757,34 @@ class Twitch(object):
                 "refresh_attempted_at": 0,
                 "refresh_offset": 0,
                 "refresh_channels_unanswered": frozenset(),
+                "unread_retries": 0,
                 "categories_checked_at": None,
+                "groups_incomplete": (
+                    stored["_watch_reward"].get("groups_incomplete") is True
+                ),
+                # The request order of the answer groups_incomplete and the
+                # categories come from (a recheck's can be newer than the
+                # listing's).
+                "groups_order": request_order,
                 "restarted_at": {},
                 "earlier_drops": {},
             }
         )
         # Compared and stored under one lock: the reward-group lookup runs on
         # the discovery thread while a channel listing can arrive on another.
-        with _watch_reward_lock(self):
+        # Under the report-order lock too: this forgets what was saved for a
+        # drop that started over and notes the rewards seen earned, and a
+        # row decided on the record before must be written before either
+        # (see __save_drop_snapshot_if_new). So a listing waits for a row
+        # being written, the main loop's category refresh included; the
+        # claim thread and the main loop's checks of what is due do not.
+        with _drop_report_order_lock(self), _watch_reward_lock(self):
             previous = known.get(campaign_id)
+            _, groups_incomplete = self.__note_groups_word(
+                campaign_id,
+                request_order,
+                stored["_watch_reward"].get("groups_incomplete") is True,
+            )
             if (
                 previous is not None
                 and previous["_watch_reward"].get("progress_known") is True
@@ -9250,8 +11797,33 @@ class Twitch(object):
                     > request_order
                 )
             ):
+                if request_order > (previous["_watch_reward"].get("groups_order") or 0):
+                    # The progress stays, but this answer's word on the
+                    # groups is the newer one.
+                    self.__take_groups_word(stored, previous)
+                self.__set_groups_incomplete(previous, groups_incomplete)
                 return previous
-            self.__keep_repeat_drop_ids(previous, stored)
+            if previous is not None:
+                self.__keep_earned_repeats_listed_as_waiting(previous, stored)
+                previous_details = previous["_watch_reward"]
+                # A track the record before followed stays followed.
+                self.__take_lane_tracks(previous_details, stored["_watch_reward"])
+                if (previous_details.get("groups_order") or 0) > request_order:
+                    # An answer requested after this one (a recheck, or
+                    # another lookup) said what the groups are: it stays.
+                    self.__take_groups_word(previous, stored)
+                    stored["_watch_reward"]["categories_checked_at"] = (
+                        previous_details.get("categories_checked_at")
+                    )
+            # The newest answer's word on the groups, whichever record
+            # carried it.
+            self.__set_groups_incomplete(stored, groups_incomplete)
+            self.__keep_repeat_drop_ids(
+                previous, stored, self.__finished_drop_repeat_state()[0]
+            )
+            repeats_changed = stored["_watch_reward"].get(
+                "progress_known"
+            ) is True and self.__note_repeat_drop_ids(stored)
             self.__forget_snapshots_of_restarted_drops(previous, stored)
             news = self.__watch_reward_progress_news(previous, stored)
             now = utc_now()
@@ -9266,6 +11838,19 @@ class Twitch(object):
                     starts_at = self.__parse_twitch_datetime(value)
                     if starts_at is not None and starts_at > now:
                         starts.add(starts_at)
+                # A repeat due before the campaign ends is due when its
+                # window closes, and starts over in the next one if it is
+                # not finished by then. Should its channels go offline
+                # first, nothing else would look at the category when that
+                # window opens (see __watch_reward_windows_opened).
+                ends_at = self.__parse_twitch_datetime(drop.get("endAt"))
+                if (
+                    group.get("claimable") is not True
+                    and drop.get("endAt") != stored.get("endAt")
+                    and ends_at is not None
+                    and ends_at > now
+                ):
+                    starts.add(ends_at)
                 next_start = self.__parse_twitch_datetime(group.get("next_start"))
                 if next_start is not None and next_start <= now:
                     # That window is open already, and this listing still
@@ -9274,8 +11859,49 @@ class Twitch(object):
                     starts.add(
                         now + timedelta(seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
                     )
+            if user_id is None and any(
+                drop["_reward_group"].get("claimable") is True
+                for drop in stored.get("timeBasedDrops") or []
+            ):
+                # A reward to claim, stored without the claim ID made from
+                # the account's user ID. Nothing is claimed without one and
+                # a reward waiting to be claimed is no reason to watch, so
+                # no listing would come to fill it in before the ordinary
+                # refresh: read again when the next read is due.
+                starts.add(
+                    now + timedelta(seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
+                )
             self.__note_watch_reward_starts(starts)
+            self.__note_read_for_locked_reward_group(stored, read_at)
+            counted = self.__note_earned_reward_rows(previous, stored)
             known[campaign_id] = stored
+            lane_reads = getattr(self, "watch_reward_lane_reads", None) or {}
+            lane_read = lane_reads.get(campaign_id)
+            if (
+                lane_read is not None
+                and stored["_watch_reward"].get("progress_known") is True
+                and request_order > lane_read["order"]
+            ):
+                # A listing sent after the lane was picked: converted with it,
+                # it brings the groups, their categories and progress.
+                del lane_reads[campaign_id]
+            # Converted before a lane was picked that is read now: the wake
+            # that read called for may have looked at the stored quests
+            # before this record was among them. Read under this lock, so a
+            # read that lands after it is seen by that wake instead.
+            selections = getattr(self, "reward_track_selections", None)
+            if selections is not None and not self.__quest_named_closed(campaign_id):
+                self.__order_stale_lane_reads(stored, selections.snapshot())
+        # Outside every lock, like __record_finished_drops: the miner's
+        # listener only wakes its saver.
+        listener = getattr(self, "finished_drops_listener", None)
+        if repeats_changed and listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.debug(
+                    "Unable to schedule the finished Drops save", exc_info=True
+                )
         # The inventory lists a reward campaign as completed once any of its
         # groups is (a claimed subscription reward, say), and the account-wide
         # evaluation files every reward campaign as purchase-gated. Neither
@@ -9288,7 +11914,10 @@ class Twitch(object):
             if campaign_id in completed:
                 self.completed_drop_campaigns = set(completed) - {campaign_id}
         self.__publish_watch_reward_progress(campaign_id)
-        self.__finish_earlier_repeat_rows(stored)
+        self.__finish_earned_reward_rows(stored, counted)
+        # A listing may have named it as not open before this record was
+        # stored: its rows are ended as when a listing names it so.
+        self.__reconcile_quest_rows(campaign_id)
         # Said outside the lock: a log line can go out to a notifier.
         for earned, line in news:
             if earned:
@@ -9307,73 +11936,295 @@ class Twitch(object):
                 )
         return stored
 
-    def __finish_earlier_repeat_rows(self, stored):
-        """Mark the report rows of the repeats before each group's current
-        one as earned.
+    def __note_earned_reward_rows(self, previous, stored) -> dict:
+        """Remember the rewards the record being stored shows were earned,
+        over `previous`, the record it replaces, for the report rows to be
+        marked by (see __finish_earned_reward_rows). Returns the repeats
+        Twitch counted by itself, by drop ID, as they were recorded before.
+        Called with the watch-reward lock held.
 
-        A repeat Twitch counts by itself is never claimed, so nothing else
-        writes its last row: the report would keep it at the minutes of the
-        last listing before the count went up, as in progress, for good.
-        Done once per repeat and session, on the first record that shows a
-        later repeat, which is also the first one after a restart."""
-        mutex = getattr(self, "analytics_mutex", None)
-        if mutex is None:
-            return
-        earlier = set()
+        Earned are
+
+        - the repeat a group was on when its count went up, unless it is
+          now waiting to be claimed: its claim writes its row;
+        - a drop Twitch reports earned;
+        - on the first record of a group in a session, as many of the
+          repeats before its current one as Twitch has counted. They are
+          numbered from that count alone then, which repairs the rows an
+          earlier session left in progress. Only those: a row left as
+          failed may be a repeat lost waiting to be claimed, which the
+          count does not tell from an earned one.
+
+        A group that pays out once every repeat is in has earned nothing
+        until the last: a repeat counted before that is remembered as
+        counted, which fills in its row's minutes and leaves it in
+        progress. Its rows are earned together, with the reward.
+
+        Not every repeat numbered below the current one: the number also
+        moves on from a lost repeat (see __keep_repeat_drop_ids), and a
+        count that goes up later does not say which of the repeats before
+        it was the one earned.
+
+        Remembered with the record, under its lock: a snapshot is checked
+        against both under that lock (see __reward_snapshot_is_stale). Were
+        the repeat known as earned only later, a copy of it from before,
+        saved as failed in between, could be written over the row marked
+        as earned."""
+        before = {}
+        if (
+            previous is not None
+            and previous["_watch_reward"].get("progress_known") is True
+        ):
+            before = {
+                **(previous["_watch_reward"].get("earlier_drops") or {}),
+                **{
+                    drop["_reward_group"]["id"]: drop
+                    for drop in previous.get("timeBasedDrops") or []
+                },
+            }
+        # (drop ID, seen earned): True when a record showed it; False for a
+        # row taken as earned from the count alone, on a first record or
+        # with the last repeat of a group that pays out once; None for a
+        # repeat counted toward such a group's reward, not earned yet.
+        earned = set()
+        counted = {}
         for drop in stored.get("timeBasedDrops") or []:
             group = drop["_reward_group"]
-            for number in range(group.get("repeat") or 0):
-                earlier.add(repeat_drop_id(group["id"], number))
-        finished = getattr(self, "watch_reward_finished_rows", None) or frozenset()
-        pending = earlier - finished
-        if not pending:
+            was = before.get(group["id"])
+            grants = group.get("grants") or 0
+            toward_one_reward = group.get("complete_all") is True
+            unearned = toward_one_reward and grants < (group.get("times") or 1)
+            if was is None:
+                for number in range(min(group.get("repeat") or 0, grants)):
+                    earned.add(
+                        (
+                            repeat_drop_id(group["id"], number),
+                            None if unearned else False,
+                        )
+                    )
+            elif grants > (
+                was["_reward_group"].get("grants") or 0
+            ) and not self.__counted_repeat_waits_for_its_claim(drop, was):
+                earned.add((str(was["id"]), None if unearned else True))
+                if not unearned:
+                    counted[str(was["id"])] = was
+            if (drop.get("self") or {}).get("isClaimed") is True:
+                earned.add((str(drop["id"]), True))
+                if toward_one_reward:
+                    for number in range(group.get("repeat") or 0):
+                        earned.add((repeat_drop_id(group["id"], number), False))
+        self.watch_reward_earned_rows = frozenset(
+            (getattr(self, "watch_reward_earned_rows", None) or frozenset()) | earned
+        )
+        return counted
+
+    def __finish_earned_reward_rows(self, stored, counted):
+        """Mark as earned the report rows of the rewards the stored records
+        have shown were earned (see __note_earned_reward_rows). `counted`
+        holds the repeats this record shows Twitch counted by itself.
+
+        A reward Twitch counts by itself is never claimed, so nothing else
+        writes the last row of a repeat: the report would keep it at the
+        minutes of the last listing before the count went up, as in
+        progress, for good. The last repeat and a single reward are written
+        by the next inventory sync, unless the campaign has ended by then.
+
+        A row is done once per session, when it could be read and written:
+        a report file that could not is tried again with the next record.
+        A repeat Twitch counted by itself that has no row yet gets one (see
+        __save_earned_reward_row), also when the report could not be read
+        for the rows it has: its row is written over one the report turns
+        out to have. A row that could not be written is kept, and written
+        with a later record."""
+        mutex = getattr(self, "analytics_mutex", None)
+        if mutex is None:
+            # No report to repair.
             return
-        self.watch_reward_finished_rows = frozenset(finished | pending)
         now_ms = round(time.time() * 1000)
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        # The drops with a row. Another thread's record may have had this
+        # one's rows marked already: it knows which rows are earned, not the
+        # repeats this record saw counted.
+        rows_found = set()
+        try:
+            # The file's lock, not analytics_mutex, is held across the file's
+            # read-modify-write: a stalled disk would otherwise keep every
+            # reader of the in-memory report waiting (#392). It also keeps
+            # two of these from both reading the same finished rows.
+            with _drops_report_file_lock(self):
+                with mutex:
+                    known = (
+                        getattr(self, "watch_reward_earned_rows", None) or frozenset()
+                    )
+                    finished = (
+                        getattr(self, "watch_reward_finished_rows", None) or frozenset()
+                    )
+                    pending = known - finished
+                    state = getattr(self, "drop_report_state", None) or {}
+                    rows_found.update(
+                        str(row.get("drop_id") or "")
+                        for row in list(state.values())
+                        if isinstance(row, dict)
+                    )
 
-        def finish(row) -> bool:
-            if (
-                not isinstance(row, dict)
-                or str(row.get("drop_id") or "") not in pending
-                or row.get("status") != "in_progress"
-            ):
-                return False
-            row["status"] = "captured"
-            row["failed_to_achieve"] = False
-            row["x"] = now_ms
-            row["datetime"] = now_dt
-            row["current_minutes_watched"] = max(
-                row.get("current_minutes_watched") or 0,
-                row.get("minutes_required") or 0,
-            )
-            row["percentage_progress"] = 100
-            return True
+                def finish(row) -> bool:
+                    if not isinstance(row, dict):
+                        return False
+                    drop_id = str(row.get("drop_id") or "")
+                    rows_found.add(drop_id)
+                    if row.get("status") == "captured":
+                        # A row marked awaiting its claim loses the marker
+                        # once the record shows the drop claimed or its
+                        # claim was accepted, and only then: a row of a
+                        # campaign not listed this session keeps it (see
+                        # __reward_row_claim_settled).
+                        if row.get(
+                            "awaiting_claim"
+                        ) is True and self.__reward_row_claim_settled(drop_id):
+                            del row["awaiting_claim"]
+                            return True
+                        return False
+                    in_progress = row.get("status") == "in_progress"
+                    earned = (drop_id, True) in pending or (
+                        (drop_id, False) in pending and in_progress
+                    )
+                    if not earned and not ((drop_id, None) in pending and in_progress):
+                        return False
+                    if earned:
+                        row["status"] = "captured"
+                        row["failed_to_achieve"] = False
+                        # Twitch counting a reward is not its claim. A
+                        # marker goes only on evidence of the claim: the
+                        # record seen claimed, or the claim accepted.
+                        if self.__reward_row_awaits_claim(drop_id):
+                            row["awaiting_claim"] = True
+                        elif (
+                            drop_id,
+                            True,
+                        ) in pending or self.__reward_row_claim_settled(drop_id):
+                            row.pop("awaiting_claim", None)
+                    row["x"] = now_ms
+                    row["datetime"] = now_dt
+                    row["current_minutes_watched"] = max(
+                        row.get("current_minutes_watched") or 0,
+                        row.get("minutes_required") or 0,
+                    )
+                    row["percentage_progress"] = 100
+                    return True
 
-        with mutex:
-            for row in (getattr(self, "drop_report_state", None) or {}).values():
-                finish(row)
-            if Settings.enable_analytics is not True:
-                return
-            analytics_file = os.path.join(
-                Settings.analytics_path, "drops_by_category.json"
+                if pending:
+                    with mutex:
+                        captured_keys = getattr(self, "drop_report_captured_keys", None)
+                        if captured_keys is None:
+                            captured_keys = self.drop_report_captured_keys = set()
+                        for key, row in list(state.items()):
+                            if finish(row) and row.get("status") == "captured":
+                                # Captured in this session: kept over a
+                                # later write of the drop as anything else
+                                # (see __save_drop_claim_analytics).
+                                captured_keys.add(key)
+                    self.__finish_report_file_rows(finish)
+                    with mutex:
+                        self.watch_reward_finished_rows = frozenset(finished | pending)
+        except (OSError, ValueError) as error:
+            # The record is stored all the same, and these rows are looked
+            # at again with the next one: the caller reads some errors as a
+            # failed listing.
+            self.__log_drop_check(
+                f"unable to mark earned reward rows in the report: {error}",
+                level=logging.DEBUG,
             )
-            if os.path.isfile(analytics_file) is False:
-                return
-            with open(analytics_file, "r", encoding="utf-8") as current:
-                try:
-                    data = json.load(current)
-                except json.JSONDecodeError:
-                    return
-            drops = data.get("drops") if isinstance(data, dict) else None
-            if not isinstance(drops, list):
-                return
-            if not [row for row in drops if finish(row)]:
-                return
-            temp_file = analytics_file + ".temp"
-            with open(temp_file, "w", encoding="utf-8") as temp_handle:
-                json.dump(data, temp_handle, indent=4)
+        # Outside the report's lock: a row is decided and recorded under the
+        # watch-reward lock and written under the report-order lock, both
+        # taken before that one (see __save_drop_snapshot_if_new). The rows
+        # an earlier record could not write come first: its repeat is in no
+        # later record.
+        with _watch_reward_lock(self):
+            to_write = dict(getattr(self, "watch_reward_unwritten_rows", None) or {})
+        for drop_id, drop in counted.items():
+            if drop_id not in rows_found:
+                to_write[drop_id] = (stored.get("name"), drop)
+        for drop_id, (campaign_name, drop) in to_write.items():
+            try:
+                self.__save_earned_reward_row(campaign_name, drop)
+                written = True
+            except (OSError, ValueError) as error:
+                written = False
+                self.__log_drop_check(
+                    f"unable to write the report row of earned reward {drop_id}: "
+                    f"{error}; trying again with the next listing",
+                    level=logging.DEBUG,
+                )
+            with _drop_report_order_lock(self), _watch_reward_lock(self):
+                unwritten = dict(
+                    getattr(self, "watch_reward_unwritten_rows", None) or {}
+                )
+                if written:
+                    unwritten.pop(drop_id, None)
+                else:
+                    unwritten[drop_id] = (campaign_name, drop)
+                    # Recorded as saved before the write was tried: left
+                    # so, the next try would pass for one already made.
+                    self.__forget_saved_drop_snapshots({drop_id})
+                self.watch_reward_unwritten_rows = unwritten
+
+    def __save_earned_reward_row(self, campaign_name, drop):
+        """Write the report row of a reward drop seen earned that has none.
+
+        A repeat's row is first written by the minute watcher or the
+        inventory sync. One that Twitch counted before either got to it (the
+        miner started with the repeat a few minutes short) had no row to
+        mark as earned, and none is written for it later: by then the sync
+        reads the repeat after it, and the watcher's copy of this one is
+        older than the record. So the caller keeps the drop when the write
+        fails, and tries again."""
+        earned = copy.deepcopy(drop)
+        earned["self"] = {
+            **(earned.get("self") or {}),
+            "isClaimed": True,
+            "currentMinutesWatched": earned.get("requiredMinutesWatched") or 0,
+        }
+        category = earned["_reward_group"]["categories"][0]
+        self.__save_drop_snapshot_from_dict(
+            earned,
+            campaign_name_override=campaign_name,
+            category_name_override=category.get("displayName")
+            or category.get("name")
+            or "Unknown",
+            status_override="captured",
+        )
+
+    @staticmethod
+    def __finish_report_file_rows(finish):
+        """Apply `finish` to the rows of the saved report, and save it again
+        if it changed one. Called with the report file's lock held, and not
+        the analytics lock."""
+        if Settings.enable_analytics is not True:
+            return
+        analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
+        if os.path.isfile(analytics_file) is False:
+            return
+        with open(analytics_file, "r", encoding="utf-8") as current:
+            data = json.load(current)
+        drops = data.get("drops") if isinstance(data, dict) else None
+        if not isinstance(drops, list):
+            return
+        if not [row for row in drops if finish(row)]:
+            return
+        temp_file = analytics_file + ".temp"
+        with open(temp_file, "w", encoding="utf-8") as temp_handle:
+            json.dump(data, temp_handle, indent=4)
+        with DROPS_FILE_MUTEX:
             os.replace(temp_file, analytics_file)
+
+    @staticmethod
+    def __counted_repeat_waits_for_its_claim(drop, was) -> bool:
+        """Whether `drop` is the repeat `was` showed being watched, now
+        counted by Twitch and waiting to be claimed. It is not earned until
+        the claim is accepted, which is logged and reported then."""
+        return drop["_reward_group"].get("claimable") is True and str(
+            drop["id"]
+        ) == str(was["id"])
 
     @staticmethod
     def __watch_reward_progress_news(previous, stored):
@@ -9398,19 +12249,40 @@ class Twitch(object):
             for drop in previous.get("timeBasedDrops") or []
         }
         news = []
+        waits_for_its_claim = Twitch.__counted_repeat_waits_for_its_claim
         for drop in stored.get("timeBasedDrops") or []:
             group = drop["_reward_group"]
             was = before.get(group["id"])
             if was is None:
                 continue
             was_group = was["_reward_group"]
-            if group.get("grants", 0) > was_group.get("grants", 0):
+            if group.get("grants", 0) > was_group.get(
+                "grants", 0
+            ) and not waits_for_its_claim(drop, was):
                 # A repeat that was waiting to be claimed is counted by its
                 # claim, which has a line of its own.
                 if was_group.get("claimable") is not True:
-                    news.append(
-                        (True, f"Reward earned: {stored.get('name')} - {was['name']}")
-                    )
+                    if (
+                        group.get("complete_all") is True
+                        and group["grants"] < group["times"]
+                    ):
+                        # Counted toward a reward that comes with the last
+                        # repeat: not earned yet, and no claim event.
+                        news.append(
+                            (
+                                False,
+                                f"{stored.get('name')} - {was['name']}: counted, "
+                                f"{group['grants']} of {group['times']} repeats "
+                                "in; the reward comes with the last one",
+                            )
+                        )
+                    else:
+                        news.append(
+                            (
+                                True,
+                                f"Reward earned: {stored.get('name')} - {was['name']}",
+                            )
+                        )
                 continue
             if drop["id"] != was["id"]:
                 continue
@@ -9434,8 +12306,78 @@ class Twitch(object):
                 )
         return news
 
+    def __keep_earned_repeats_listed_as_waiting(self, previous, stored):
+        """Give `stored`, a record not yet published, the drop `previous`
+        (the record it replaces) has for every group it shows waiting to be
+        claimed with a repeat `previous` shows earned: Twitch reported it
+        so, the group's next repeat waits for a window that has not opened,
+        and the count has not gone up since.
+
+        Twitch can answer a later request from an older state, which the
+        order of the requests does not show. Stored, the repeat would be
+        taken for the next one turned claimable: its claim sent again under
+        that one's ID, and Twitch's answer that it was claimed already
+        recorded as the next repeat earned. Once the window has opened the
+        next repeat can be the one waiting, and the group is stored as
+        listed. The record's other groups are stored as listed either way:
+        one of them may have turned claimable in the same answer."""
+        now = utc_now()
+        before = {
+            drop["_reward_group"]["id"]: drop
+            for drop in previous.get("timeBasedDrops") or []
+        }
+        drops = stored.get("timeBasedDrops") or []
+        for index, drop in enumerate(drops):
+            group = drop["_reward_group"]
+            earlier = before.get(group["id"])
+            if earlier is None or group.get("claimable") is not True:
+                continue
+            was = earlier["_reward_group"]
+            starts_at = self.__parse_twitch_datetime(earlier.get("startAt"))
+            if (
+                was.get("earned_before") is True
+                and was.get("claimable") is not True
+                and was.get("finished") is not True
+                and starts_at is not None
+                and starts_at > now
+                and group.get("grants", 0) <= was.get("grants", 0)
+            ):
+                self.__log_drop_check(
+                    f"reward campaign '{stored.get('name')}': a listing shows "
+                    f"'{group.get('name')}' waiting to be claimed again before "
+                    "its next window opened; kept what was stored for it",
+                    level=logging.DEBUG,
+                )
+                drops[index] = copy.deepcopy(earlier)
+
     @staticmethod
-    def __keep_repeat_drop_ids(previous, stored):
+    def __saved_repeat(persisted, campaign_id, group):
+        """What a previous session saved for a repeating group (see
+        __note_repeat_drop_ids), shaped like a stored drop's group for
+        __keep_repeat_drop_ids to number after; None when nothing was saved
+        or it doesn't fit this listing: another number of repeats, or a
+        count below the one saved (Twitch started the group over). The
+        group is then numbered from Twitch's count, as with nothing saved.
+
+        A saved number can be the group's number of repeats or more: each
+        repeat whose claim never counted takes a number of its own (see
+        __keep_repeat_drop_ids), so it is kept like any other."""
+        saved = (persisted or {}).get((campaign_id, str(group["id"])))
+        if (
+            saved is None
+            or saved.times != group.get("times")
+            or (group.get("grants") or 0) < saved.grants
+        ):
+            return None
+        return {
+            "repeat": saved.repeat,
+            "grants": saved.grants,
+            "claimable": saved.claimable,
+            "finished": saved.finished,
+        }
+
+    @staticmethod
+    def __keep_repeat_drop_ids(previous, stored, persisted=None):
         """Number each repeating group's drop in `stored` after the drop the
         group had in `previous`, the record it replaces: the same repeat
         keeps its ID, and a new repeat gets one no earlier repeat had.
@@ -9447,59 +12389,98 @@ class Twitch(object):
         with the count unchanged and the next repeat be watched as "#1":
         the same numbers, which is what the rules below keep whichever way
         the count moves. They also keep a repeat's number when the count
-        alone would change it. What the group did since the last listing
-        names the repeat:
+        alone would change it, and when listings were missed (a restart, or
+        a group left out for a while) by as many repeats as the count moved.
 
-        - still watched, or still claimable, with the same count: the same
-          repeat. So is a watched repeat that turned claimable with the
-          count the same or one higher.
-        - watched after being claimable, or with a higher count: a new
-          repeat, numbered above the last one.
-        - finished: the last repeat, which the one before may already be."""
-        if previous is None:
-            return
-        # A listing can leave a group out for a while (Twitch reports no
-        # progress on it): its last drop is kept for when it is back.
-        before = {
-            **(previous["_watch_reward"].get("earlier_drops") or {}),
-            **{
-                drop["_reward_group"]["id"]: drop
-                for drop in previous.get("timeBasedDrops") or []
-            },
-        }
-        listed = {
-            drop["_reward_group"]["id"] for drop in stored.get("timeBasedDrops") or []
-        }
-        stored["_watch_reward"]["earlier_drops"] = {
-            group_id: drop
-            for group_id, drop in before.items()
-            if group_id not in listed
-        }
+        Whichever way Twitch counts, a repeat watched as #n has the count
+        n (plus one for each repeat before it whose claim never counted),
+        and one waiting to be claimed has n + 1 when counted on its
+        minutes, n when counted on its claim. So from the group's last
+        listing, as #L with a count c, to this one, with a count c + d, the
+        group moved on by:
+
+        - claimable then and now: d repeats, in either model.
+        - watched then and now: d repeats, in either model.
+        - claimable after being watched: d - 1 repeats, and none for a d
+          of 0 or 1 (the same repeat). Counted on the minutes this is
+          exact; counted on the claim it is one too few when a whole
+          repeat was both earned and claimed while the group was not
+          listed, which no listing shows, so the minutes reading (the
+          count's, see _reward_group_drop) is the one taken.
+        - watched after being claimable: d repeats counted on the claim
+          (d + 1 on the minutes, which the count gives), and at least one:
+          with the count unchanged the claim never counted, and this is
+          the next repeat.
+
+        No move keeps the number L. Otherwise the repeat is #(L + moves),
+        or the number the count gives when that is higher. A count that
+        went down (in this session: a group saved with a higher count is
+        not used, see __saved_repeat) is a new repeat, numbered L + 1 or
+        from the count, as before. Finished is the last
+        repeat, which the one before may already be; after a finished one
+        comes a new repeat, numbered above it.
+
+        A group with no drop in `previous` (none after a restart, or never
+        listed in this session) is numbered by the same rules after what
+        an earlier session saved for it, `persisted` ({(campaign ID, group
+        ID): FinishedDropRepeat}, see __note_repeat_drop_ids), when that
+        fits the listing (see __saved_repeat), so a restart keeps one ID
+        per repeat whichever way Twitch counts (#353). Only the numbers
+        come from it: it is no drop, and stays out of earlier_drops."""
+        campaign_id = str(stored.get("id") or "")
+        before = {}
+        if previous is not None:
+            # A listing can leave a group out for a while (Twitch reports no
+            # progress on it): its last drop is kept for when it is back.
+            before = {
+                **(previous["_watch_reward"].get("earlier_drops") or {}),
+                **{
+                    drop["_reward_group"]["id"]: drop
+                    for drop in previous.get("timeBasedDrops") or []
+                },
+            }
+            listed = {
+                drop["_reward_group"]["id"]
+                for drop in stored.get("timeBasedDrops") or []
+            }
+            stored["_watch_reward"]["earlier_drops"] = {
+                group_id: drop
+                for group_id, drop in before.items()
+                if group_id not in listed
+            }
         for drop in stored.get("timeBasedDrops") or []:
             group = drop["_reward_group"]
             earlier = before.get(group["id"])
             number = group.get("repeat")
-            if earlier is None or number is None:
+            if number is None:
                 continue
-            was = earlier["_reward_group"]
+            if earlier is not None:
+                was = earlier["_reward_group"]
+            else:
+                was = Twitch.__saved_repeat(persisted, campaign_id, group)
+                if was is None:
+                    continue
             last = was.get("repeat")
             if last is None:
                 continue
             counted = group.get("grants", 0) - was.get("grants", 0)
+            claimable = group.get("claimable") is True
+            was_claimable = was.get("claimable") is True
             if group.get("finished") is True:
-                same_repeat = last >= number
+                if last >= number:
+                    number = last
             elif was.get("finished") is True:
-                same_repeat = False
-            elif group.get("claimable") is True:
-                same_repeat = counted == 0 or (
-                    counted == 1 and was.get("claimable") is not True
-                )
-            else:
-                same_repeat = counted == 0 and was.get("claimable") is not True
-            if same_repeat:
-                number = last
-            elif group.get("finished") is not True:
                 number = max(number, last + 1)
+            else:
+                if counted < 0:
+                    moved = 1
+                elif claimable and not was_claimable:
+                    moved = max(counted - 1, 0)
+                elif was_claimable and not claimable:
+                    moved = max(counted, 1)
+                else:
+                    moved = counted
+                number = last if moved == 0 else max(number, last + moved)
             group["repeat"] = number
             drop["id"] = repeat_drop_id(group["id"], number)
             drop["name"] = repeat_drop_name(group["name"], number, group["times"])
@@ -9510,20 +12491,51 @@ class Twitch(object):
         A window that closes before its minutes are in takes them with it,
         and the next one counts from zero under the same drop ID: no repeat
         was granted. Progress is only saved when it rises, so the report
-        would keep the old window's minutes until the new one passed them."""
+        would keep the old window's minutes until the new one passed them.
+
+        A window started over has fewer minutes than the one before, or,
+        read once the new one has more, a later deadline than the one
+        before, which has passed. What was saved for the drop is of the
+        window before either way, the minute watcher's minutes (which can
+        be ahead of the record) too, and a closed quest's drop is failed at
+        the most minutes saved for it (see __newest_saved_drop_minutes).
+
+        A group the listing before left out (see __keep_repeat_drop_ids) is
+        compared with its drop as last listed: back in a later window, its
+        drop keeps its ID, and what was saved for it is of the window
+        before. The previous listing's own drops come first."""
         if previous is None:
             return
         before = {
-            str(drop["id"]): (drop.get("self") or {}).get("currentMinutesWatched") or 0
-            for drop in previous.get("timeBasedDrops") or []
+            str(drop["id"]): (
+                (drop.get("self") or {}).get("currentMinutesWatched") or 0,
+                self.__parse_twitch_datetime(drop.get("endAt")),
+            )
+            for drop in [
+                *(previous["_watch_reward"].get("earlier_drops") or {}).values(),
+                *(previous.get("timeBasedDrops") or []),
+            ]
         }
+        read_at = utc_now()
+
+        def started_over(drop):
+            group = drop["_reward_group"]
+            if group.get("claimable") is True or group.get("finished") is True:
+                return False
+            minutes, ended_at = before.get(str(drop["id"]), (0, None))
+            if ((drop.get("self") or {}).get("currentMinutesWatched") or 0) < minutes:
+                return True
+            ends_at = self.__parse_twitch_datetime(drop.get("endAt"))
+            return (
+                ended_at is not None
+                and ends_at is not None
+                and ended_at <= read_at < ends_at
+            )
+
         restarted = {
             str(drop["id"])
             for drop in stored.get("timeBasedDrops") or []
-            if drop["_reward_group"].get("claimable") is not True
-            and drop["_reward_group"].get("finished") is not True
-            and ((drop.get("self") or {}).get("currentMinutesWatched") or 0)
-            < before.get(str(drop["id"]), 0)
+            if started_over(drop)
         }
         # When each drop started over, kept while a copy from before can
         # still be around (see __reward_snapshot_is_stale).
@@ -9538,22 +12550,43 @@ class Twitch(object):
             },
             **{drop_id: now for drop_id in restarted},
         }
-        if not restarted:
+        self.__forget_saved_drop_snapshots(restarted)
+
+    def __forget_saved_drop_snapshots(self, drop_ids):
+        """Forget what was last saved to the report for these drops, so
+        that their next snapshot is saved whatever its minutes. Called with
+        the report-order and watch-reward locks held."""
+        if not drop_ids:
             return
         # Keys are the drop ID alone (the watcher's) or start with it and a
-        # separator (see __drop_tracking_key).
+        # separator (see __drop_tracking_key), and are indexed by that drop
+        # ID (see SavedDropMarks). A drop ID that is no string matches no
+        # key, as before the index.
         for saved in (
             getattr(self, "drop_progress_last_saved", None),
             getattr(self, "drop_status_last_saved", None),
         ):
-            for key in list(saved or {}):
-                if str(key).split("|", 1)[0] in restarted:
+            if not saved:
+                continue
+            for drop_id in drop_ids:
+                for key in saved.keys_of(drop_id):
                     saved.pop(key, None)
 
-    def __request_watch_reward_groups(self, campaign_id):
+    def __request_watch_reward_groups(self, campaign_id, lane_waits=None):
         """A reward campaign converted from Twitch's answer about its reward
-        groups, which carries no progress. None when Twitch does not answer
-        or watching earns nothing in it."""
+        groups, which carries no progress, why watching earns nothing in it
+        (see unwatchable_reward_groups), and whether some of its groups
+        failed: (campaign, {}, failed) when watching earns something,
+        (None, reasons, False) when it does not, and (None, None, None)
+        when Twitch does not answer with the campaign. When part of what
+        converting a group reads failed (see __failed_reward_groups), the
+        other groups are converted all the same, marked
+        "groups_incomplete", and with none of them to watch for the answer
+        is (None, None, True).
+
+        lane_waits, a dict when given, gets the lanes the answer was
+        converted with: [known, lane] (see SelectedLanes.lane_of) for each
+        track its groups name with a lane."""
         request = copy.deepcopy(GQLOperations.RewardCampaignDetails)
         request["variables"] = {"id": campaign_id}
         try:
@@ -9566,70 +12599,586 @@ class Twitch(object):
                 f"{error}",
                 level=logging.DEBUG,
             )
-            return None
+            return None, None, None
         data = response.get("data") if isinstance(response, dict) else None
-        if not isinstance(data, dict):
+        details = data.get("dropsCampaign") if isinstance(data, dict) else None
+        if not isinstance(details, dict):
+            return None, None, None
+        # One read of the selected lanes for the error check and the
+        # conversion, so the two can't disagree about a lane.
+        selections = getattr(self, "reward_track_selections", None)
+        selected = selections.snapshot() if selections is not None else None
+        converted = self.__convert_reward_groups(response, details, selected)
+        if converted is None:
+            return None, None, None
+        # The conversion noted the campaign's tracks: a read of them may be
+        # due now (on a cold start, the first). What it finds counts for
+        # this answer too, converted again with it: left as converted
+        # before the read, a quest whose lane the read found selected would
+        # read as waiting for one, and not be looked up again for
+        # WATCH_REWARD_LOOKUP_RETRY_SECONDS.
+        self.__refresh_track_selections()
+        if selections is not None:
+            refreshed = selections.snapshot()
+            if refreshed.lanes() != selected.lanes():
+                selected = refreshed
+                converted = self.__convert_reward_groups(response, details, selected)
+                if converted is None:
+                    return None, None, None
+        details, campaign, incomplete = converted
+        if lane_waits is not None and selected is not None:
+            # The lanes this answer was converted with, on each track a group
+            # names with a lane (see __wake_waiting_lane_lookups).
+            lane_waits.update(
+                {
+                    track: list(selected.lane_of(track))
+                    for track in laned_tracks(details.get("rewardGroups"))
+                }
+            )
+        if campaign is not None:
+            # The groups that loaded are watched for as before. One that
+            # failed may count in other categories: the record says so
+            # until an answer has them all (see
+            # __recheck_watch_reward_categories).
+            campaign["_watch_reward"]["groups_incomplete"] = incomplete
+            return campaign, {}, incomplete
+        if incomplete:
+            return None, None, True
+        return None, unwatchable_reward_groups(details, selected), False
+
+    def __convert_reward_groups(self, response, details, selected):
+        """A RewardCampaignDetails answer (whose dropsCampaign is details)
+        converted with one read of the selected lanes (selected, a snapshot;
+        None when not read), its error check included: (the details as
+        converted, the campaign or None, whether some groups failed), or
+        None when the answer says nothing of its groups (see
+        __failed_reward_groups)."""
+        # A field that failed comes back null: a group missing, or its
+        # criteria, is no answer about what watching can earn.
+        groups = details.get("rewardGroups")
+        failed = self.__failed_reward_groups(response.get("errors"), details, selected)
+        if failed is None or not isinstance(groups, list):
             return None
-        return campaign_from_reward_groups(data.get("dropsCampaign"))
+        incomplete = bool(failed)
+        if incomplete:
+            # Converted without the groups that failed, rather than from
+            # what of them came back (a group limited to channels by ID
+            # whose channels failed would read as open to every channel).
+            details = {
+                **details,
+                "rewardGroups": [
+                    None if index in failed else group
+                    for index, group in enumerate(groups)
+                ],
+            }
+        campaign = campaign_from_reward_groups(details, track_selections=selected)
+        return details, campaign, incomplete
+
+    @staticmethod
+    def __failed_reward_groups(errors, details, track_selections=None):
+        """The indexes of the reward groups whose part of a
+        RewardCampaignDetails answer (whose dropsCampaign is details) can
+        have lost what converting them reads (see
+        reward_group_errors_matter), or None when an error can have lost
+        part of the campaign itself (its ID or dates) or names no field it
+        can be traced to. A group that came back null is failed whatever
+        field its error names (a field that cannot be null takes the group
+        with it). Errors on other fields (its game, a reward's image, a
+        field of a group that a rule reading none of the failed fields
+        leaves out anyway) fail nothing. track_selections are the selected
+        lanes (a snapshot) the conversion of the answer uses."""
+        groups = details.get("rewardGroups")
+        failed_fields = {}
+        for error in errors if isinstance(errors, list) else []:
+            path = error.get("path") if isinstance(error, dict) else None
+            if not isinstance(path, list) or len(path) < 2:
+                return None
+            if path[0] != "dropsCampaign":
+                return None
+            if path[1] != "rewardGroups":
+                if path[1] in ("id", "startAt", "endAt"):
+                    return None
+                continue
+            if len(path) < 3 or not isinstance(groups, list):
+                return None
+            index = path[2]
+            if (
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                or not 0 <= index < len(groups)
+            ):
+                return None
+            # A group that came back null failed as a whole.
+            failed_fields.setdefault(index, []).append(
+                path[3:] if isinstance(groups[index], dict) else []
+            )
+        # All of a group's failed fields at once: two of them can each look
+        # like what leaves the group out while the other is ignored. Whether
+        # a lane leaves a group out depends on the other groups' lanes; a
+        # failed track or lane fails its own group whatever else does.
+        choice_tracks = lane_choice_tracks(groups)
+        return {
+            index
+            for index, paths in failed_fields.items()
+            if [] in paths
+            or reward_group_errors_matter(
+                groups[index],
+                paths,
+                choice_tracks=choice_tracks,
+                track_selections=track_selections,
+            )
+        }
 
     def __recheck_watch_reward_categories(self, stored):
         """Add to a stored reward campaign the categories Twitch has given
         its groups since it was stored, asking at most once every
-        WATCH_REWARD_LOOKUP_RETRY_SECONDS.
+        WATCH_REWARD_LOOKUP_RETRY_SECONDS, or as soon as a lane picked
+        orders it (see __order_lane_reads).
 
         For a campaign no channel has reported in that time: none of its
         categories is configured, or none has a live channel, so nothing
         else would notice a configured category being added. (A channel's
         listing brings the categories with it.) With the category known,
         the evaluation reads the campaign from a channel there, which brings
-        the rest."""
-        details = stored["_watch_reward"]
-        checked_at = details.get("categories_checked_at") or details.get("read_at")
-        if (time.time() - (checked_at or 0)) < WATCH_REWARD_LOOKUP_RETRY_SECONDS:
-            return
-        details["categories_checked_at"] = time.time()
-        campaign = self.__request_watch_reward_groups(str(stored["id"]))
-        if campaign is None:
-            return
+        the rest.
+
+        Returns the record stored now, which a channel listing may have
+        replaced while the lookup was on its way, or None when there is
+        none any more."""
+        campaign_id = str(stored["id"])
+        with _watch_reward_lock(self):
+            # The record stored now: a channel listing may have replaced the
+            # one this evaluation read.
+            stored = self.__watch_reward_campaigns().get(campaign_id)
+            if stored is None:
+                return None
+            details = stored["_watch_reward"]
+            lane_read = self.__lane_read(campaign_id)
+            if lane_read is not None and not lane_read["lookup"]:
+                lane_read = None
+            # Taken here, so that two evaluations don't both ask and the
+            # older answer can't land after the newer one.
+            if lane_read is not None:
+                # The groups of the lane picked may count in a category the
+                # record doesn't have.
+                if not Twitch.__lane_read_due(lane_read, "lookup"):
+                    return stored
+                self.__note_lane_read_tried(campaign_id, lane_read, "lookup")
+            else:
+                checked_at = details.get("categories_checked_at") or details.get(
+                    "read_at"
+                )
+                if (
+                    time.time() - (checked_at or 0)
+                ) < WATCH_REWARD_LOOKUP_RETRY_SECONDS:
+                    return stored
+            details["categories_checked_at"] = time.time()
+            request_order = next(_WATCH_REWARD_REQUEST_ORDER)
+        campaign, _, incomplete = self.__request_watch_reward_groups(campaign_id)
+        with _watch_reward_lock(self):
+            current = self.__watch_reward_campaigns().get(campaign_id)
+            if lane_read is not None:
+                self.__lane_lookup_done(campaign_id, request_order, incomplete)
+            if incomplete is not None:
+                _, groups_incomplete = self.__note_groups_word(
+                    campaign_id, request_order, incomplete
+                )
+                if current is not None:
+                    self.__set_groups_incomplete(current, groups_incomplete)
+            if (
+                current is None
+                # No answer: nothing learnt about its groups.
+                or incomplete is None
+                # A listing requested after the lookup stored the record:
+                # its word on the groups is the newer one.
+                or (current["_watch_reward"].get("request_order") or 0) > request_order
+            ):
+                return current
+            details = current["_watch_reward"]
+            details["categories_checked_at"] = time.time()
+            if campaign is not None:
+                known_ids = {
+                    category["id"] for category in details.get("categories") or []
+                }
+                added = [
+                    category
+                    for category in campaign["_watch_reward"].get("categories") or []
+                    if category["id"] not in known_ids
+                ]
+                if added:
+                    details["categories"] = (
+                        list(details.get("categories") or []) + added
+                    )
+                self.__take_lane_tracks(campaign["_watch_reward"], details)
+            # Whether every group answered this time, whatever was left to
+            # watch for: a group may have been added since that failed now,
+            # and one that failed before may have answered. A newer recheck
+            # that answered first keeps its order (its categories are kept
+            # too), so an older listing doesn't count as newer than it.
+            details["groups_order"] = max(
+                details.get("groups_order") or 0, request_order
+            )
+            return current
+
+    def __note_groups_word(self, campaign_id, request_order, incomplete):
+        """Record what an answer about a quest's reward groups, requested
+        as request_order, said: whether some of them failed. Return the
+        newest such word, (order, incomplete): an answer requested before
+        one already recorded changes nothing. The caller holds
+        watch_reward_lock."""
+        words = getattr(self, "watch_reward_groups_word", None)
+        if words is None:
+            words = self.watch_reward_groups_word = {}
+        current = words.get(campaign_id)
+        if current is None or current[0] < request_order:
+            words[campaign_id] = (request_order, incomplete is True)
+        return words[campaign_id]
+
+    @staticmethod
+    def __set_groups_incomplete(record, incomplete):
+        details = record["_watch_reward"]
+        if (details.get("groups_incomplete") is True) is not incomplete:
+            details["groups_incomplete"] = incomplete
+
+    @staticmethod
+    def __take_groups_word(source, target):
+        """Give the target record the source record's word on the reward
+        groups: whether some failed, as of which request, and the
+        categories it found (added to the target's). Values are replaced,
+        not changed in place (see __remember_watch_reward_campaign)."""
+        source_details = source["_watch_reward"]
+        details = target["_watch_reward"]
         known_ids = {category["id"] for category in details.get("categories") or []}
-        added = [
+        details["categories"] = list(details.get("categories") or []) + [
             category
-            for category in campaign["_watch_reward"].get("categories") or []
+            for category in source_details.get("categories") or []
             if category["id"] not in known_ids
         ]
-        if added:
-            details["categories"] = list(details.get("categories") or []) + added
+        details["groups_incomplete"] = source_details.get("groups_incomplete") is True
+        details["groups_order"] = source_details.get("groups_order") or 0
+        Twitch.__take_lane_tracks(source_details, details)
 
-    def __load_watch_reward_campaign(self, listing):
+    @staticmethod
+    def __take_lane_tracks(source_details, details):
+        """Add the laned tracks one answer about a quest found (its
+        "_watch_reward" "lane_tracks", see campaign_from_reward_groups) to
+        those of the record whose details are `details`, replacing the value:
+        following a track the quest no longer names only reads it in vain,
+        while missing one would leave a lane picked on it unnoticed."""
+        added = set(source_details.get("lane_tracks") or ()) - set(
+            details.get("lane_tracks") or ()
+        )
+        if added:
+            details["lane_tracks"] = sorted(
+                set(details.get("lane_tracks") or ()) | added
+            )
+
+    def __load_watch_reward_campaign(self, listing, listing_order=None):
         """The stored record of a reward campaign the dashboard lists as
         earned by watching, looking up its reward groups when it was never
-        seen on a channel. None when Twitch does not answer, or when watching
-        earns nothing in it."""
+        seen on a channel, and what that lookup said (an entry of
+        watch_reward_unwatchable).
+
+        The record is None when Twitch does not answer, or when watching
+        earns nothing in it. What the lookup said is None when no lookup
+        was sent; for one that Twitch did not answer it is what an earlier
+        answer said, if one did. listing_order is the request order of the
+        listing that says it asks for watch time (the lookup's own when not
+        given)."""
         campaign_id = str(listing.get("id") or "")
         known = self.__watch_reward_campaigns().get(campaign_id)
         if known is not None:
-            return known
+            return known, None
         failures = getattr(self, "watch_reward_lookup_failures", None)
         if failures is None:
             failures = self.watch_reward_lookup_failures = {}
         failed_at = failures.get(campaign_id)
-        if (
-            failed_at is not None
-            and (time.time() - failed_at) < WATCH_REWARD_LOOKUP_RETRY_SECONDS
+        lane_read = self.__lane_read(campaign_id)
+        if failed_at is not None and (time.time() - failed_at) < (
+            # A lookup a lane picked ordered is tried again sooner when
+            # Twitch didn't answer it (see __order_lane_reads).
+            WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+            if lane_read is not None and lane_read["lookup"]
+            else WATCH_REWARD_LOOKUP_RETRY_SECONDS
         ):
-            return None
-        campaign = self.__request_watch_reward_groups(campaign_id)
+            if listing_order is None:
+                listing_order = next(_WATCH_REWARD_REQUEST_ORDER)
+            with _watch_reward_lock(self):
+                self.__note_watch_time_listing(campaign_id, listing_order)
+            return None, None
+        if lane_read is not None and lane_read["lookup"]:
+            with _watch_reward_lock(self):
+                # Made now: should only part of the answer come, the record
+                # it stores is not looked up again before the retry is due
+                # (see __recheck_watch_reward_categories).
+                self.__note_lane_read_tried(campaign_id, lane_read, "lookup")
+        request_order = next(_WATCH_REWARD_REQUEST_ORDER)
+        if listing_order is None:
+            listing_order = request_order
+        lane_waits = {}
+        campaign, unwatchable, incomplete = self.__request_watch_reward_groups(
+            campaign_id, lane_waits
+        )
+        unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
+        if unwatchable_by_id is None:
+            unwatchable_by_id = self.watch_reward_unwatchable = {}
         if campaign is None:
-            failures[campaign_id] = time.time()
+            said = {
+                "order": request_order,
+                "listing": listing_order,
+                "groups": unwatchable,
+            }
+            if waits_for_lane_selection(unwatchable) and lane_waits:
+                # The lanes it waits on, as this answer was converted with
+                # them: a change on one of those tracks ends the wait for
+                # the next lookup (see __wake_waiting_lane_lookups).
+                said["lane_tracks"] = lane_waits
+            if incomplete is True:
+                # Twitch answered, but some of the groups failed: as new as
+                # its request, unlike an answer that didn't come.
+                said["answered"] = True
+            with _watch_reward_lock(self):
+                # Wait before looking it up again, unless a lane was picked
+                # since this lookup was sent (see __wake_waiting_lane_lookups):
+                # that ended the wait for the next one, which this lookup,
+                # converted with the lanes before, mustn't bring back.
+                wakes = getattr(self, "watch_reward_lane_wakes", None) or {}
+                if request_order > wakes.get(campaign_id, 0):
+                    failures[campaign_id] = time.time()
+                self.__lane_lookup_done(campaign_id, request_order, incomplete)
+                # A channel listing on another thread may have stored the
+                # campaign meanwhile; its record is the newer word.
+                known = self.__watch_reward_campaigns().get(campaign_id)
+                if incomplete is not None:
+                    # What it said of the groups counts all the same, for
+                    # that record or one stored from an older answer later.
+                    _, groups_incomplete = self.__note_groups_word(
+                        campaign_id, request_order, incomplete
+                    )
+                    if known is not None:
+                        self.__set_groups_incomplete(known, groups_incomplete)
+                current = unwatchable_by_id.get(campaign_id)
+                if known is None and self.__watch_reward_lookup_replaces(
+                    current,
+                    request_order,
+                    listing_order,
+                    unwatchable,
+                    answered=incomplete is True,
+                ):
+                    # The newest no-watch-time marker's order stays with
+                    # what replaces it, for a lookup still on its way.
+                    said["floor"] = (current or {}).get("floor") or 0
+                    if (
+                        incomplete is True
+                        and "lane_tracks" not in said
+                        and (current or {}).get("lane_tracks")
+                    ):
+                        # Some groups failed: the lane's may be among them,
+                        # so the quest still waits on the lanes it did. It
+                        # stays followed (see __follow_quest_lanes), and so
+                        # does the lookup a lane picked ordered, retried
+                        # soon (see __lane_lookup_done).
+                        said["lane_tracks"] = {
+                            **current["lane_tracks"],
+                            **lane_waits,
+                        }
+                    if (
+                        current is not None
+                        and current.get("asks_for_no_watch_time") is not True
+                    ):
+                        # The listing of a lookup it replaces still counts
+                        # as having asked for watch time.
+                        said["asked"] = max(
+                            current.get("asked") or 0,
+                            current.get("listing", current["order"]),
+                        )
+                    unwatchable_by_id[campaign_id] = said
+                elif known is None:
+                    current = self.__note_watch_time_listing(campaign_id, listing_order)
+                    if (
+                        unwatchable is None
+                        and current is not None
+                        and current.get("asks_for_no_watch_time") is not True
+                    ):
+                        said = current
+            if known is not None:
+                return known, None
+            name = listing.get("name") or campaign_id
+            if unwatchable is None:
+                # What an earlier answer said still stands for the log.
+                self.__log_drop_check(
+                    f"reward campaign '{name}' asks for watch time, but "
+                    + (
+                        "some of its reward groups failed to load"
+                        if incomplete is True
+                        else "Twitch did not answer with its reward groups"
+                    ),
+                    level=logging.DEBUG,
+                )
+                return None, said
+            reasons = ", ".join(
+                f"{reason} ({len(groups)})" if groups else reason
+                for reason, groups in unwatchable.items()
+            )
+            if waits_for_lane_selection(unwatchable):
+                self.__log_drop_check(
+                    f"reward campaign '{name}' asks for watch time, but every "
+                    "reward group in it is on a lane of a track where the "
+                    f"account picks one ({reasons}); waiting for a lane to be "
+                    "picked, skipping it",
+                    level=logging.DEBUG,
+                )
+                return None, said
             self.__log_drop_check(
-                f"reward campaign '{listing.get('name') or campaign_id}' asks "
-                "for watch time, but Twitch reported no reward group that "
-                "watching a category can earn; skipping it",
+                f"reward campaign '{name}' asks for watch time, but Twitch "
+                "reported no reward group that watching a category can "
+                f"earn ({reasons}); skipping it",
                 level=logging.DEBUG,
             )
-            return None
+            return None, said
         failures.pop(campaign_id, None)
-        return self.__remember_watch_reward_campaign(campaign)
+        # As of when it was requested: an older answer that comes back late
+        # doesn't undo what a newer one said of the groups.
+        record = self.__remember_watch_reward_campaign(
+            campaign, (time.time(), request_order)
+        )
+        with _watch_reward_lock(self):
+            # Its progress is read next (see __refresh_watch_reward_progress).
+            self.__lane_lookup_done(campaign_id, request_order, incomplete)
+        return record, None
+
+    def __note_watch_time_listing(self, campaign_id, listing_order):
+        """A listing requested as listing_order says the campaign asks for
+        watch time, and what the reward-group lookup said of it stands: a
+        listing requested before this one that says it asks for none leaves
+        it be (see __forget_watch_reward_lookup), and a marker such a listing
+        left gives way to it. Called with watch_reward_lock held; returns
+        the campaign's entry."""
+        unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
+        if unwatchable_by_id is None:
+            unwatchable_by_id = self.watch_reward_unwatchable = {}
+        current = unwatchable_by_id.get(campaign_id)
+        if current is None or listing_order < (current.get("floor") or 0):
+            return current
+        if current.get("asks_for_no_watch_time") is not True:
+            current = unwatchable_by_id[campaign_id] = {
+                **current,
+                "asked": max(current.get("asked") or 0, listing_order),
+            }
+        elif current.get("listing", current["order"]) < listing_order:
+            # Newer than the listing that said it asks for none: it does
+            # again, and what its groups are is not known.
+            current = unwatchable_by_id[campaign_id] = {
+                "order": listing_order,
+                "listing": listing_order,
+                "groups": None,
+                "floor": current.get("floor") or 0,
+            }
+        return current
+
+    @staticmethod
+    def __watch_reward_lookup_replaces(
+        previous, request_order, listing_order, groups, answered=False
+    ) -> bool:
+        """Whether a reward-group lookup sent as request_order, for a listing
+        requested as listing_order that says the campaign asks for watch
+        time, which found nothing to store (groups None: Twitch did not
+        answer, or, with answered, answered with groups that failed, which
+        an older answer doesn't replace either),
+        replaces what watch_reward_unwatchable holds for the campaign. Two
+        threads can ask at once, and the slower answer can be the older
+        one. Whether the campaign asks for watch time is as new as the
+        listing that says so; what its groups are, as the lookup."""
+        if previous is None:
+            return True
+        if listing_order < (previous.get("floor") or 0):
+            # Its listing was requested before one that said it asks for
+            # no watch time.
+            return False
+        if previous.get("asks_for_no_watch_time") is True:
+            # A listing requested after that one says it asks for watch
+            # time again.
+            return previous.get("listing", previous["order"]) < listing_order
+        if groups is None and not answered:
+            # An answer that says nothing keeps what an earlier one said,
+            # and takes the place of an older one that said nothing either.
+            # One whose groups failed says the earlier reasons may no longer
+            # hold: a group the earlier answer didn't have may be among them.
+            # Such an answer is kept, newer or not: in its place, an older
+            # answer's reasons would replace what it said.
+            return (
+                previous["groups"] is None
+                and previous.get("answered") is not True
+                and previous["order"] < request_order
+            )
+        if previous["groups"] is None and previous.get("answered") is not True:
+            # What it holds is no answer at all.
+            return True
+        return previous["order"] < request_order
+
+    def __reward_groups_may_count_here(self, campaign, slug_requested) -> bool:
+        """Whether a stored reward campaign's view, in a category that is
+        not configured, is all the record has because some of its groups
+        did not load: none of the categories it knows is configured, so a
+        missing group is the only way one could be."""
+        if not is_watch_reward_campaign(campaign):
+            return False
+        if campaign["_watch_reward"].get("groups_incomplete") is not True:
+            return False
+        return not any(
+            slug_requested(
+                self.__slugify(category.get("displayName") or category.get("name"))
+            )
+            for category in watch_reward_categories(campaign)
+            if category.get("displayName") or category.get("name")
+        )
+
+    def __watch_reward_lookup(self, campaign_id):
+        """What the reward-group lookup last said of a campaign that asks
+        for watch time (see watch_reward_unwatchable), or None."""
+        lookup = (getattr(self, "watch_reward_unwatchable", None) or {}).get(
+            campaign_id
+        )
+        if lookup is None or lookup.get("asks_for_no_watch_time") is True:
+            return None
+        return lookup
+
+    def __forget_watch_reward_lookup(self, campaign_id, listing_order=None):
+        """A listing, requested as listing_order, says the campaign asks for
+        no watch time: what the reward-group lookup said before no longer
+        holds, for later listings that leave out the requirements either.
+        A marker in its place keeps a lookup for a listing requested before
+        from bringing it back. What a lookup said for a listing requested
+        after this one (or since asked again for one) is the newer word,
+        and stays."""
+        unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
+        if unwatchable_by_id is None:
+            unwatchable_by_id = self.watch_reward_unwatchable = {}
+        with _watch_reward_lock(self):
+            if listing_order is None:
+                listing_order = next(_WATCH_REWARD_REQUEST_ORDER)
+            current = unwatchable_by_id.get(campaign_id)
+            if (
+                current is not None
+                and max(
+                    current.get("listing", current["order"]),
+                    current.get("asked") or 0,
+                )
+                > listing_order
+            ):
+                # Still, nothing sent before the listing comes back.
+                unwatchable_by_id[campaign_id] = {
+                    **current,
+                    "floor": max(current.get("floor") or 0, listing_order),
+                }
+                return
+            unwatchable_by_id[campaign_id] = {
+                "order": listing_order,
+                "listing": listing_order,
+                "groups": None,
+                "asks_for_no_watch_time": True,
+                "floor": listing_order,
+            }
 
     def __watch_reward_windows_opened(self, campaign) -> list:
         """When the windows opened that the stored campaign's record, read
@@ -9695,7 +13244,10 @@ class Twitch(object):
         channel whose listing fails or omits the campaign is followed by
         another, up to WATCH_REWARD_REFRESH_CHANNEL_LIMIT. When none answers
         the record is returned as it is, and the read is not tried again for
-        WATCH_REWARD_PROGRESS_REFRESH_SECONDS."""
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS. A read a lane picked ordered
+        (see __order_lane_reads) is made whatever the record's age and the
+        last attempt's, and then every WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        until a listing answers."""
         details = campaign["_watch_reward"]
         # A campaign whose groups are all finished is still read, less often:
         # a group Twitch reported no progress on (one unlocked by earning the
@@ -9704,14 +13256,29 @@ class Twitch(object):
             drop["_reward_group"].get("finished") is True
             for drop in campaign.get("timeBasedDrops") or []
         )
-        if (
-            details.get("progress_known") is True
-            and (time.time() - (details.get("read_at") or 0))
-            < (
-                WATCH_REWARD_FINISHED_REFRESH_SECONDS
-                if finished
-                else WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        if finished and details.get("locked_groups") is True:
+            # Sooner when the campaign ends before the hour is up.
+            read_after = self.__locked_group_read_seconds(
+                campaign, details.get("read_at") or 0
             )
+        elif finished:
+            read_after = WATCH_REWARD_FINISHED_REFRESH_SECONDS
+        else:
+            read_after = WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        campaign_id = campaign["id"]
+        # A lane picked orders a read (see __order_lane_reads), however
+        # recent the record or the last attempt: read before, it holds
+        # nothing of the lane's groups.
+        lane_read = self.__lane_read(str(campaign_id))
+        if lane_read is not None:
+            if not Twitch.__lane_read_due(lane_read, "progress"):
+                self.__retry_read_for_opened_window(campaign)
+                return campaign
+            with _watch_reward_lock(self):
+                self.__note_lane_read_tried(str(campaign_id), lane_read, "progress")
+        elif (
+            details.get("progress_known") is True
+            and (time.time() - (details.get("read_at") or 0)) < read_after
             # However recent, a record that still shows a repeat waiting to
             # be claimed after the next window opened says nothing about that
             # window.
@@ -9722,13 +13289,15 @@ class Twitch(object):
         # can run every few minutes: the category may simply have no live
         # channel, and each attempt costs a directory request per category.
         attempted_at = details.get("refresh_attempted_at") or 0
-        if (time.time() - attempted_at) < WATCH_REWARD_PROGRESS_REFRESH_SECONDS:
+        if (
+            lane_read is None
+            and (time.time() - attempted_at) < WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        ):
             # The refresh a window's opening called for can find the read
             # still backing off.
             self.__retry_read_for_opened_window(campaign)
             return campaign
         details["refresh_attempted_at"] = time.time()
-        campaign_id = campaign["id"]
         known = self.__watch_reward_campaigns()
         categories = sorted(
             details.get("categories") or [],
@@ -9744,6 +13313,7 @@ class Twitch(object):
         offset = (details.get("refresh_offset") or 0) % max(len(categories), 1)
         categories = categories[offset:] + categories[:offset]
         queried = 0
+        lookup_failed = False
         for tried, category in enumerate(
             categories[:WATCH_REWARD_REFRESH_CHANNEL_LIMIT], start=1
         ):
@@ -9754,6 +13324,8 @@ class Twitch(object):
             details["refresh_offset"] = offset + tried
             directory_slug = self.__get_game_directory_slug(category["id"])
             if not directory_slug:
+                # The request for it failed, as far as can be told here.
+                lookup_failed = True
                 continue
             try:
                 # Any channel in the category counts, with the Drops tag or
@@ -9762,6 +13334,7 @@ class Twitch(object):
                     directory_slug, directory_slug, drops_tag=False
                 )
             except CategoryLookupFailedException:
+                lookup_failed = True
                 continue
             game = (
                 (response.get("data") or {}).get("game")
@@ -9815,7 +13388,95 @@ class Twitch(object):
                 ):
                     return refreshed
         self.__retry_read_for_opened_window(campaign)
-        return known.get(campaign_id, campaign)
+        current = known.get(campaign_id, campaign)
+        with _watch_reward_lock(self):
+            # No channel answered, so no new record was stored to have the
+            # next read made.
+            self.__note_read_for_locked_reward_group(
+                current, details["refresh_attempted_at"]
+            )
+            unread = current["_watch_reward"].get("progress_known") is not True and (
+                queried or lookup_failed
+            )
+            if unread:
+                details["unread_retries"] = (details.get("unread_retries") or 0) + 1
+            if unread and details["unread_retries"] <= WATCH_REWARD_UNREAD_RETRIES:
+                # Never read yet, though channels are live there or could
+                # not be looked up: another may report it at the next read.
+                # Until one does nothing is watched for the campaign, so
+                # nothing but the ordinary refresh, hours off, would try.
+                # With no channel live the category is left to that refresh,
+                # like one with a Drop campaign.
+                self.__note_watch_reward_starts(
+                    {
+                        datetime.fromtimestamp(
+                            details["refresh_attempted_at"]
+                            + WATCH_REWARD_PROGRESS_REFRESH_SECONDS,
+                            timezone.utc,
+                        ).replace(tzinfo=None)
+                    }
+                )
+            if lane_read is not None and (queried or lookup_failed):
+                # The read a lane picked ordered found no answer, though
+                # channels are live there or could not be looked up: tried
+                # again soon. With none live, the next evaluation makes it.
+                self.__retry_lane_read(str(campaign_id), lane_read["order"], "progress")
+        return current
+
+    def __note_read_for_locked_reward_group(self, campaign, since):
+        """Have the categories refreshed again
+        WATCH_REWARD_FINISHED_REFRESH_SECONDS after `since` (a timestamp), if
+        the campaign's record leaves out a group Twitch reported no progress
+        on and has nothing left to watch for. Called with the watch-reward
+        lock held.
+
+        Such a group can unlock once the others are earned, and only a
+        channel listing says so. Nothing else would have one read by then:
+        with every other group finished there is no window to wait for and
+        no reason to watch the category, and the ordinary refresh can be
+        hours off, later than the group can still be earned. A campaign
+        without such a group is left to the ordinary refresh."""
+        if campaign["_watch_reward"].get("locked_groups") is not True or any(
+            self.__reward_group_is_over(drop) is not True
+            for drop in campaign.get("timeBasedDrops") or []
+        ):
+            return
+        read_due = datetime.fromtimestamp(
+            since + self.__locked_group_read_seconds(campaign, since), timezone.utc
+        ).replace(tzinfo=None)
+        ends_at = self.__parse_twitch_datetime(campaign.get("endAt"))
+        if ends_at is not None and read_due >= ends_at:
+            return
+        self.__note_watch_reward_starts({read_due})
+
+    def __locked_group_read_seconds(self, campaign, since) -> int:
+        """How long after `since` (a timestamp) a campaign with nothing
+        left to watch for is read again for a group that can unlock:
+        WATCH_REWARD_FINISHED_REFRESH_SECONDS, or as soon as a progress read
+        when the campaign ends before that. A group unlocked in the
+        campaign's last hour would not be seen in time otherwise."""
+        long_read = datetime.fromtimestamp(
+            since + WATCH_REWARD_FINISHED_REFRESH_SECONDS, timezone.utc
+        ).replace(tzinfo=None)
+        ends_at = self.__parse_twitch_datetime(campaign.get("endAt"))
+        if ends_at is not None and long_read >= ends_at:
+            return WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        return WATCH_REWARD_FINISHED_REFRESH_SECONDS
+
+    def __reward_group_is_over(self, drop) -> bool:
+        """Whether nothing more can be earned in a stored reward drop's
+        group: Twitch reports it so, or accepted the claim of its last
+        repeat. The record keeps saying "claimable" after that claim, until
+        a listing replaces it."""
+        group = drop["_reward_group"]
+        if group.get("finished") is True:
+            return True
+        number = group.get("repeat")
+        return (
+            group.get("claimable") is True
+            and (number is None or number >= (group.get("times") or 1) - 1)
+            and str(drop["id"]) in (getattr(self, "accepted_drop_ids", None) or ())
+        )
 
     def __store_listed_watch_rewards(self, campaigns, requested=None) -> list:
         """A channel listing's campaigns, with each watch-earned reward
@@ -9826,12 +13487,609 @@ class Twitch(object):
         is started right away: the next full campaign sync can be minutes
         off, and the campaign may end before it."""
         listed = []
+        stored_now = []
         for campaign in campaigns:
             stored = self.__remember_watch_reward_campaign(campaign, requested)
             listed.append(stored or campaign)
             if stored is not None:
-                self.__claim_watch_reward_drops_soon(stored)
+                stored_now.append(stored)
+        # Once all are stored: the claim thread takes the reward with the
+        # least time left first, of those stored when it starts.
+        for stored in stored_now:
+            self.__claim_watch_reward_drops_soon(stored)
         return listed
+
+    def __note_listing_word(self, listing_order, campaigns):
+        """Record what an account-wide listing (the Drops dashboard, or the
+        listing query), requested as listing_order, says of the campaigns it
+        returned: whether it names each as open or as not open (closed early
+        or ended; this is what "named closed" means elsewhere). Each listing
+        helper returns one entry per ID. One that has not started yet is
+        not named: Twitch has not closed it.
+
+        Only what it says of a quest counts (see __quest_named_closed). A
+        quest is a campaign the listing tags as a reward campaign, or one
+        known as a quest (a stored record, a listing that tagged it, or what
+        the reward-group lookup said of it), whichever field the listing
+        returned it in. A quest never seen before that a listing returns in
+        a field for Drop campaigns carries nothing that tells it from one:
+        its word is kept and counts once the campaign is known as a quest,
+        as when a channel's listing stores it later. Read as a quest, a Drop
+        campaign named as closed would be left out of the sync and of the
+        categories Twitch evaluated.
+
+        A listing requested before the one that last named a campaign
+        changes nothing of what it said, open or closed: two threads read
+        the listings, and the one that finishes last may have asked first.
+        Only its tag of the campaign as a quest still counts. A campaign a
+        listing leaves out stays as the last listing to name it left it.
+
+        Each word keeps the campaign's end date and when a listing last
+        named it, so that the record doesn't grow with every campaign any
+        listing ever returned: each listing, even one that is empty or names
+        only campaigns that have not started, drops the words that no
+        listing has named for more than WATCH_REWARD_LISTING_WORD_GRACE, on
+        campaigns that have no stored record (in watch_reward_campaigns or
+        watch_reward_unwatchable) and that ended more than as long ago or
+        have no end date. A campaign the listings still return keeps its
+        word, so the two listings' writes don't drop and restore it in turn.
+        So does one with a stored record, and one whose end date is still
+        to come or within the grace, such as an untagged word, which counts
+        once the campaign is known as a quest.
+
+        Each word in watch_reward_listing_word is a tuple of, in order:
+        the order of the newest listing to name the campaign; not_open,
+        whether that listing named it as not open; the name a listing gave
+        it; whether a listing tagged it as a quest; its end date; when a
+        listing last named it; and, while it is named as not open, when the
+        first listing to name it so (since it was last named open) did,
+        else None. The Drops report dates a closed quest's rows by it (see
+        __reconcile_quest_rows).
+
+        "Not open" covers a quest Twitch closed ahead of its end date and
+        one whose end date has passed. The listings can't tell the two
+        apart: they return quests with status UNKNOWN, ended ones included,
+        so a past end date is the only sign of the latter. Either way the
+        quest can't be earned any more, and a channel whose last check
+        counted it is to be checked again."""
+        now = utc_now()
+        named = {}
+        for campaign in campaigns or []:
+            if not isinstance(campaign, dict) or campaign.get("id") in [None, ""]:
+                continue
+            campaign_id = str(campaign["id"])
+            starts_at = self.__parse_twitch_datetime(
+                campaign.get("startsAt") or campaign.get("startAt")
+            )
+            if starts_at is not None and now < starts_at:
+                continue
+            # Closed early or ended: see the docstring.
+            not_open = self.__is_open_drop_campaign(campaign) is not True
+            named[campaign_id] = (
+                not_open,
+                campaign.get("name"),
+                campaign.get("_is_reward_campaign") is True,
+                self.__parse_twitch_datetime(
+                    campaign.get("endsAt") or campaign.get("endAt")
+                ),
+            )
+        if not named:
+            # Nothing to record, but the stale words still go: a listing
+            # that is empty, or names only campaigns that have not started,
+            # would otherwise keep them for as long as no other listing
+            # names a started campaign. Replaced only when one goes. Under
+            # the report-order lock too, as below.
+            with _drop_report_order_lock(self), _watch_reward_lock(self):
+                current = getattr(self, "watch_reward_listing_word", None) or {}
+                stale = self.__stale_listing_words(current, now)
+                if stale:
+                    words = dict(current)
+                    for campaign_id in stale:
+                        del words[campaign_id]
+                    self.watch_reward_listing_word = words
+            return
+        changed = []
+        # Under the report-order lock too: a quest's report rows are decided
+        # on its word (see __reconcile_quest_rows), and a row checked against
+        # it is written before the word changes, as for a stored record (see
+        # __remember_watch_reward_campaign). So a listing waits for a row
+        # being written; the publish and reconcile below come after both
+        # locks are released.
+        with _drop_report_order_lock(self), _watch_reward_lock(self):
+            # Replaced, never changed in place: readers take it without a
+            # lock (see __quest_named_closed).
+            words = dict(getattr(self, "watch_reward_listing_word", None) or {})
+            for campaign_id, (not_open, name, tagged, ends_at) in named.items():
+                previous = words.get(campaign_id)
+                if previous is not None and previous[0] > listing_order:
+                    # Whether it is a quest doesn't change between listings:
+                    # an older one that tagged it still says so, whatever
+                    # the newer one said of it. It still named the campaign,
+                    # and gives its end date if the newer one gave none.
+                    words[campaign_id] = (
+                        *previous[:3],
+                        previous[3] or tagged,
+                        ends_at if previous[4] is None else previous[4],
+                        now,
+                        previous[6],
+                    )
+                    if tagged and not previous[3] and previous[1]:
+                        changed.append(campaign_id)
+                    continue
+                words[campaign_id] = (
+                    listing_order,
+                    not_open,
+                    name if name is not None else (previous or (0, False, None))[2],
+                    tagged or (previous is not None and previous[3]),
+                    (
+                        ends_at
+                        if ends_at is not None or previous is None
+                        else previous[4]
+                    ),
+                    now,
+                    # Named not open since the first listing of this run
+                    # that did; open, it has no such time.
+                    (
+                        (
+                            previous[6]
+                            if previous is not None
+                            and previous[1]
+                            and previous[6] is not None
+                            else now
+                        )
+                        if not_open
+                        else None
+                    ),
+                )
+                if (previous is not None and previous[1]) is not not_open:
+                    changed.append(campaign_id)
+            self.__prune_listing_words(words, now)
+            self.watch_reward_listing_word = words
+        for campaign_id in changed:
+            if self.__known_quest(campaign_id):
+                # Its rows in the progress cache, which the channel pick
+                # reads, follow at once: the next inventory read can be
+                # minutes off.
+                self.__publish_watch_reward_progress(campaign_id)
+                # And so do its rows in the Drops report.
+                self.__reconcile_quest_rows(campaign_id)
+        # A listing that names a stored quest as before changes nothing, but
+        # tries again a write of its rows that did not go through; one that
+        # did is not made again.
+        self.__reconcile_quests_rows(
+            campaign_id for campaign_id in named if campaign_id not in changed
+        )
+
+    def __stale_listing_words(self, words, now) -> list:
+        """The IDs in `words` (a listing-word dict, read under the
+        watch_reward lock) of campaigns that no listing has named for more
+        than WATCH_REWARD_LISTING_WORD_GRACE before `now`, that have no
+        stored record, and that ended more than as long ago or have no end
+        date: Twitch ended them, by their end date if not before, or the
+        listings stopped returning them, and no record of the miner reads
+        them any more. A campaign with an end date still to come (or within
+        the grace) keeps its word however long the listings leave it out.
+        A word that doesn't say when a listing last named it is kept."""
+        cutoff = now - WATCH_REWARD_LISTING_WORD_GRACE
+        records = [
+            getattr(self, "watch_reward_campaigns", None) or {},
+            getattr(self, "watch_reward_unwatchable", None) or {},
+        ]
+        return [
+            campaign_id
+            for campaign_id, word in words.items()
+            if word[5] is not None
+            and word[5] < cutoff
+            and (word[4] is None or word[4] < cutoff)
+            and not any(campaign_id in stored for stored in records)
+        ]
+
+    def __prune_listing_words(self, words, now):
+        """Drop from `words` (a listing-word dict being rebuilt under the
+        watch_reward lock) the stale words (see __stale_listing_words)."""
+        for campaign_id in self.__stale_listing_words(words, now):
+            del words[campaign_id]
+
+    def __word_is_on_a_quest(self, campaign_id, word) -> bool:
+        """Whether a listing's word on the campaign is on a quest: the
+        listing tagged it as one, or it is known as one now (a stored
+        record, or what the reward-group lookup said of it)."""
+        return word[3] is True or any(
+            campaign_id in (records or {})
+            for records in (
+                getattr(self, "watch_reward_campaigns", None),
+                getattr(self, "watch_reward_unwatchable", None),
+            )
+        )
+
+    def __quests_named_closed(self) -> dict:
+        """The quests the newest listing to name them named as not open
+        (closed early or ended), by ID, with the name a listing gave each."""
+        words = getattr(self, "watch_reward_listing_word", None) or {}
+        return {
+            campaign_id: word[2]
+            for campaign_id, word in words.items()
+            if word[1] and self.__word_is_on_a_quest(campaign_id, word)
+        }
+
+    def __without_quests_named_closed(self, campaigns) -> list:
+        """`campaigns` (dicts or Campaign entities) without the quests the
+        newest listing to name them named as not open (closed early or
+        ended): a channel may still list them, and a stored record may still
+        have an end date to come, but they can't be earned any more."""
+        return [
+            campaign
+            for campaign in campaigns
+            if not self.__quest_named_closed(
+                campaign.get("id")
+                if isinstance(campaign, dict)
+                else getattr(campaign, "id", None)
+            )
+        ]
+
+    def __quest_named_closed(self, campaign_id) -> bool:
+        """Whether the newest listing to name the quest named it as not
+        open: closed early (ahead of the end date its record may still
+        have) or ended (see __note_listing_word).
+
+        Read without a lock, so that any thread can ask whatever locks it
+        holds: the record is replaced whole, never changed in place (see
+        __note_listing_word)."""
+        campaign_id = str(campaign_id)
+        word = (getattr(self, "watch_reward_listing_word", None) or {}).get(campaign_id)
+        return (
+            word is not None
+            and word[1] is True
+            and self.__word_is_on_a_quest(campaign_id, word)
+        )
+
+    def __known_quest(self, campaign_id) -> bool:
+        """Whether the campaign is known as a quest (reward campaign): it has
+        a stored record, a listing tagged it as one, or the reward-group
+        lookup said it can't be watched. Read without a lock: a lookup in
+        each dict, as __quest_named_closed reads the listing record."""
+        campaign_id = str(campaign_id)
+        word = (getattr(self, "watch_reward_listing_word", None) or {}).get(campaign_id)
+        return self.__word_is_on_a_quest(
+            campaign_id, word or (0, False, None, False, None, None, None)
+        )
+
+    def __quest_closed_at(self, campaign_id) -> datetime:
+        """When the quest named as not open closed, as far as the listings
+        tell: its end date, if that has passed, else when the first listing
+        to name it as not open did. Never later than now."""
+        word = (getattr(self, "watch_reward_listing_word", None) or {}).get(
+            str(campaign_id)
+        )
+        times = [utc_now()]
+        if word is not None:
+            times.extend(when for when in (word[4], word[6]) if when is not None)
+        return min(times)
+
+    def __quest_listing_generation(self, campaign_id) -> tuple:
+        """What __reconcile_quest_rows decides a quest's rows on, of what
+        the listings said of it: whether it is named closed and, if so, when
+        it closed as __quest_closed_at gives it (without now, which moves).
+        A listing naming it again as before, open or closed since the same
+        time, leaves it as it is; a closure after a reopening does not.
+        Read without a lock, as __quest_named_closed."""
+        if not self.__quest_named_closed(campaign_id):
+            return (False, None)
+        word = (getattr(self, "watch_reward_listing_word", None) or {}).get(
+            str(campaign_id)
+        )
+        times = [when for when in (word[4], word[6]) if when is not None]
+        return (True, min(times) if times else None)
+
+    def __reconcile_quest_rows(self, campaign_id):
+        """Bring the Drops report rows of a stored quest's drops not earned
+        in line with what the newest listing to name it said.
+
+        - Named as not open (closed early or ended), a drop's row is failed,
+          dated by when it closed (see __quest_closed_at). The sync leaves
+          such a quest out (see __watch_reward_progress_entries), and a row
+          of it in progress is stale (see __reward_snapshot_is_stale), so
+          nothing else would end the row it already has: one closed early
+          keeps an end date to come, and the dashboard would show it as
+          active, in progress, for good. A drop whose minutes are in by the
+          newest minutes saved for it was earned, not failed, and is left as
+          it is.
+        - Named as open again, a drop whose row this failed, and whose
+          deadline is still to come, is written again at the status its
+          minutes give (in progress, or captured once they are in) with its
+          own end date. Nothing else would: its minutes have not moved.
+
+        Either row has the newest minutes saved for the drop in this window
+        (see __newest_saved_drop_minutes): the minute watcher can be ahead
+        of the record. A drop captured, waiting to be claimed, with its
+        claim accepted, or known as earned is left as it is. The drop of a
+        group the newest listing left out, as last listed, is included (see
+        __omitted_quest_drops), under the same campaign and category, so
+        its row is the one the sync or the watcher wrote.
+
+        Each row is written once: a snapshot already saved with the same
+        status and minutes is not saved again (see
+        __should_save_drop_snapshot), so this costs no write once it has
+        gone through, and is called for every listing naming a stored quest
+        and every sync pass (see __reconcile_quests_rows). A write that
+        fails leaves what was saved for the row, and the drop's rows in the
+        in-memory report, as they were before it (see
+        __restore_drop_report_rows), as the file is: the next of them tries
+        it again, and memory never holds a status the file does not, which
+        no later reconcile would put right once the quest's word turned
+        back. A drop saved in several writes (one per variant, each its own
+        file replace) is rolled back only for the variant whose write
+        failed (see __save_drop_snapshot_from_dict): memory and the file
+        agree on each row, and the next try writes the variants not
+        written.
+
+        What it decides on (the listings' word, see
+        __quest_listing_generation, and the stored record) is read before
+        the report-order lock. A listing or a record stored meanwhile
+        changes it, and runs this itself afterwards: each row is written
+        only while both are as they were read, and this gives up at the
+        first that is not, so a closure read before a reopening never fails
+        a row by its own closure time after a later one. Both are stored
+        under the report-order lock (see __note_listing_word and
+        __remember_watch_reward_campaign), so neither changes between the
+        check and the write.
+
+        Called with no lock held: the write takes the report's locks in
+        order (see __save_drop_snapshot_if_new)."""
+        if any(
+            getattr(self, name, None) is None
+            for name in (
+                "analytics_mutex",
+                "drop_progress_last_saved",
+                "drop_status_last_saved",
+            )
+        ):
+            # No report to write (a Twitch built without __init__).
+            return
+        campaign_id = str(campaign_id)
+        generation = self.__quest_listing_generation(campaign_id)
+        closed = generation[0]
+        closed_at = self.__quest_closed_at(campaign_id)
+        with _watch_reward_lock(self):
+            stored = self.__watch_reward_campaigns().get(campaign_id)
+            if stored is None:
+                return
+            drops = [
+                *(stored.get("timeBasedDrops") or []),
+                *self.__omitted_quest_drops(stored, closed_at if closed else None),
+            ]
+            if not closed and not any(
+                self.__drop_saved_as_failed(str(drop["id"])) for drop in drops
+            ):
+                # Open, with no row failed: nothing to put back.
+                return
+            entries = self.__watch_reward_category_entries(
+                {**stored, "timeBasedDrops": drops}
+            )
+        accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
+        for entry in entries:
+            game = entry.get("game") or {}
+            category_name = game.get("displayName") or game.get("name") or "Unknown"
+            for drop_dict in entry["timeBasedDrops"]:
+                drop_id = str(drop_dict["id"])
+                drop_self = drop_dict.get("self") or {}
+                if (
+                    drop_self.get("isClaimed") is True
+                    or drop_dict["_reward_group"].get("claimable") is True
+                    or drop_id in accepted_ids
+                    or self.__is_reward_row_known_earned(drop_id)
+                ):
+                    continue
+                ends_at = self.__parse_twitch_datetime(drop_dict.get("endAt"))
+                if closed:
+                    if ends_at is None or closed_at < ends_at:
+                        drop_dict["endAt"] = closed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                elif (
+                    drop_dict["_reward_group"].get("finished") is True
+                    or ends_at is None
+                    or ends_at <= utc_now()
+                ):
+                    # Over: failed is what its row says, quest open or not.
+                    continue
+                # Decided and written under the report-order lock, as
+                # __save_drop_snapshot_if_new does (it is reentrant): the
+                # minutes read here are still the newest when the row is
+                # written, and what was saved for a row is put back as it
+                # was if its write fails.
+                with _drop_report_order_lock(self):
+                    with _watch_reward_lock(self):
+                        if (
+                            self.__quest_listing_generation(campaign_id) != generation
+                            or self.__watch_reward_campaigns().get(campaign_id)
+                            is not stored
+                        ):
+                            # A listing said otherwise meanwhile (closed
+                            # since another time, after a reopening, say), or
+                            # stored another record: what this decided on is
+                            # stale. Each of them brings the rows in line
+                            # itself, once it has stored its word or record.
+                            return
+                        if not closed and not self.__drop_saved_as_failed(drop_id):
+                            continue
+                        if drop_id in (
+                            getattr(self, "accepted_drop_ids", None) or ()
+                        ) or self.__is_reward_row_known_earned(drop_id):
+                            # Earned since it was read above: a claim Twitch
+                            # accepted meanwhile writes its own row.
+                            continue
+                        minutes = max(
+                            drop_self.get("currentMinutesWatched") or 0,
+                            self.__newest_saved_drop_minutes(drop_id),
+                        )
+                    if (
+                        closed
+                        and minutes >= (drop_dict.get("requiredMinutesWatched") or 0)
+                        and not drop_sub_requirement_unmet(drop_dict)
+                    ):
+                        # Earned by its minutes: reported captured, by the
+                        # sync or the watcher's claim.
+                        continue
+                    drop_self["currentMinutesWatched"] = minutes
+                    try:
+                        self.__save_drop_snapshot_from_dict(
+                            drop_dict,
+                            campaign_name_override=entry.get("name"),
+                            category_name_override=category_name,
+                            status_override="failed" if closed else None,
+                            # From failed, at the minutes it was failed at.
+                            status_change=not closed,
+                            # Recorded as saved, and stored in memory, before
+                            # the write is tried. Both are put back as they
+                            # were for a row not written, like the file: left
+                            # so, the next try would pass for one already
+                            # made, and memory would keep a status the file
+                            # does not have even once the quest's word turns
+                            # back (nothing is to be written then).
+                            restore_on_error=True,
+                        )
+                    except (OSError, ValueError) as error:
+                        self.__log_drop_check(
+                            f"unable to report the drop {drop_id} of "
+                            + (
+                                f"closed quest {campaign_id} as failed"
+                                if closed
+                                else f"quest {campaign_id} named open again"
+                            )
+                            + f": {error}",
+                            level=logging.DEBUG,
+                        )
+
+    def __omitted_quest_drops(self, stored, closed_at=None) -> list:
+        """The drops of the stored quest's groups the newest listing left
+        out (Twitch reported no progress on them), as last listed (see
+        __keep_repeat_drop_ids), whose rows __reconcile_quest_rows brings in
+        line too: nothing else writes them while the group is left out, and
+        a closed quest's would stay in progress for good.
+
+        `earlier_drops` holds one drop per group left out: the repeat it was
+        on when it was last listed. Earlier repeats of a group are not in
+        it, and neither is a group listed now. A drop waiting to be claimed,
+        claimed or known as earned is left out by the caller's own checks.
+
+        With `closed_at` (the quest named as not open), only a drop whose
+        window was still open when the quest closed: one whose deadline
+        passed before, while Twitch said nothing of its group, may have
+        been counted, or started over in a window not seen, and its row is
+        left as it is. Called with the watch-reward lock held."""
+        drops = []
+        for drop in (stored["_watch_reward"].get("earlier_drops") or {}).values():
+            if closed_at is not None:
+                ends_at = self.__parse_twitch_datetime(drop.get("endAt"))
+                if ends_at is not None and ends_at < closed_at:
+                    continue
+            drops.append(drop)
+        return drops
+
+    def __reconcile_quests_rows(self, campaign_ids=None):
+        """__reconcile_quest_rows for each stored quest, of `campaign_ids`
+        or all of them: a write of its rows that failed is tried again, and
+        one that went through is not made again. Called with no lock
+        held."""
+        stored = list(self.__watch_reward_campaigns())
+        for campaign_id in stored if campaign_ids is None else campaign_ids:
+            if str(campaign_id) in stored:
+                self.__reconcile_quest_rows(campaign_id)
+
+    def __drop_saved_as_failed(self, drop_id) -> bool:
+        """Whether a row of the drop was last saved to the report as failed.
+        Called with the watch-reward lock held."""
+        return any(
+            status == "failed"
+            # Indexed as __forget_saved_drop_snapshots says.
+            for status in self.drop_status_last_saved.items_of(drop_id).values()
+        )
+
+    def __newest_saved_drop_minutes(self, drop_id) -> int:
+        """The most minutes saved to the report for the drop, by the sync
+        or the minute watcher (-1 for none). Only of its window: a listing
+        that finds the window started over forgets what was saved for it
+        (see __forget_snapshots_of_restarted_drops), and a copy from before
+        that is not saved after it (see __reward_snapshot_is_stale). Nothing
+        else forgets it, a quest named open again included, so neither the
+        sync nor the watcher saves a lagging copy over minutes it saved
+        before (see __should_save_drop_snapshot). Called with the
+        report-order and watch-reward locks held."""
+        return max(
+            # Indexed as __forget_saved_drop_snapshots says.
+            self.drop_progress_last_saved.items_of(drop_id).values(),
+            default=-1,
+        )
+
+    def __saved_drop_snapshot_marks(self, drop_id) -> tuple:
+        """What was last saved to the report for the drop, for
+        __restore_saved_drop_snapshot_marks: read before each variant's
+        write (see __save_drop_snapshot_from_dict). Called with the
+        report-order and watch-reward locks held."""
+        return tuple(
+            saved.items_of(drop_id)
+            for saved in (self.drop_progress_last_saved, self.drop_status_last_saved)
+        )
+
+    def __restore_saved_drop_snapshot_marks(self, drop_id, marks):
+        """Put back what __saved_drop_snapshot_marks read for the drop,
+        after the write of one of its variants failed: the variants written
+        before it keep their marks, as the file keeps their rows. Called
+        with the report-order lock held since it read them, so that nothing
+        else saved the drop meanwhile, and the watch-reward lock."""
+        for saved, before in zip(
+            (self.drop_progress_last_saved, self.drop_status_last_saved), marks
+        ):
+            for key in saved.keys_of(drop_id):
+                if key not in before:
+                    del saved[key]
+            saved.update(before)
+
+    def __drop_report_rows_of(self, drop_id) -> dict:
+        """Copies of the drop's rows in the in-memory report, by report key,
+        for __restore_drop_report_rows: read before each variant's write
+        (see __save_drop_snapshot_from_dict). Called with the report-order
+        and watch-reward locks held."""
+        with self.analytics_mutex:
+            return {
+                key: row.copy()
+                for key, row in self.drop_report_state.items()
+                if isinstance(row, dict) and str(row.get("drop_id") or "") == drop_id
+            }
+
+    def __restore_drop_report_rows(self, drop_id, before):
+        """Put the drop's rows in the in-memory report back as
+        __drop_report_rows_of read them, after the write of one of its
+        variants did not reach the file: the rows of the variants written
+        before it are kept, so memory holds what the file does, row by row,
+        and the next reconcile writes the rest (see
+        __reconcile_quest_rows).
+
+        Called with the report-order lock held since they were read, so no
+        progress snapshot of the drop was stored meanwhile (the sync and the
+        minute watcher store theirs under it), and the watch-reward lock. A
+        row captured in this session meanwhile (an accepted claim, or a row
+        finished as earned, neither of which takes that lock) is kept: no
+        write of the drop replaces it (see __save_drop_claim_analytics)."""
+        with self.analytics_mutex:
+            captured_keys = getattr(self, "drop_report_captured_keys", None) or ()
+            state = self.drop_report_state
+            for key, row in list(state.items()):
+                if (
+                    isinstance(row, dict)
+                    and str(row.get("drop_id") or "") == drop_id
+                    and key not in before
+                    and key not in captured_keys
+                ):
+                    del state[key]
+            for key, row in before.items():
+                current = state.get(key)
+                if (
+                    key in captured_keys
+                    and isinstance(current, dict)
+                    and current.get("status") == "captured"
+                ):
+                    continue
+                state[key] = row.copy()
 
     def __claim_watch_reward_drops_soon(self, campaign):
         """Claim the stored campaigns' waiting rewards on a thread of their
@@ -9842,88 +14100,471 @@ class Twitch(object):
         lock and then for Twitch, which can take over a minute; done there,
         it would stop the watching meanwhile. One thread does the claiming:
         it goes through every stored campaign, and once more when a listing
-        asked for it while it was busy."""
+        asked for it while it was busy. It stays for as long as a claim
+        Twitch refused is to be sent again."""
         if not any(
             (drop.get("self") or {}).get("dropInstanceID")
             and (drop.get("self") or {}).get("isClaimed") is not True
             for drop in campaign.get("timeBasedDrops") or []
         ):
             return
+        if self.__start_reward_claim_thread(requested=True) is not True:
+            # The next channel listing tries again. Should the campaign end
+            # before one comes: noted as a claim to send again, which the
+            # main loop has a thread started for when it is due (see
+            # start_unattended_watch_reward_claims).
+            self.__note_reward_claim_retry(str(campaign.get("id")))
+
+    def __start_reward_claim_thread(self, requested=False) -> bool:
+        """Have a claim thread at work: started here, unless one is there
+        already or the miner is stopping. `requested` asks it for a pass
+        over the waiting rewards now; without it the thread only waits for
+        the claims to send again. False when no thread could be started."""
         with _watch_reward_lock(self):
             if getattr(self, "running", True) is not True:
                 # Shutting down: a thread started now would not be waited
                 # for. The first listing of the next run claims it.
-                return
-            self.watch_reward_claim_requested = True
+                return True
+            if requested is True:
+                self.watch_reward_claim_requested = True
             if getattr(self, "watch_reward_claim_thread", None) is not None:
-                return
+                # It may be waiting for a claim to send again: for a later
+                # moment than the one just noted, or with a pass asked for.
+                self.__reward_claim_wake().set()
+                return True
             thread = Thread(
                 target=self.__claim_stored_watch_reward_drops,
                 name="Reward campaign claim",
                 daemon=True,
             )
             self.watch_reward_claim_thread = thread
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError as error:
+            # No thread could be had (a container's process limit, say).
+            # Left in place, this one would keep every later listing from
+            # starting another, and nothing would claim for the whole run.
+            with _watch_reward_lock(self):
+                if getattr(self, "watch_reward_claim_thread", None) is thread:
+                    self.watch_reward_claim_thread = None
+            self.__log_drop_check(
+                f"unable to start the reward campaign claim thread: {error}; "
+                "the next channel listing tries again",
+                level=logging.DEBUG,
+            )
+            # A claim due again that the thread was to send is put off as
+            # after a refusal. Left due, the main loop would ask for a
+            # thread again at once, and again.
+            now = utc_now()
+            with _watch_reward_lock(self):
+                due = [
+                    campaign_id
+                    for campaign_id, moment in self.__reward_claim_retries().items()
+                    if moment <= now
+                ]
+            for campaign_id in due:
+                self.__note_reward_claim_retry(campaign_id)
+            return False
+        return True
 
     def __claim_stored_watch_reward_drops(self):
+        """The claim thread: a pass over the waiting rewards when one was
+        asked for, and another whenever a claim Twitch refused is due again
+        (see __retry_unaccepted_reward_claims). It waits for those moments
+        itself and ends once none is left."""
         try:
             while True:
                 with _watch_reward_lock(self):
+                    requested = (
+                        getattr(self, "watch_reward_claim_requested", False) is True
+                    )
                     self.watch_reward_claim_requested = False
-                for campaign in list(self.__watch_reward_campaigns().values()):
-                    if getattr(self, "running", True) is not True:
-                        # Shutting down, which waits for this thread: what
-                        # is left is claimed from the first listing of the
-                        # next run.
-                        break
-                    if self.__is_open_drop_campaign(campaign) is not True:
-                        # Over: a claim that kept failing would be sent
-                        # again ahead of every reward that can still be had.
-                        continue
+                    due = self.__take_due_reward_claim_retries()
+                if due and not requested:
+                    self.__log_drop_check(
+                        "sending the reward campaign claims Twitch did not "
+                        "accept again",
+                        level=logging.DEBUG,
+                    )
+                if requested or due:
                     try:
-                        self.__claim_watch_reward_drops(campaign)
-                    except Exception as error:
-                        # The sync retries the claim.
-                        self.__log_drop_check(
-                            "unable to claim the rewards of campaign "
-                            f"{campaign.get('id')}: {error}",
-                            level=logging.DEBUG,
-                        )
+                        self.__claim_waiting_watch_rewards_by_deadline()
+                    finally:
+                        # Before this thread can end, so shutdown's join
+                        # waits; also when the pass raises, before the put
+                        # back below clears the thread: a drop it captured
+                        # first is in the final save. Never raises.
+                        self.__sync_finished_drop_evidence_after_work()
                 with _watch_reward_lock(self):
-                    if self.watch_reward_claim_requested is not True:
+                    if self.watch_reward_claim_requested is True:
+                        continue
+                    retries = self.__reward_claim_retries()
+                    if not retries or getattr(self, "running", True) is not True:
                         # Checked and cleared under the lock a listing asks
                         # under, so none is told a thread is at work that has
                         # already decided to stop.
                         self.watch_reward_claim_thread = None
+                        self.watch_reward_claim_taken_retries = {}
                         return
+                    retry_at = min(retries.values())
+                    # Cleared under the lock it is set under: whoever asks
+                    # from here on ends the wait below.
+                    wake = self.__reward_claim_wake()
+                    wake.clear()
+                if self.__wait_for_reward_claim_retry(retry_at, wake) is True:
+                    continue
+                with _watch_reward_lock(self):
+                    if (
+                        self.watch_reward_claim_requested is True
+                        and getattr(self, "running", True) is True
+                    ):
+                        continue
+                    self.watch_reward_claim_thread = None
+                    self.watch_reward_claim_taken_retries = {}
+                    return
         except BaseException:
-            self.watch_reward_claim_thread = None
+            self.__put_back_taken_reward_claim_retries()
             raise
 
-    def __claim_watch_reward_drops(self, campaign):
-        """Claim every reward group of the stored campaign that is waiting
-        to be claimed."""
-        for drop_dict in campaign.get("timeBasedDrops") or []:
-            # A copy: the record is shared, and a claim accepted on another
-            # thread takes the claim ID out of it. Checked here and read
-            # again below, it could be gone in between and the claim be
-            # sent without one.
-            drop_self = dict(drop_dict.get("self") or {})
-            if drop_self.get("isClaimed") is True or not drop_self.get(
-                "dropInstanceID"
-            ):
-                continue
-            categories = drop_dict["_reward_group"].get("categories") or [{}]
+    def __put_back_taken_reward_claim_retries(self):
+        """Ending the claim thread on an error: the claims due again that
+        it had taken for its pass are put off as after a refusal (#383).
+
+        Taken off the list for the pass, they would be lost with it, and
+        their campaigns left with no claim to send again. Put back due, the
+        main loop would have a thread started for them at once (see
+        start_unattended_watch_reward_claims), and with a pass that keeps
+        failing, again and again. __note_reward_claim_retry reads the stored
+        record again, so a campaign with nothing left to claim gets no
+        moment, and a campaign refused again during the pass keeps the
+        moment noted then, as does one another thread noted since.
+        Whatever goes wrong here is logged and does not take the place of
+        the error the thread ends on.
+
+        A pass a listing asked for while this one ran is put off the same
+        way (#512): that listing saw the thread at work and started none,
+        and the main loop starts a thread for a moment that is due, not for
+        a pass asked for. Each stored campaign with a reward waiting gets a
+        moment as after a refusal, and the pass the thread started for it
+        then runs sends every waiting claim."""
+        with _watch_reward_lock(self):
+            taken = getattr(self, "watch_reward_claim_taken_retries", None) or {}
+            self.watch_reward_claim_taken_retries = {}
+            # Read and cleared with the thread: a listing from here on sets
+            # it again for the thread it starts itself, and keeps it.
+            requested = getattr(self, "watch_reward_claim_requested", False) is True
+            self.watch_reward_claim_requested = False
+            stored = list(self.__watch_reward_campaigns()) if requested else []
+            # Cleared first, as on the thread's other ways out: a listing
+            # from here on starts another thread.
+            self.watch_reward_claim_thread = None
+        for campaign_id in dict.fromkeys([*taken, *stored]):
             try:
-                drop = Drop(drop_dict)
-                drop.update(drop_self)
-            except (KeyError, TypeError, ValueError):
-                continue
-            self.claim_drop(
-                drop,
-                campaign_name_override=campaign.get("name"),
-                category_name_override=categories[0].get("displayName") or "Unknown",
+                # Looked for under the lock it is noted under: a moment
+                # noted since, by the pass or by another thread, is kept.
+                self.__note_reward_claim_retry(campaign_id, keep_noted=True)
+            except Exception as error:
+                self.__log_drop_check(
+                    f"unable to note when to send the claims of reward campaign "
+                    f"{campaign_id} again: {error}",
+                    level=logging.DEBUG,
+                )
+
+    def __wait_for_reward_claim_retry(self, retry_at, wake) -> bool:
+        """Wait on the claim thread until `retry_at`, or until `wake` is
+        set: a pass was asked for, or a sooner moment noted. False once the
+        miner is stopping, which ends the thread.
+
+        The stop is looked for every WATCH_REWARD_CLAIM_STOP_CHECK_SECONDS
+        rather than signalled: `running` is cleared in several places, by a
+        shutdown, a restart and a login that failed, and a thread that slept
+        on would hold the shutdown up until the moment it waits for."""
+        while getattr(self, "running", True) is True:
+            left = (retry_at - utc_now()).total_seconds()
+            if left <= 0 or wake.wait(min(left, WATCH_REWARD_CLAIM_STOP_CHECK_SECONDS)):
+                return True
+        return False
+
+    def __reward_claim_retries(self) -> dict:
+        """When the claim of each stored campaign is sent again, by campaign
+        ID. Called with the watch-reward lock held."""
+        retries = getattr(self, "watch_reward_claim_retries", None)
+        if retries is None:
+            retries = self.watch_reward_claim_retries = {}
+        return retries
+
+    def __reward_claim_wake(self):
+        """What ends the claim thread's wait early. Called with the
+        watch-reward lock held."""
+        wake = getattr(self, "watch_reward_claim_wake", None)
+        if wake is None:
+            wake = self.watch_reward_claim_wake = Event()
+        return wake
+
+    def __take_due_reward_claim_retries(self) -> bool:
+        """Whether a claim is due to be sent again. Those due are taken off
+        the list: the pass made for them sends every waiting claim, and
+        notes the next moment for what is refused again. What was taken is
+        kept in watch_reward_claim_taken_retries until the next call, for
+        a pass that fails before it notes anything (see
+        __put_back_taken_reward_claim_retries). Called with the
+        watch-reward lock held."""
+        now = utc_now()
+        retries = self.__reward_claim_retries()
+        due = [campaign_id for campaign_id, moment in retries.items() if moment <= now]
+        self.watch_reward_claim_taken_retries = {
+            campaign_id: retries.pop(campaign_id) for campaign_id in due
+        }
+        return bool(due)
+
+    def __claim_waiting_watch_rewards_by_deadline(self, tried=None):
+        """Send the claim of every reward of the open stored campaigns that
+        is waiting to be claimed, the one that can be claimed for the
+        shortest time first, whichever campaign it belongs to.
+
+        Every sender of these claims goes through here: the claim thread,
+        the campaign sync and the category evaluation. Sent by any of them
+        in the order the campaigns and their groups are stored, a claim
+        that takes over a minute could use up the time another has left.
+
+        Each claim is sent once: `tried` holds those sent, for a caller
+        that comes back here before it is done."""
+        tried = set() if tried is None else tried
+        # Shutting down waits for the claim being sent and no longer than
+        # that: what is left is claimed from the first listing of the next
+        # run.
+        while getattr(self, "running", True) is True:
+            # One sender at a time chooses and claims. Chosen while another
+            # was still waiting for its answer, a claim would go out behind
+            # that one whatever was listed meanwhile: a second try of the
+            # same slow claim, say, ahead of a reward about to end.
+            with _watch_reward_claim_pass_lock(self):
+                if getattr(self, "running", True) is not True:
+                    break
+                # Read again after every claim, which can take over a
+                # minute: a reward listed meanwhile may have less time left
+                # than the rest. A campaign that is over is left out: a
+                # claim that kept failing would be sent again ahead of every
+                # reward that can still be had.
+                waiting = self.__waiting_reward_claims_by_deadline(
+                    [
+                        campaign
+                        for campaign in list(self.__watch_reward_campaigns().values())
+                        if self.__is_open_drop_campaign(campaign) is True
+                    ],
+                    tried,
+                )
+                if not waiting:
+                    break
+                campaign, drop_dict = waiting[0]
+                tried.add(self.__reward_claim_key(campaign, drop_dict))
+                try:
+                    self.__claim_watch_reward_drop(campaign, drop_dict)
+                except Exception as error:
+                    # The next sync or listing sends the claim again.
+                    self.__log_drop_check(
+                        "unable to claim the rewards of campaign "
+                        f"{campaign.get('id')}: {error}",
+                        level=logging.DEBUG,
+                    )
+            if not any(other is campaign for other, _ in waiting[1:]):
+                # The campaign's last: unless it ends before the sync's next
+                # pass, or the next listing. Then what was not accepted is
+                # sent again ahead of the end.
+                self.__retry_unaccepted_reward_claims(str(campaign.get("id")))
+
+    def __claim_watch_reward_drop(self, campaign, drop_dict):
+        # A copy: the record is shared, and a claim accepted on another
+        # thread takes the claim ID out of it. Checked here and read again
+        # below, it could be gone in between and the claim be sent without
+        # one.
+        drop_self = dict(drop_dict.get("self") or {})
+        if drop_self.get("isClaimed") is True or not drop_self.get("dropInstanceID"):
+            return
+        categories = drop_dict["_reward_group"].get("categories") or [{}]
+        try:
+            drop = Drop(drop_dict)
+            drop.update(drop_self)
+        except (KeyError, TypeError, ValueError):
+            return
+        self.claim_drop(
+            drop,
+            campaign_name_override=campaign.get("name"),
+            category_name_override=categories[0].get("displayName") or "Unknown",
+            campaign_id_override=campaign.get("id"),
+            reward_group=True,
+            # The next waiting reward's claim is not held up by this one's
+            # report rows: a write stalled on disk could use up its time
+            # (#377).
+            defer_report=True,
+        )
+
+    @staticmethod
+    def __reward_claim_key(campaign, drop_dict) -> tuple:
+        return (
+            str(campaign.get("id")),
+            str(drop_dict.get("id")),
+            (drop_dict.get("self") or {}).get("dropInstanceID"),
+        )
+
+    def __reward_claim_ends_at(self, stored, drop_dict, now):
+        """The moment a waiting drop of the stored campaign can be claimed
+        until: the campaign's end, or the moment the repeat after it opens,
+        if that comes first (a repeat may not be there to claim once the
+        next has started). None when no such moment is ahead."""
+        ends = [
+            moment
+            for moment in (
+                self.__parse_twitch_datetime(stored.get("endAt")),
+                self.__parse_twitch_datetime(
+                    (drop_dict.get("_reward_group") or {}).get("next_start")
+                ),
             )
+            if moment is not None and moment > now
+        ]
+        return min(ends) if ends else None
+
+    def __waiting_reward_claims(self, stored, now) -> tuple:
+        """The stored campaign's drops waiting to be claimed, and the moment
+        the first of them can be claimed until (see __reward_claim_ends_at).
+        None when no such moment is ahead."""
+        waiting = [
+            drop
+            for drop in stored.get("timeBasedDrops") or []
+            if (drop.get("self") or {}).get("isClaimed") is not True
+            and (drop.get("self") or {}).get("dropInstanceID")
+        ]
+        ends = [
+            ends_at
+            for ends_at in (
+                self.__reward_claim_ends_at(stored, drop, now) for drop in waiting
+            )
+            if ends_at is not None
+        ]
+        return waiting, (min(ends) if ends else None)
+
+    def __waiting_reward_claims_by_deadline(self, campaigns, tried=()) -> list:
+        """A (campaign, drop) for every reward of the stored campaigns that
+        is waiting to be claimed and not among the tried, the one that can
+        be claimed for the shortest time first.
+
+        A claim Twitch keeps refusing can take over a minute with its
+        retries. Sent in the order the rewards were stored, it could use up
+        the time another has left, of the same campaign or a later one."""
+        now = utc_now()
+        found = []
+        for campaign in campaigns:
+            for drop_dict in self.__waiting_reward_claims(campaign, now)[0]:
+                if self.__reward_claim_key(campaign, drop_dict) in tried:
+                    continue
+                ends_at = self.__reward_claim_ends_at(campaign, drop_dict, now)
+                # Compared as they are: the moments are UTC without a
+                # timezone, which timestamp() would read as local time, out
+                # of order across a change of the clocks.
+                found.append(
+                    (
+                        # Last, whatever time it has left: Twitch may still
+                        # accept the claim of a reward earned in a campaign
+                        # it has since named as closed, but not at the cost
+                        # of one in a campaign that runs.
+                        self.__quest_named_closed(campaign.get("id")),
+                        ends_at or datetime.max,
+                        campaign,
+                        drop_dict,
+                    )
+                )
+        found.sort(key=lambda entry: entry[:2])
+        return [(campaign, drop_dict) for _, _, campaign, drop_dict in found]
+
+    def __retry_unaccepted_reward_claims(self, campaign_id):
+        """Have the claim thread send the claims again when a progress read
+        would next be due, if a reward of the stored campaign is still
+        waiting to be claimed after its claim was sent.
+
+        A reward waiting to be claimed gives no reason to load a streamer,
+        so with nothing else to watch no campaign sync runs to send the
+        claim again, and the ordinary category refresh can be hours off:
+        later than the campaign's end. So is that read, for a campaign
+        about to end: its claim is sent WATCH_REWARD_LAST_CLAIM_SECONDS
+        before the end instead, every minute from then, and in the last
+        minute halfway to the end, so that a try is always due before it.
+
+        The end is the campaign's, or the moment the repeat after a waiting
+        one opens, if that comes first: a repeat may not be there to claim
+        once the next has started.
+
+        The claim thread waits for the moment itself, and is started for
+        it when the claim was sent by another (the campaign sync, the
+        category evaluation). Left to the main loop, the claim would wait
+        for whatever that is busy with: a report written to a stalled disk,
+        or a category refresh, can take longer than the reward has left.
+
+        The thread takes the watch-reward lock to read these moments. A row
+        of the report is decided and recorded under that lock and written
+        under the report-order lock (see __save_drop_snapshot_if_new), so a
+        write stalled on disk does not hold up reading them. Nor does it hold
+        up sending the claim: the rows of a quest claim Twitch accepted are
+        written after the claim pass moves on, holding neither the claim
+        lock nor the claim pass lock (see __defer_claim_report; #377). An
+        accepted claim of a game's Drop still holds the claim lock while its
+        rows are written."""
+        if self.__note_reward_claim_retry(campaign_id) is True:
+            self.__start_reward_claim_thread()
+
+    def __note_reward_claim_retry(self, campaign_id, keep_noted=False) -> bool:
+        """Note when the stored campaign's claims are next sent again (see
+        __retry_unaccepted_reward_claims), counted from now. One moment a
+        campaign: the one from its last try. False, and nothing is left
+        noted for it, when no reward of it is waiting to be claimed.
+
+        The record is read under the lock the moment is noted under, which
+        is the one a listing stores a record under. Read before it, a
+        record with nothing to claim could be replaced by one with a reward
+        waiting, that reward's claim be refused and its moment noted, all
+        before the lock was had here: the moment would then be taken away
+        for a record that is no longer the stored one, and the thread
+        waiting for it would end with the claim still to send.
+
+        A moment sooner than every one noted before it, or the first one,
+        ends the claim thread's wait under the same lock (#382): a thread
+        waiting for a later moment would otherwise send the claim only then.
+        Nothing waits on that when no thread is there, which is for the
+        caller to see to (see __retry_unaccepted_reward_claims).
+
+        `keep_noted` leaves a moment already noted for the campaign as it
+        is (True is returned), for a caller putting back one it had taken
+        (see __put_back_taken_reward_claim_retries)."""
+        with _watch_reward_lock(self):
+            if keep_noted is True and campaign_id in self.__reward_claim_retries():
+                return True
+            stored = self.__watch_reward_campaigns().get(campaign_id)
+            retry_at = None
+            if stored is not None and self.__is_open_drop_campaign(stored) is True:
+                now = utc_now()
+                waiting, ends_at = self.__waiting_reward_claims(stored, now)
+                if waiting:
+                    retry_at = now + timedelta(
+                        seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+                    )
+                    if ends_at is not None and retry_at >= ends_at:
+                        retry_at = max(
+                            ends_at
+                            - timedelta(seconds=WATCH_REWARD_LAST_CLAIM_SECONDS),
+                            now + min(timedelta(seconds=60), (ends_at - now) / 2),
+                        )
+            retries = self.__reward_claim_retries()
+            if retry_at is not None:
+                if not retries or retry_at < min(retries.values()):
+                    # Set with no thread waiting, it does no harm: a thread
+                    # clears it under this lock before each wait.
+                    self.__reward_claim_wake().set()
+                retries[campaign_id] = retry_at
+                return True
+            if retries.pop(campaign_id, None) is not None:
+                # A thread waiting for this moment alone has nothing left
+                # to wait for.
+                self.__reward_claim_wake().set()
+            return False
 
     def __category_has_watch_reward(self, twitch_campaigns) -> bool:
         """Whether one of the campaigns a category is searched for is a
@@ -9965,6 +14606,17 @@ class Twitch(object):
             entry["timeBasedDrops"].append(drop)
         return copy.deepcopy(list(entries.values()))
 
+    def __watch_reward_entries_after_their_claims(self, entries):
+        """The entries of __watch_reward_progress_entries for the sync, read
+        again once the waiting rewards are claimed, the least time left
+        first: the entries are in the order the campaigns and their
+        categories are stored. A generator, so that the claims are sent
+        when the sync gets to these entries, after the inventory's own."""
+        if not entries:
+            return
+        self.__claim_waiting_watch_rewards_by_deadline()
+        yield from self.__watch_reward_progress_entries()
+
     def __watch_reward_progress_entries(self) -> list:
         """The watch-earned reward campaigns as inventory
         dropCampaignsInProgress entries, one per category. The inventory
@@ -9974,6 +14626,9 @@ class Twitch(object):
             {**entry, "self": {"isAccountConnected": True}}
             for campaign in list(self.__watch_reward_campaigns().values())
             if self.__is_open_drop_campaign(campaign) is True
+            # Its record keeps the dates it was stored with: a listing may
+            # have named it as closed since.
+            and not self.__quest_named_closed(campaign.get("id"))
             for entry in self.__watch_reward_category_entries(campaign)
         ]
 
@@ -10416,6 +15071,11 @@ class Twitch(object):
                 campaigns_in_progress, read_generation=pending_generation
             )
             self.__reconcile_unlinked_claims(campaigns_in_progress)
+        # The rows of a stored quest named closed, which the sync leaves out,
+        # are failed, and put back once it is named open again (see
+        # __reconcile_quest_rows): a write of them that did not go through is
+        # tried again here, and none is made once one has.
+        self.__reconcile_quests_rows()
         # The watch-earned reward campaigns the inventory never lists. They
         # are synced even when the inventory sent no progress list at all.
         watch_reward_entries = self.__watch_reward_progress_entries()
@@ -10426,7 +15086,10 @@ class Twitch(object):
 
             # Iterate all campaigns currently in progress from our inventory,
             # then the watch-earned reward campaigns it never lists.
-            for progress in list(campaigns_in_progress or []) + watch_reward_entries:
+            for progress in itertools.chain(
+                list(campaigns_in_progress or []),
+                self.__watch_reward_entries_after_their_claims(watch_reward_entries),
+            ):
                 if not isinstance(progress, dict):
                     continue
                 campaign_ref = campaigns_by_id.get(progress.get("id"))
@@ -10440,6 +15103,8 @@ class Twitch(object):
                 # Whether the campaign's game account is linked, and where to
                 # link it: the Campaign entity does not carry this.
                 campaign_link = self.__campaign_link_from_inventory(progress)
+                # Its claims were sent above; one still waiting was tried.
+                is_reward_entry = is_watch_reward_campaign(progress)
 
                 if campaign_ref is not None:
                     campaign_ref.in_inventory = True
@@ -10447,18 +15112,8 @@ class Twitch(object):
                     claim = functools.partial(
                         self.claim_drop, campaign_link=campaign_link
                     )
-                    if is_watch_reward_campaign(progress):
-                        # The local campaign stands for all its categories
-                        # and is named for the first; the entry is the one
-                        # these drops are reported under.
-                        entry_game = progress.get("game") or {}
-                        claim = functools.partial(
-                            claim,
-                            campaign_name_override=progress.get("name"),
-                            category_name_override=entry_game.get("displayName")
-                            or entry_game.get("name")
-                            or "Unknown",
-                        )
+                    if is_reward_entry:
+                        claim = _reward_claim_already_sent
                     campaign_ref.sync_drops(progress.get("timeBasedDrops", []), claim)
                     # Remove all the claimed drops
                     campaign_ref.clear_drops()
@@ -10487,6 +15142,7 @@ class Twitch(object):
                             (is_claimed is False)
                             and (drop_instance_id is not None)
                             and (drop_dict.get("id") not in campaign_tracked_drop_ids)
+                            and not is_reward_entry
                         )
                         if is_claimable is True:
                             try:
@@ -10538,8 +15194,36 @@ class Twitch(object):
             ]
         )
 
+    def _watch_reason(
+        self, streamer, index, streamer_source, streak_selected_indexes=None
+    ):
+        """Why a selected streamer is watched: badge, drops, streak or points.
+
+        A pending watch streak outranks the points fallback, so report the
+        streak rather than implying the channel is watched only to accrue
+        channel points. Drops and badge campaigns keep their own label because
+        those streams may earn a reward as well.
+        """
+        source = streamer_source(index)
+        if source == StreamerSource.BADGES:
+            return "badge"
+        if source in (
+            StreamerSource.CATEGORIES,
+            StreamerSource.WILDCARD_CATEGORIES,
+        ):
+            return "drops"
+        if self._watching_for_streak(
+            streamer, index in (streak_selected_indexes or ())
+        ):
+            return "streak"
+        return "points"
+
     def __save_now_watching_analytics(
-        self, streamers_snapshot, streamers_watching, streamer_source
+        self,
+        streamers_snapshot,
+        streamers_watching,
+        streamer_source,
+        streak_selected_indexes=None,
     ):
         if getattr(Settings, "enable_analytics", False) is not True:
             return
@@ -10547,16 +15231,9 @@ class Twitch(object):
         entries = []
         for index in streamers_watching:
             streamer = streamers_snapshot[index]
-            source = streamer_source(index)
-            if source == StreamerSource.BADGES:
-                reason = "badge"
-            elif source in (
-                StreamerSource.CATEGORIES,
-                StreamerSource.WILDCARD_CATEGORIES,
-            ):
-                reason = "drops"
-            else:
-                reason = "points"
+            reason = self._watch_reason(
+                streamer, index, streamer_source, streak_selected_indexes
+            )
 
             game = streamer.stream.game or {}
             game_name = (game.get("displayName") or game.get("name")) if game else None
@@ -10573,10 +15250,83 @@ class Twitch(object):
         analytics_file = os.path.join(Settings.analytics_path, "now_watching.json")
         temp_file = analytics_file + ".temp"
 
-        with self.analytics_mutex:
+        with _now_watching_file_lock(self):
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 json.dump(entries, temp_handle, indent=4)
             os.replace(temp_file, analytics_file)
+
+    @staticmethod
+    def __drop_report_category(
+        campaign, campaign_name_override=None, category_name_override=None
+    ):
+        """``(category, campaign name)`` a drop is reported under: the
+        dashboard's Drops data and History's drops use the same category, so
+        History can tell which of its claims the Drops data already holds."""
+        category_name = category_name_override or "Unknown"
+        campaign_name = campaign_name_override
+        if campaign is not None:
+            campaign_name = campaign_name or campaign.name
+            game = campaign.game or {}
+            category_name = (
+                category_name_override
+                or game.get("displayName")
+                or game.get("name")
+                or "Unknown"
+            )
+        return category_name, campaign_name
+
+    def __journal_drop_claim(
+        self,
+        drop,
+        variants,
+        campaign=None,
+        campaign_name_override=None,
+        category_name_override=None,
+        campaign_id=None,
+        already_claimed=False,
+    ):
+        """Write a claim Twitch accepted to History's journal; never raises."""
+        try:
+            category_name, campaign_name = self.__drop_report_category(
+                campaign, campaign_name_override, category_name_override
+            )
+            image = None
+            if getattr(self, "track_drop_item_art", False) is True:
+                image = next(
+                    (
+                        variant.get("item_art_url")
+                        for variant in variants
+                        if variant.get("item_art_url")
+                    ),
+                    None,
+                ) or getattr(drop, "item_art_url", None)
+            # Every reward the drop gives: the Drops tab shows a quest as one
+            # row (see __drop_variant_entries_from_drop), but it may give
+            # several.
+            benefits = [
+                (edge.get("benefit") or {}).get("name")
+                for edge in getattr(drop, "benefit_edges", None) or []
+                if isinstance(edge, dict) and isinstance(edge.get("benefit"), dict)
+            ]
+            if not any(benefits):
+                benefits = [variant.get("benefit") for variant in variants] or [
+                    getattr(drop, "benefit", None)
+                ]
+            history_journal.JOURNAL.record_drop(
+                drop.id,
+                f"{drop.drop_instance_id}|{drop.id}",
+                name=getattr(drop, "name", None),
+                benefits=benefits,
+                campaign=campaign_name,
+                campaign_id=str(campaign_id) if campaign_id else None,
+                game=category_name,
+                quest=self.__is_watch_reward_drop(drop.id),
+                minutes_required=getattr(drop, "minutes_required", None),
+                image=image,
+                already_claimed=already_claimed,
+            )
+        except Exception:
+            logger.debug("Unable to journal a drop claim", exc_info=True)
 
     def __save_drop_claim_analytics(
         self,
@@ -10591,17 +15341,9 @@ class Twitch(object):
         benefit_override=None,
         item_art_url_override=None,
     ):
-        category_name = category_name_override or "Unknown"
-        campaign_name = campaign_name_override
-        if campaign is not None:
-            campaign_name = campaign_name or campaign.name
-            game = campaign.game or {}
-            category_name = (
-                category_name_override
-                or game.get("displayName")
-                or game.get("name")
-                or "Unknown"
-            )
+        category_name, campaign_name = self.__drop_report_category(
+            campaign, campaign_name_override, category_name_override
+        )
 
         # Ignore uncategorized drop entries to keep category views clean.
         if category_name == "Unknown":
@@ -10628,10 +15370,15 @@ class Twitch(object):
                 else None
             ),
             "failed_to_achieve": (
-                status != "captured"
-                and getattr(drop, "end_at", None) is not None
-                and utc_now() > drop.end_at
-                and drop.current_minutes_watched < drop.minutes_required
+                # Reported failed with its minutes in: the subscription it
+                # also needed was not made by its deadline.
+                status_override == "failed"
+                or (
+                    status != "captured"
+                    and getattr(drop, "end_at", None) is not None
+                    and utc_now() > drop.end_at
+                    and drop.current_minutes_watched < drop.minutes_required
+                )
             ),
             "item_art_url": (
                 item_art_url_override
@@ -10640,10 +15387,57 @@ class Twitch(object):
                 else (drop.item_art_url if self.track_drop_item_art is True else None)
             ),
         }
+        # A stored reward campaign's drop with its minutes in can still wait
+        # for its claim, possibly for a game account link: the row says so,
+        # and restore_captured_drops does not save it across restarts. The
+        # payload replaces the whole row, so a row written once the drop is
+        # claimed or its claim accepted has no marker.
+        if payload["status"] == "captured" and self.__reward_row_awaits_claim(
+            drop.id,
+            getattr(drop, "is_claimed", None),
+            getattr(drop, "drop_instance_id", None),
+        ):
+            payload["awaiting_claim"] = True
 
         report_key = self.__drop_report_identity_key(payload)
         with self.analytics_mutex:
-            self.drop_report_state[report_key] = payload.copy()
+            stored = self.drop_report_state.get(report_key)
+            captured_keys = getattr(self, "drop_report_captured_keys", None)
+            if captured_keys is None:
+                captured_keys = self.drop_report_captured_keys = set()
+            # A row confirmed captured in this session is never put back to
+            # in progress or failed. It is confirmed once Twitch accepted the
+            # claim (the claim path, the one caller whose own status is
+            # captured) or a record showed the reward earned, and a write of
+            # the drop as anything else after that is from an older copy: a
+            # game drop is not a quest, so __reward_snapshot_is_stale lets the
+            # minute watcher's copy of it through after its claim. The file
+            # write below takes the row from here, so the file keeps captured
+            # too. A progress snapshot reads as captured once its minutes are
+            # in (status_override), before any claim: that row is not
+            # confirmed, and a claim that never goes through leaves the drop
+            # to be reported failed.
+            # Within a session no new instance of the drop comes under the
+            # same key: a claimed drop is done for the session
+            # (accepted_drop_ids only grows), a repeat earned is followed by
+            # one with a higher number (see __keep_repeat_drop_ids), and a
+            # quest window that starts over was never earned (see
+            # __forget_snapshots_of_restarted_drops). A captured row restored
+            # from an earlier session (restore_drop_report_state) is kept the
+            # same way, unless it is a quest repeat's (repeat numbers can
+            # start over after a restart when nothing was saved for the
+            # group, so a new repeat can come under the key of one captured
+            # before it) or still awaits its claim.
+            if payload["status"] == "captured":
+                self.drop_report_state[report_key] = payload.copy()
+                if status == "captured" and status_override is None:
+                    captured_keys.add(report_key)
+            elif not (
+                isinstance(stored, dict)
+                and stored.get("status") == "captured"
+                and report_key in captured_keys
+            ):
+                self.drop_report_state[report_key] = payload.copy()
 
         if Settings.enable_analytics is not True:
             return
@@ -10651,7 +15445,17 @@ class Twitch(object):
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         temp_file = analytics_file + ".temp"
 
-        with self.analytics_mutex:
+        # Not under analytics_mutex: that would keep the in-memory report's
+        # readers waiting on the disk.
+        with _drops_report_file_lock(self):
+            # The drop's row as the in-memory report holds it now, not this
+            # call's: another write of the drop can be stored after this one
+            # and reach the file first, and a quest's earned row can have
+            # been finished in memory meanwhile. Either way the file keeps
+            # what the report holds.
+            with self.analytics_mutex:
+                stored = self.drop_report_state.get(report_key)
+                row = stored.copy() if isinstance(stored, dict) else payload
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 data = {}
                 if os.path.isfile(analytics_file):
@@ -10676,24 +15480,24 @@ class Twitch(object):
 
                 data["drops"] = list(compacted.values())
 
-                payload_identity_key = self.__drop_report_identity_key(payload)
                 identity_index = next(
                     (
                         i
                         for i, item in enumerate(data["drops"])
-                        if self.__drop_report_identity_key(item) == payload_identity_key
+                        if self.__drop_report_identity_key(item) == report_key
                     ),
                     None,
                 )
 
                 if identity_index is None:
-                    data["drops"].append(payload)
+                    data["drops"].append(row)
                 else:
-                    data["drops"][identity_index] = payload
+                    data["drops"][identity_index] = row
 
                 json.dump(data, temp_handle, indent=4)
 
-            os.replace(temp_file, analytics_file)
+            with DROPS_FILE_MUTEX:
+                os.replace(temp_file, analytics_file)
 
     def drop_report_snapshot(self):
         """Return the latest structured drop state tracked by this session."""
@@ -10703,14 +15507,110 @@ class Twitch(object):
                 for tracking_key, payload in self.drop_report_state.items()
             }
 
+    @staticmethod
+    def __restored_row_is_kept(payload):
+        """Whether a restored row is kept over a later write of its drop as
+        anything but captured, like a row captured in this session (see
+        restore_drop_report_state)."""
+        drop_id = payload.get("drop_id")
+        return (
+            payload.get("status") == "captured"
+            and payload.get("awaiting_claim") is not True
+            and drop_id not in [None, ""]
+            and not is_repeat_drop_id(drop_id)
+        )
+
+    def rekey_drop_report_snapshot(self, snapshot):
+        """A copy of a saved drop report with each row of a drop under the
+        key this session writes the drop under (__drop_report_identity_key).
+
+        Older versions keyed rows differently, so a saved report can hold a
+        drop under a key no write of it reaches now, or hold the same drop
+        under two keys. A row without a drop_id keeps its saved key, and
+        anything but a dict is left out. The snapshot is not changed.
+
+        The rows that come under one key are replayed in the order they were
+        written (their "x", oldest first; a row without a numeric "x" counts
+        as oldest, and rows written at the same time keep the snapshot's
+        order), with the rule __save_drop_claim_analytics applies to a
+        restored row: a captured row always replaces the one before it, and
+        any other row replaces it unless that row is one
+        restore_drop_report_state keeps (captured, not awaiting its claim,
+        not a quest repeat). So such a captured row stays over a newer row
+        in progress or failed, which is how a stale write left the drop
+        under two keys (#483, #500); otherwise, as among captured rows, the
+        newer row is kept."""
+        if not isinstance(snapshot, dict):
+            return {}
+
+        def written_at(row):
+            x = row[1].get("x")
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or x != x:
+                return float("-inf")
+            return x
+
+        rows = []
+        for tracking_key, payload in snapshot.items():
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("drop_id") or ""):
+                tracking_key = self.__drop_report_identity_key(payload)
+            rows.append((tracking_key, payload))
+
+        kept = {}
+        for tracking_key, payload in sorted(rows, key=written_at):
+            current = kept.get(tracking_key)
+            if (
+                current is None
+                or payload.get("status") == "captured"
+                or not self.__restored_row_is_kept(current)
+            ):
+                kept[tracking_key] = payload
+        # In the snapshot's order, each drop where its first row was.
+        return {
+            tracking_key: kept[tracking_key].copy()
+            for tracking_key in dict.fromkeys(key for key, _ in rows)
+        }
+
     def restore_drop_report_state(self, snapshot):
-        """Seed the drop state from a previous session without overriding newer entries."""
+        """Seed the drop state from a previous session without overriding
+        newer entries.
+
+        The snapshot's rows are first put under the keys this session
+        writes their drops under (rekey_drop_report_snapshot): a row kept
+        under an older version's key would sit next to the drop's next
+        write instead of being replaced or kept over it (#500). Where the
+        snapshot held a drop under several keys, that picks the row its
+        writes would have left.
+
+        A captured row this session has none of its own for is kept like
+        one captured in this session: a later write of the drop
+        as anything else is from an older copy, such as a stale startup
+        inventory, and saved it would make the next restart forget the drop
+        is finished. A quest repeat's row is not kept, since repeat numbers
+        can start over after a restart when nothing was saved for the group
+        (see __keep_repeat_drop_ids) and a new repeat can come under its
+        key, nor is a row still awaiting its claim, which is finished for this
+        session only (a listing that shows the claim settled keeps it, see
+        __finish_earned_reward_rows)."""
         if not isinstance(snapshot, dict):
             return
+        rekeyed = self.rekey_drop_report_snapshot(snapshot)
         with self.analytics_mutex:
-            for tracking_key, payload in snapshot.items():
-                if isinstance(payload, dict):
-                    self.drop_report_state.setdefault(tracking_key, payload.copy())
+            captured_keys = getattr(self, "drop_report_captured_keys", None)
+            if captured_keys is None:
+                captured_keys = self.drop_report_captured_keys = set()
+            for tracking_key, payload in rekeyed.items():
+                if tracking_key in self.drop_report_state:
+                    continue
+                self.drop_report_state[tracking_key] = payload
+                if self.__restored_row_is_kept(payload):
+                    captured_keys.add(tracking_key)
+        # A captured row means the drop needed no more watch time when the
+        # previous session saved it, which matters once Twitch's inventory no
+        # longer lists its campaign. Given the snapshot as saved, as the miner
+        # gives it too: it reads the rows only, not their keys.
+        self.restore_captured_drops(snapshot)
 
     def __save_drop_progress_analytics(
         self,
@@ -10776,8 +15676,18 @@ class Twitch(object):
         now_ms = round(time.time() * 1000)
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         updated = 0
+        # Copies of the rows marked captured, for History once they are saved.
+        journalled = []
 
-        with self.analytics_mutex:
+        # Only the file is changed, as before #392, so analytics_mutex isn't
+        # needed. The in-memory row is left as it was: the reward is matched
+        # by its name, and an award of it for another drop or an earlier
+        # window would show in the session and daily reports, which read
+        # memory, as minutes the drop was never watched. So this is the one
+        # writer whose row the file can hold and memory not, until the
+        # drop's next write puts memory's row back in the file, and the
+        # next inventory scrape reconciles it again.
+        with _drops_report_file_lock(self):
             with open(analytics_file, "r", encoding="utf-8") as current:
                 try:
                     data = json.load(current)
@@ -10819,6 +15729,7 @@ class Twitch(object):
                 percentage_progress = item.get("percentage_progress") or 0
                 item["percentage_progress"] = max(percentage_progress, 100)
                 updated += 1
+                journalled.append(dict(item))
 
             data["drops"] = drops
             data["version"] = ANALYTICS_DATA_VERSION
@@ -10826,7 +15737,11 @@ class Twitch(object):
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 json.dump(data, temp_handle, indent=4)
 
-            os.replace(temp_file, analytics_file)
+            with DROPS_FILE_MUTEX:
+                os.replace(temp_file, analytics_file)
+
+        # Outside the file lock, and only once the file was saved.
+        self.__journal_awarded_game_event_drops(rewards, journalled, drops)
 
         if updated > 0:
             self.__log_drop_check(
@@ -10834,6 +15749,235 @@ class Twitch(object):
             )
 
         return updated
+
+    def __journal_awarded_game_event_drops(self, rewards, items, rows):
+        """Write to History's journal the rewards Twitch awarded without a
+        claim (the inventory's gameEventDrops), one record per report row
+        __reconcile_awarded_game_event_drops marked captured and saved.
+
+        History records only what that reconcile marks captured, so nothing
+        is recorded while analytics is off or drops_by_category.json is
+        missing (it returns before marking anything).  A row is recorded
+        only in the pass that marks it captured: one already captured (by
+        an older version, or while the journal wasn't running) is skipped
+        by the reconcile and never recorded here; only the one-time Drops
+        data import (history/backfill.py) can count it.  The claim key is the
+        reward and when it was awarded, so an award reported again (another
+        inventory pass, a restart, its row reconciled again after memory's
+        row overwrote the file) counts once, and a new award of the same
+        reward counts as a new claim.
+
+        An award names only its reward, and the reconcile matches rows by
+        that name (and image), so an award can match a row of another drop,
+        e.g. an earlier drop's row that memory put back in progress.  A
+        captured row is recorded only when the award behind it is the one
+        award it can be (see __game_event_award_candidates), and that award
+        can be no other drop's: no other row in the file (``rows``, all the
+        rows just saved, captured ones too) could be it.  Otherwise the first
+        row recorded would take the award's claim key, and History would
+        count the award for the wrong drop and never for its own.  A row
+        captured in an earlier pass counts too, as memory can put only one
+        of the drops' rows back in progress.  Never raises."""
+        try:
+            resolved = []
+            for item in items:
+                try:
+                    claim = self.__awarded_game_event_drop_claim(rewards, item)
+                except Exception:
+                    claim = None
+                    logger.debug(
+                        "Unable to read an awarded game event drop", exc_info=True
+                    )
+                if claim is not None:
+                    resolved.append(claim)
+
+            # Every drop each award recorded here could be, from every row
+            # that could be it, also one that can't tell its own award.
+            drops_by_award = {claim["award"]: set() for claim in resolved}
+            names = {claim["name"] for claim in resolved}
+            for index, row in enumerate(rows if resolved else ()):
+                if not isinstance(row, dict) or row.get("item_name") not in names:
+                    continue
+                try:
+                    candidates = self.__game_event_award_candidates(rewards, row)
+                except Exception:
+                    continue
+                drop_id = row.get("drop_id")
+                drop_id = str(drop_id).strip() if drop_id not in [None, ""] else ""
+                # A row without a drop ID is a drop of its own.
+                drop = drop_id or ("row", index)
+                for award in candidates:
+                    if award in drops_by_award:
+                        drops_by_award[award].add(drop)
+
+            for claim in resolved:
+                competing = drops_by_award[claim["award"]] | {claim["drop_id"]}
+                if len(competing) > 1:
+                    logger.debug(
+                        "Not recording awarded game event drop"
+                        f" {claim['name']!r} in History: the award matches"
+                        f" {len(competing)} drops"
+                    )
+                    continue
+                try:
+                    history_journal.JOURNAL.record_drop(
+                        claim["drop_id"],
+                        claim["claim_key"],
+                        name=claim["name"],
+                        benefits=claim["benefits"],
+                        campaign=claim["campaign"],
+                        campaign_id=None,
+                        game=claim["game"],
+                        quest=claim["quest"],
+                        minutes_required=claim["minutes_required"],
+                        image=claim["image"],
+                        already_claimed=False,
+                        claimed_at=claim["claimed_at"],
+                    )
+                except Exception:
+                    logger.debug(
+                        "Unable to journal an awarded game event drop", exc_info=True
+                    )
+        except Exception:
+            logger.debug(
+                "Unable to journal the awarded game event drops", exc_info=True
+            )
+
+    def __game_event_award_candidates(self, rewards, item):
+        """The awards a report row could be, as {(reward identity, award
+        time): (reward, award time as a naive UTC datetime, or None when it
+        can't be read)}: the awards (those with a lastAwardedAt) whose name
+        is the row's item name; none when the row has an image and the
+        awards have images but not the row's (the reconcile rejects that
+        row too).  This is stricter than the reconcile's match rule: the
+        reconcile marks a row captured when its image is any of the awards'
+        images, while this also narrows the awards to those with the row's
+        image and those without one, so an award with another image isn't
+        counted as one the row could be.  An award made after the row's drop
+        ended (its drop_end_at) can't be the drop's and is left out."""
+        item_name = item.get("item_name")
+        if item_name in [None, ""]:
+            return {}
+        named = [
+            reward
+            for reward in rewards
+            if isinstance(reward, dict)
+            and reward.get("lastAwardedAt") not in [None, ""]
+            and reward.get("name") == item_name
+        ]
+        known_images = {
+            reward.get("imageURL")
+            for reward in named
+            if reward.get("imageURL") not in [None, ""]
+        }
+        item_art_url = item.get("item_art_url")
+        if item_art_url not in [None, ""] and known_images:
+            if item_art_url not in known_images:
+                return {}
+            named = [
+                reward
+                for reward in named
+                if reward.get("imageURL") in [None, "", item_art_url]
+            ]
+
+        drop_end_at = item.get("drop_end_at")
+        ends_at = (
+            self.__parse_twitch_datetime(drop_end_at)
+            if isinstance(drop_end_at, str)
+            else None
+        )
+        candidates = {}
+        for reward in named:
+            awarded_at = self.__parse_twitch_datetime(reward.get("lastAwardedAt"))
+            if awarded_at is not None and ends_at is not None and awarded_at > ends_at:
+                continue
+            when = (
+                awarded_at.isoformat()
+                if awarded_at is not None
+                else str(reward.get("lastAwardedAt"))
+            )
+            candidates.setdefault(
+                (self.__game_event_reward_identity(reward), when),
+                (reward, awarded_at),
+            )
+        return candidates
+
+    @staticmethod
+    def __game_event_reward_identity(reward):
+        # The reward's ID, else its name and image, as get_drops_inventory
+        # keys its cache of awarded rewards.
+        reward_id = reward.get("id")
+        if reward_id not in [None, ""]:
+            return str(reward_id)
+        return "|".join(
+            [str(reward.get("name") or ""), str(reward.get("imageURL") or "")]
+        )
+
+    def __awarded_game_event_drop_claim(self, rewards, item):
+        """What History records for a captured row: a dict of the record's
+        fields, or None when the row has no drop ID, or it isn't exactly one
+        award it can be (see __game_event_award_candidates) with an award
+        time that can be read."""
+        item_name = item.get("item_name")
+        drop_id = item.get("drop_id")
+        drop_id = str(drop_id).strip() if drop_id not in [None, ""] else ""
+        if not drop_id:
+            logger.debug(
+                f"Not recording awarded game event drop {item_name!r} in History:"
+                " its row has no drop id"
+            )
+            return None
+        candidates = self.__game_event_award_candidates(rewards, item)
+        if len(candidates) != 1:
+            logger.debug(
+                f"Not recording awarded game event drop {item_name!r} in History:"
+                f" {len(candidates)} awards it can be"
+            )
+            return None
+        award, (reward, awarded_at) = next(iter(candidates.items()))
+        if awarded_at is None:
+            logger.debug(
+                f"Not recording awarded game event drop {item_name!r} in History:"
+                " its award time can't be read"
+            )
+            return None
+        awarded_at = awarded_at.replace(tzinfo=timezone.utc)
+        claim_key = "|".join(
+            [
+                "game-event",
+                self.__game_event_reward_identity(reward),
+                # One form for the same instant however Twitch wrote it.
+                awarded_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            ]
+        )
+        benefit = item.get("benefit")
+        benefits = [
+            benefit if isinstance(benefit, str) and benefit.strip() else reward["name"]
+        ]
+        try:
+            quest = self.__is_watch_reward_drop(drop_id)
+        except Exception:
+            quest = False
+        image = None
+        if getattr(self, "track_drop_item_art", False) is True:
+            image = reward.get("imageURL") or item.get("item_art_url")
+        # The drop's own ID: the History import and the Drops data import
+        # count one claim per drop, so this merges with the drop's copy from
+        # the Drops data and any claim of it, and it goes to the channel
+        # noted for the drop.
+        return {
+            "award": award,
+            "drop_id": drop_id,
+            "claim_key": claim_key,
+            "name": item_name,
+            "benefits": benefits,
+            "campaign": item.get("campaign"),
+            "game": item.get("category"),
+            "quest": quest,
+            "minutes_required": item.get("minutes_required"),
+            "image": image,
+            "claimed_at": awarded_at.timestamp(),
+        }
 
     def __claim_lock(self):
         # Defensive getattr: some tests construct Twitch via __new__ and skip
@@ -10876,15 +16020,99 @@ class Twitch(object):
                     game: rows for game, rows in remaining.items() if rows
                 }
 
-    def __mark_drop_accepted(self, drop):
+    def __defer_claim_report(self, work):
+        """Have `work`, the report part of a quest claim Twitch accepted (see
+        __mark_drop_accepted), done after the claim pass moves on: a write
+        stalled on disk would otherwise hold up the next waiting reward's
+        claim, which can run out of time meanwhile (#377).
+
+        Done in the order queued, one at a time, under the report-order lock
+        (see __write_claim_reports), by a claim thread that shutdown waits
+        for. Done here instead when none can be started: the miner is
+        stopping, or no thread could be. Never takes the claim lock or the
+        claim pass lock, which the caller may hold."""
+        lock = self.__drop_state_lock("drop_claim_report_lock")
+        with lock:
+            reports = getattr(self, "drop_claim_reports", None)
+            if reports is None:
+                reports = self.drop_claim_reports = deque()
+            reports.append(work)
+            if getattr(self, "drop_claim_report_writing", False) is True:
+                # The writer drains it after the ones before it.
+                return
+            self.drop_claim_report_writing = True
+        # Outside the leaf lock: starting a thread takes the claim threads'.
+        if not self.__start_drop_claim_thread(
+            self.__write_claim_reports, "Drop claim report"
+        ):
+            self.__write_claim_reports()
+
+    def __write_claim_reports(self):
+        """Do the queued report work of accepted quest claims until none is
+        left (see __defer_claim_report). Not stopped by a stop of the miner:
+        draining is the shutdown's flush of them.
+
+        Only the writer marked active runs this. It is marked inactive only
+        once it finds nothing queued after the last item finished, so no
+        writer active means every queued write is done, and two never run at
+        once or out of order."""
+        lock = self.__drop_state_lock("drop_claim_report_lock")
+        try:
+            while True:
+                with lock:
+                    reports = getattr(self, "drop_claim_reports", None)
+                    if not reports:
+                        self.drop_claim_report_writing = False
+                        return
+                    work = reports.popleft()
+                try:
+                    # Behind every row decided before the claim was
+                    # accepted, which holds this lock until written (see
+                    # __mark_drop_accepted).
+                    with _drop_report_order_lock(self):
+                        work()
+                except Exception:
+                    logger.debug(
+                        "Unable to write an accepted claim's rows to the Drops data",
+                        exc_info=True,
+                    )
+        except BaseException:
+            # A later deferral starts a writer for whatever is left. None
+            # comes once the miner is stopping, so the rows still queued are
+            # never written: log how many.
+            with lock:
+                self.drop_claim_report_writing = False
+                left = len(getattr(self, "drop_claim_reports", None) or ())
+            if left:
+                logger.debug(
+                    "Drop claim report writer stopped with %d accepted claim(s)"
+                    " still queued; their rows wait for the next accepted claim",
+                    left,
+                )
+            raise
+
+    def __mark_drop_accepted(self, drop, defer_report=False):
         # Twitch accepted the claim (even one it will not deliver until the
         # game account is linked), so the drop has nothing left to watch
         # while the inventory keeps listing it unclaimed. Called under the
-        # claim lock; inventory syncs never write this.
+        # claim lock; inventory syncs never write this. Also under the leaf
+        # reward_group_finished_lock, which a listing holds from reading this
+        # set until it has logged its account-link warning: a claim accepted
+        # in between would make that warning wrong.
         if drop.id:
-            self.accepted_drop_ids = frozenset(
-                getattr(self, "accepted_drop_ids", None) or ()
-            ) | {str(drop.id)}
+            with self.__drop_state_lock("reward_group_finished_lock"):
+                self.accepted_drop_ids = frozenset(
+                    getattr(self, "accepted_drop_ids", None) or ()
+                ) | {str(drop.id)}
+            # After the leaf lock above: recording takes the finished-drop
+            # record lock.
+            self.__record_finished_drops(
+                {
+                    str(drop.id): self.__finished_drop_expiry(
+                        getattr(drop, "end_at", None)
+                    )
+                }
+            )
         if drop.id:
             self.__update_pending_drop_claim(str(drop.id), clear=True)
             # A reward group's stored record keeps saying "claimable" until a
@@ -10892,22 +16120,1150 @@ class Twitch(object):
             # miner has left the category. Without its claim ID nothing
             # sends the claim again in the meantime; a listing that still
             # reports it claimable brings the ID back.
-            for campaign in list(
-                (getattr(self, "watch_reward_campaigns", None) or {}).values()
-            ):
-                for stored_drop in campaign.get("timeBasedDrops") or []:
-                    if str(stored_drop.get("id")) == str(drop.id):
+            claimed_in = []
+            # This can note rewards as earned, like a listing (see
+            # __remember_watch_reward_campaign), so a row decided before it
+            # must be written before what follows from it in the report.
+            #
+            # Inline (an ordinary claim), that is done by waiting for the
+            # report-order lock here, under the claim lock, which the caller
+            # also holds while it writes the claim's rows.
+            #
+            # Deferred (the quest claim pass, #377), the claim pass does not
+            # wait for a write: the stored record is changed under the
+            # watch-reward lock alone, and the rows (below and the caller's)
+            # are queued for the claim report writer, which takes the
+            # report-order lock for each. Every row is decided under the
+            # watch-reward lock and holds the report-order lock from its
+            # decision through its write (see __save_drop_snapshot_if_new),
+            # so a row decided before this change is still written before
+            # the claim's rows, and one decided after it sees the claim
+            # accepted.
+            with (
+                nullcontext() if defer_report else _drop_report_order_lock(self)
+            ), _watch_reward_lock(self):
+                for campaign in list(
+                    (getattr(self, "watch_reward_campaigns", None) or {}).values()
+                ):
+                    for stored_drop in campaign.get("timeBasedDrops") or []:
+                        if str(stored_drop.get("id")) != str(drop.id):
+                            continue
                         stored_drop["self"]["dropInstanceID"] = None
+                        claimed_in.append(campaign)
+                        self.__note_accepted_reward_claim(campaign, stored_drop)
+
+            # Outside those locks: a row is decided and recorded under the
+            # watch-reward lock and written under the report-order lock alone
+            # (see __save_drop_snapshot_if_new). The claim is accepted
+            # whatever the Drops data does: its caller still records and
+            # reports it.
+            def finish_earned_rows():
+                for campaign in claimed_in:
+                    try:
+                        self.__finish_earned_reward_rows(campaign, {})
+                    except Exception:
+                        logger.debug(
+                            "Unable to update a quest's rows in the Drops data",
+                            exc_info=True,
+                        )
+
+            if defer_report and claimed_in:
+                self.__defer_claim_report(finish_earned_rows)
+            else:
+                finish_earned_rows()
         self.__forget_inventory_minutes(drop)
+
+    def __note_accepted_reward_claim(self, campaign, drop):
+        """What follows from Twitch accepting the claim of a stored reward
+        drop, which no record shows until a listing replaces this one: with
+        nothing left to watch for, none may come before the ordinary
+        refresh. Called with the watch-reward lock held.
+
+        - A group Twitch reported no progress on can unlock now: a listing
+          is read for it as after a record that shows the others finished.
+        - The repeats before the last of a group that pays out once are
+          earned with it: their rows are still in progress."""
+        self.__note_read_for_locked_reward_group(campaign, time.time())
+        group = drop["_reward_group"]
+        if group.get("complete_all") is True:
+            self.watch_reward_earned_rows = frozenset(
+                getattr(self, "watch_reward_earned_rows", None) or frozenset()
+            ) | {
+                (repeat_drop_id(group["id"], number), False)
+                for number in range(group.get("repeat") or 0)
+            }
 
     def __finished_drop_ids(self):
         # Without these, a finished drop that a channel still advertises gets
         # no inventory minutes and looks unwatched, so the channel stays
         # Drop-eligible when Twitch never confirms the claim (for example,
         # when the game account is not linked).
-        return frozenset(
-            getattr(self, "drop_inventory_finished_ids", None) or ()
-        ) | frozenset(getattr(self, "accepted_drop_ids", None) or ())
+        #
+        # Not all of it is finished for good: a drop a listing reports
+        # claimable but waiting for a game account link counts only while
+        # listings keep confirming it (see __reward_group_finished_ids).
+        # Nothing that carries finished drops across a restart may record
+        # it: today that is only a captured report row, which
+        # restore_drop_report_state turns into restored_finished_drop_ids,
+        # and such a row comes from a drop's own minutes or claim, never
+        # from these IDs.
+        return (
+            frozenset(getattr(self, "drop_inventory_finished_ids", None) or ())
+            | frozenset(getattr(self, "accepted_drop_ids", None) or ())
+            | frozenset(getattr(self, "restored_finished_drop_ids", None) or ())
+            | self.__reward_group_finished_ids()
+        )
+
+    def __reward_group_link_wait_seconds(self):
+        """How long a listing's word that a drop waits for a game account
+        link lasts: REWARD_GROUP_LINK_WAIT_SECONDS, or twice the longest gap
+        between the miner's category evaluations when that is longer, so a
+        drop still waiting stays counted until the next listing confirms it
+        (see REWARD_GROUP_LINK_WAIT_SECONDS)."""
+        refresh = getattr(self, "channel_listing_refresh_seconds", None) or 0
+        if refresh > 0:
+            return max(REWARD_GROUP_LINK_WAIT_SECONDS, 2 * refresh)
+        return REWARD_GROUP_LINK_WAIT_SECONDS
+
+    def __reward_group_prune_grace_seconds(self):
+        """How long after its campaign's end a listing's entry is kept:
+        REWARD_GROUP_PRUNE_GRACE_SECONDS, or twice the longest gap between
+        the miner's category evaluations when that is longer (see
+        REWARD_GROUP_PRUNE_GRACE_SECONDS)."""
+        refresh = getattr(self, "channel_listing_refresh_seconds", None) or 0
+        if refresh > 0:
+            return max(REWARD_GROUP_PRUNE_GRACE_SECONDS, 2 * refresh)
+        return REWARD_GROUP_PRUNE_GRACE_SECONDS
+
+    def __reward_group_finished_ids(self):
+        """The drops channel listings report finished (see
+        __remember_finished_reward_groups).
+
+        One a listing reports claimed is finished for good. One it reports
+        claimable but waiting for a game account link is finished only for
+        now: no listing confirming it for __reward_group_link_wait_seconds,
+        it no longer counts, or a drop whose account gets linked could be
+        left unclaimed once no channel the miner loads lists its campaign
+        any more. So anything that persists finished drop IDs (today only
+        the captured report rows restore_drop_report_state reads) must not
+        record these.
+
+        Entries whose campaign ended more than the prune grace ago are
+        pruned here too, once the earliest end among them plus the grace
+        has passed (reward_group_prune_at), so the listings' memory stays
+        bounded when no new listing arrives."""
+        finished = getattr(self, "reward_group_finished_ids", None)
+        if (
+            not finished
+            and not getattr(self, "reward_group_latest_status", None)
+            # A refused claim's link warning can still be due for pruning.
+            and getattr(self, "reward_group_prune_at", None) is None
+        ):
+            return frozenset()
+        now = time.monotonic()
+        wait = self.__reward_group_link_wait_seconds()
+        with self.__drop_state_lock("reward_group_finished_lock"):
+            due = getattr(self, "reward_group_prune_at", None)
+            if due is not None:
+                today = utc_now()
+                if today > due:
+                    self.__prune_ended_reward_groups(today)
+            finished = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+            latest = getattr(self, "reward_group_latest_status", None) or {}
+        lapsed = frozenset(
+            drop_id
+            for drop_id in finished
+            if drop_id in latest
+            and latest[drop_id][1] == CLAIMABLE_GROUP_STATUS
+            and now - latest[drop_id][3] >= wait
+        )
+        return finished - lapsed if lapsed else finished
+
+    def __prune_ended_reward_groups(self, now):
+        """Forget the listings' word for drops whose campaign ended more
+        than the prune grace before `now` (a naive UTC datetime), and the
+        link warnings of campaigns with no drop left. Called under the leaf
+        reward_group_finished_lock.
+
+        Nothing watches an ended campaign once the campaign sync's next
+        refresh has left it out (the evaluations skip a drop past its endAt
+        themselves), so after the grace its drops need not count finished
+        any more, and nothing lists it again for a warning to repeat. Until
+        then the entity the sync built while it ran still says it is running
+        (see REWARD_GROUP_PRUNE_GRACE_SECONDS), so the entry stays. An entry
+        without an end time is never pruned: kept as it is, a claimed drop
+        stays finished and a link-waiting one still lapses. Every converted
+        listing has one (campaign_from_channel_progress drops a campaign
+        whose endAt does not parse), so none is kept for good in practice.
+        Sets reward_group_prune_at to the earliest end left plus the
+        grace.
+
+        A campaign a refused claim put in reward_group_link_warned (see
+        __record_unlinked_claim) leaves it the same way once its end plus
+        the grace has passed, from reward_group_claim_warned_ends; one whose
+        end the claim did not know stays until a restart."""
+        grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
+        latest = getattr(self, "reward_group_latest_status", None) or {}
+        ended = {
+            drop_id
+            for drop_id, entry in latest.items()
+            if entry[5] is not None and now > entry[5] + grace
+        }
+        ended_campaigns = set()
+        if ended:
+            kept = {
+                drop_id: entry
+                for drop_id, entry in latest.items()
+                if drop_id not in ended
+            }
+            self.reward_group_latest_status = kept
+            self.reward_group_finished_ids = (
+                frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+                - ended
+            )
+            ended_campaigns = {latest[drop_id][4] for drop_id in ended}
+            latest = kept
+        claim_ends = getattr(self, "reward_group_claim_warned_ends", None) or {}
+        claims_ended = {
+            campaign_id
+            for campaign_id, ends_at in claim_ends.items()
+            if ends_at is not None and now > ends_at + grace
+        }
+        if claims_ended:
+            claim_ends = {
+                campaign_id: ends_at
+                for campaign_id, ends_at in claim_ends.items()
+                if campaign_id not in claims_ended
+            }
+            self.reward_group_claim_warned_ends = claim_ends
+            ended_campaigns |= claims_ended
+        # A campaign with a drop still remembered keeps its warning: its
+        # drops share the campaign's end in practice anyway.
+        ended_campaigns -= {entry[4] for entry in latest.values()}
+        warned = frozenset(getattr(self, "reward_group_link_warned", None) or ())
+        if warned & ended_campaigns:
+            self.reward_group_link_warned = warned - ended_campaigns
+        earliest_end = min(
+            [entry[5] for entry in latest.values() if entry[5] is not None]
+            + [ends_at for ends_at in claim_ends.values() if ends_at is not None],
+            default=None,
+        )
+        self.reward_group_prune_at = (
+            None if earliest_end is None else earliest_end + grace
+        )
+
+    def __remember_finished_reward_groups(self, campaigns, requested=None):
+        """Count finished the drops a channel's DropChannelCampaignsProgress
+        listing reports so (FINISHED_GROUP_KEY), for __finished_drop_ids.
+
+        The inventory never lists some campaigns: a drop whose code reward
+        Twitch holds until the game account is linked stays claimable, never
+        claimed, and nothing else says it was watched in full. Without this
+        it reads as unwatched and keeps a channel in the Drops slot until
+        the campaign ends.
+
+        Only a drop nothing is left to do for counts: one claimed already,
+        or one that can't be claimed until a game account is linked. Any
+        other claimable drop is a claim in progress, left to the inventory,
+        which brings its claim forward once it reports 100%. The newest
+        listing for a drop (`requested`, the order its request was sent in;
+        None for now) decides: requests to several channels finish out of
+        order, and a drop whose account gets linked is claimable like any.
+        One waiting for a link counts only while listings keep saying so
+        (see __reward_group_finished_ids).
+
+        A game account to link is warned about once per campaign (again
+        only after a newer listing stopped asking for the link), unless
+        Twitch accepted the drop's claim (the reward went out) or a refused
+        claim already warned about the campaign (see
+        __record_unlinked_claim). reward_group_finished_lock is a leaf lock:
+        it covers both checks, so the two paths can't both warn.
+
+        Each drop's entry keeps its end time, and the entries of campaigns
+        that ended more than the prune grace ago are pruned (see
+        __prune_ended_reward_groups). A drop just past its end is still
+        recorded, so the campaign sync's entity of it, built while it ran,
+        doesn't read as watchable again; one past its end plus the grace is
+        neither recorded nor warned about."""
+        now = utc_now()
+        grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
+        found = {}
+        ends = {}
+        for campaign in campaigns or []:
+            if not isinstance(campaign, dict):
+                continue
+            for drop in campaign.get("timeBasedDrops") or []:
+                if not isinstance(drop, dict):
+                    continue
+                mark = drop.get(FINISHED_GROUP_KEY)
+                drop_id = str(drop.get("id") or "")
+                if drop_id and isinstance(mark, dict):
+                    ends_at = self.__parse_twitch_datetime(
+                        drop.get("endAt") or campaign.get("endAt")
+                    )
+                    if ends_at is not None and now > ends_at + grace:
+                        continue
+                    found[drop_id] = (campaign, drop, mark)
+                    ends[drop_id] = ends_at
+        if not found:
+            # Nothing to record, but what ended more than the grace ago is
+            # still pruned.
+            due = getattr(self, "reward_group_prune_at", None)
+            if due is not None and now > due:
+                with self.__drop_state_lock("reward_group_finished_lock"):
+                    self.__prune_ended_reward_groups(now)
+            return
+        if requested is None:
+            requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
+        to_warn = []
+        newly_finished = []
+        with self.__drop_state_lock("reward_group_finished_lock"):
+            latest = dict(getattr(self, "reward_group_latest_status", None) or {})
+            newest = set()
+            for drop_id, (campaign, _, mark) in found.items():
+                previous = latest.get(drop_id)
+                # The request counter, not the clock: a clock set back
+                # would otherwise keep a newer listing from replacing an
+                # older one until it caught up.
+                if previous is None or previous[0][1] <= requested[1]:
+                    # (request order, status, link to ask for, when it was
+                    # read, campaign ID, end time or None)
+                    latest[drop_id] = (
+                        requested,
+                        mark.get("status"),
+                        mark.get("account_link_url"),
+                        time.monotonic(),
+                        str(campaign.get("id") or ""),
+                        ends[drop_id],
+                    )
+                    newest.add(drop_id)
+            self.reward_group_latest_status = latest
+            # Before `known` is read: a drop of a campaign that ended more
+            # than the grace ago is no longer finished, and is not newly
+            # finished either.
+            self.__prune_ended_reward_groups(now)
+            latest = self.reward_group_latest_status
+            known = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+            finished = frozenset(
+                drop_id
+                for drop_id, entry in latest.items()
+                if entry[1] in CLAIMED_GROUP_STATUSES
+                or (entry[1] == CLAIMABLE_GROUP_STATUS and entry[2])
+            )
+            newly_finished = sorted(finished - known)
+            self.reward_group_finished_ids = finished
+            accepted = frozenset(getattr(self, "accepted_drop_ids", None) or ())
+            links = {}
+            for drop_id in sorted(newest - accepted):
+                campaign, _, mark = found[drop_id]
+                campaign_id = str(campaign.get("id") or "")
+                if (
+                    campaign_id
+                    and mark.get("status") == CLAIMABLE_GROUP_STATUS
+                    and mark.get("account_link_url")
+                ):
+                    links.setdefault(campaign_id, (campaign, mark["account_link_url"]))
+            warned = frozenset(getattr(self, "reward_group_link_warned", None) or ())
+            # A campaign whose drops this listing has the newest word for and
+            # none of which waits for a link any more (claimed, or linked) is
+            # warned about again if a later listing asks for a link again.
+            listed = set()
+            still_waiting = set()
+            for drop_id, (campaign, _, mark) in found.items():
+                campaign_id = str(campaign.get("id") or "")
+                listed.add(campaign_id)
+                if drop_id not in newest or (
+                    mark.get("status") == CLAIMABLE_GROUP_STATUS
+                    and mark.get("account_link_url")
+                ):
+                    still_waiting.add(campaign_id)
+            no_longer_waiting = frozenset(listed - still_waiting - {""})
+            if warned & no_longer_waiting:
+                warned = warned - no_longer_waiting
+                self.reward_group_link_warned = warned
+            fresh = [campaign_id for campaign_id in links if campaign_id not in warned]
+            if fresh:
+                self.reward_group_link_warned = warned | frozenset(fresh)
+                claim_warned = {
+                    entry.get("campaign_id")
+                    for entry in (
+                        getattr(self, "unlinked_drop_claims", None) or {}
+                    ).values()
+                    if isinstance(entry, dict)
+                }
+                to_warn = [
+                    links[campaign_id]
+                    for campaign_id in fresh
+                    if campaign_id not in claim_warned
+                ]
+            # Logged before the lock is let go, or a newer listing saying the
+            # reward was claimed could be recorded between the check and the
+            # warning. The logger only queues the record (see logger.py), so
+            # no notification is sent under the lock.
+            for campaign, url in to_warn:
+                game = campaign.get("game")
+                game = game if isinstance(game, dict) else {}
+                category_name = game.get("displayName") or game.get("name")
+                logger.warning(
+                    f'Can\'t claim Drops from "{campaign.get("name") or "Unknown campaign"}" '
+                    f"({category_name or 'Unknown game'}): link your game account "
+                    f"at {url}. Earned Drops stay claimable for a while after linking.",
+                    extra={"emoji": ":warning:", "event": Events.DROP_LINK_REQUIRED},
+                )
+        for drop_id in newly_finished:
+            campaign, drop, mark = found.get(drop_id, ({}, {}, {}))
+            self.__log_drop_check(
+                f"drop '{drop.get('name') or drop_id}' of campaign "
+                f"'{campaign.get('name') or campaign.get('id')}' is finished "
+                f"(Twitch: {mark.get('status')})",
+                level=logging.DEBUG,
+            )
+
+    @staticmethod
+    def __finished_drop_expiry(drop_end, campaign_end=None, recorded_at=None):
+        """When a finished drop's ID stops mattering: a year
+        (FINISHED_DROP_EXPIRY_GRACE) after its campaign ends, or after its
+        own end if later. A channel listing gives a Drop its campaign's
+        dates, so it can look watchable there past its own end.
+
+        Without the campaign's end (an accepted claim, a report row), it is
+        kept FINISHED_DROP_UNKNOWN_END_SECONDS from when it was recorded,
+        or to a year after the drop's end if later. Keeping one longer than
+        needed costs nothing but a line: a finished drop never needs
+        watching again."""
+
+        def aware(end):
+            if not isinstance(end, datetime):
+                return None
+            return end if end.tzinfo is not None else end.replace(tzinfo=timezone.utc)
+
+        drop_end, campaign_end = aware(drop_end), aware(campaign_end)
+        if campaign_end is not None:
+            last = max(campaign_end, drop_end or campaign_end)
+            return (last + FINISHED_DROP_EXPIRY_GRACE).timestamp()
+        recorded_at = time.time() if recorded_at is None else recorded_at
+        expires_at = recorded_at + FINISHED_DROP_UNKNOWN_END_SECONDS
+        if drop_end is not None:
+            expires_at = max(
+                expires_at, (drop_end + FINISHED_DROP_EXPIRY_GRACE).timestamp()
+            )
+        return expires_at
+
+    def __finished_inventory_drops(self, campaign) -> dict:
+        """{drop_id: expires_at} for an inventory campaign's drops with
+        nothing left to watch: claimed (or with an accepted claim), or fully
+        watched. Neither can become unwatched again, and the next session may
+        never see the campaign listed: the reward can be claimed elsewhere
+        while the miner is stopped.
+
+        Fully watched counts as the daily report counts it captured, with no
+        claim instance needed (#470): the saved report already makes such a
+        drop finished after a restart, and this keeps the two in step. The
+        reply's own minutes only: a light pass's newer ones are recorded by
+        the light pass, against the requirement its session reported."""
+        accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
+        accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
+        campaign_end = self.__parse_twitch_datetime(campaign.get("endAt"))
+        finished = {}
+        for drop in campaign.get("timeBasedDrops", []) or []:
+            if not isinstance(drop, dict) or drop.get("id") in [None, ""]:
+                continue
+            drop_id = str(drop["id"])
+            drop_self = drop.get("self")
+            if not isinstance(drop_self, dict):
+                drop_self = {}
+            instance_id = drop_self.get("dropInstanceID")
+            required = drop.get("requiredMinutesWatched") or 0
+            current = drop_self.get("currentMinutesWatched") or 0
+            if (
+                drop_self.get("isClaimed") is True
+                or (instance_id and instance_id in accepted_claims)
+                or drop_id in accepted_ids
+                or (
+                    0 < required <= current
+                    and drop_self.get("hasPreconditionsMet") is not False
+                    and not drop_sub_requirement_unmet(drop)
+                )
+            ):
+                finished[drop_id] = self.__finished_drop_expiry(
+                    self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
+                )
+        return finished
+
+    def __extend_finished_drops(self, campaigns):
+        """Keep a recorded finished drop for as long as a channel advertises
+        its campaign: Twitch can extend one it no longer lists in the
+        inventory, past the end the drop was recorded with."""
+        record, _version = self.__finished_drop_entries()
+        if not record:
+            return
+        extended = {}
+        for campaign in campaigns or ():
+            if not isinstance(campaign, dict):
+                continue
+            campaign_end = self.__parse_twitch_datetime(
+                campaign.get("endAt") or campaign.get("endsAt")
+            )
+            if campaign_end is None:
+                continue
+            for drop in campaign.get("timeBasedDrops") or []:
+                drop_id = str(drop.get("id") or "") if isinstance(drop, dict) else ""
+                if drop_id in record:
+                    extended[drop_id] = self.__finished_drop_expiry(
+                        self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
+                    )
+        # Only ever later: the record takes an ID's expiry when it is more
+        # than FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS later, and keeps a
+        # drop a year past its campaign's end anyway.
+        self.__record_finished_drops(extended)
+
+    def __finished_reward_drops(self, campaigns, finished_ids) -> dict:
+        """{drop_id: expires_at} for the stored reward campaigns' drops among
+        finished_ids with nothing left to claim: claimed, or with an accepted
+        claim. A channel listing after a restart may come later than the
+        channel checks, or not at all once the miner has left the category.
+
+        A drop that is only claimable is finished for this session (see
+        __watch_reward_progress_rows) but not saved: Twitch can hold a
+        group's reward until a game account is linked, and once it is, no
+        channel check would hand a drop saved as finished back to the claim.
+        After a restart, the next listing decides again."""
+        accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
+        accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
+        finished = {}
+        for campaign in campaigns:
+            campaign_end = self.__parse_twitch_datetime(campaign.get("endAt"))
+            for drop in campaign.get("timeBasedDrops") or []:
+                drop_id = str(drop.get("id") or "")
+                drop_self = drop.get("self") or {}
+                instance_id = drop_self.get("dropInstanceID")
+                nothing_to_claim = (
+                    drop_self.get("isClaimed") is True
+                    or drop_id in accepted_ids
+                    or (instance_id and instance_id in accepted_claims)
+                )
+                if drop_id and drop_id in finished_ids and nothing_to_claim:
+                    expires_at = self.__finished_drop_expiry(
+                        self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
+                    )
+                    finished[drop_id] = max(
+                        expires_at, finished.get(drop_id, expires_at)
+                    )
+        return finished
+
+    def __finished_drop_record_lock(self):
+        # Reentrant: end() saves the record as a signal handler on the main
+        # thread, which may be interrupted while updating it. Created lazily
+        # for tests that build Twitch with object.__new__.
+        lock = getattr(self, "finished_drop_record_lock", None)
+        if lock is None:
+            lock = RLock()
+            self.finished_drop_record_lock = lock
+        return lock
+
+    def __finished_drop_state(self):
+        state = getattr(self, "finished_drop_state", None)
+        return state if isinstance(state, tuple) else ({}, 0)
+
+    def __finished_drop_entries(self):
+        """(record, version) with the unlocked updates merged in. The version
+        then also holds them, so a save sees one as a change, and two reads
+        with the same version hold the same entries, apart from those that
+        expired in between.
+
+        An update's entry already expired is left out: only the next change
+        made with the lock folds the updates in, and until then only the next
+        update made without it removes those that have fully expired (see
+        __prune_expired_unlocked_updates). The version still holds an entry
+        left in, so that read and a later one with the same version differ
+        only by entries expired since, which no save writes anyway (see
+        finished_drops_to_save). A removed update changes the version. The
+        record's own expired entries are left in, as before, for the save to
+        filter.
+
+        The updates are read before the record: a fold assigns the record
+        before it removes the updates it took, so read in this order each is
+        in one or the other (or both, which merges to the same entries)."""
+        updates = tuple(getattr(self, "finished_drop_unlocked_updates", None) or ())
+        record, version = self.__finished_drop_state()
+        if not updates:
+            return record, version
+        now = time.time()
+        record = dict(record)
+        for expiries in updates:
+            for drop_id, expires_at in expiries.items():
+                if expires_at <= now:
+                    continue
+                if record.get(drop_id, float("-inf")) < expires_at:
+                    record[drop_id] = expires_at
+        return record, (version, updates)
+
+    def __update_finished_drop_state(self, expiries, adds_count=True, changed=False):
+        """With the record lock held: merge expiries into the record, fold
+        the unlocked updates in, and drop the expired entries. Returns
+        whether the version changed.
+
+        A new ID counts as a change when adds_count; an ID already there only
+        when its expiry is more than FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS
+        later (a shorter extension is not kept). Anything folded or dropped,
+        or changed True, counts too. With adds_count False the expiries are
+        merged keeping the later one of an ID, as restored from the file."""
+        updates = getattr(self, "finished_drop_unlocked_updates", None)
+        while True:
+            state = getattr(self, "finished_drop_state", None)
+            # Only these: others may be appended meanwhile, and stay for later.
+            taken = list(updates or ())
+            record, version = self.__finished_drop_state()
+            record = dict(record)
+            for pending in taken:
+                for drop_id, expires_at in pending.items():
+                    if record.get(drop_id, float("-inf")) < expires_at:
+                        record[drop_id] = expires_at
+            update_changed = changed
+            for drop_id, expires_at in expiries.items():
+                known = record.get(drop_id)
+                if known is None:
+                    record[drop_id] = expires_at
+                    update_changed = update_changed or adds_count
+                elif not adds_count:
+                    record[drop_id] = max(known, expires_at)
+                elif expires_at > known + FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS:
+                    record[drop_id] = expires_at
+                    update_changed = True
+            now = time.time()
+            expired = [
+                drop_id for drop_id, expires_at in record.items() if expires_at <= now
+            ]
+            for drop_id in expired:
+                del record[drop_id]
+            # The lock is reentrant: a signal handler's save on this thread
+            # may have folded and saved meanwhile (see restore_finished_drops).
+            # Assigning this record would undo that, so start again from it.
+            if getattr(self, "finished_drop_state", None) is not state:
+                continue
+            if not (update_changed or taken or expired):
+                if not adds_count:
+                    # Restored from the file, so already in it: no new version.
+                    self.finished_drop_state = (record, version)
+                return False
+            # One assignment, before the folded updates are removed: a signal
+            # handler's save between two would see the new record as already
+            # saved, or miss the folded updates. Versions only grow, so the
+            # new one was never saved with other entries.
+            self.finished_drop_state = (record, version + 1)
+            for pending in taken:
+                # By value, one at a time: a handler's fold may have removed
+                # it already, and one with the same entries is folded too.
+                try:
+                    updates.remove(pending)
+                except ValueError:
+                    pass
+            return True
+
+    @staticmethod
+    def __prune_expired_unlocked_updates(updates):
+        """Remove the unlocked updates whose entries have all expired, in
+        place and without the record lock. Partly expired ones are left
+        whole: a save may be reading them, and the reads leave out their
+        expired entries anyway (see __finished_drop_entries)."""
+        now = time.time()
+        for pending in tuple(updates):
+            if all(expires_at <= now for expires_at in pending.values()):
+                # By value, like a fold: any update equal to it has expired
+                # too, and one a fold already removed is simply gone.
+                try:
+                    updates.remove(pending)
+                except ValueError:
+                    pass
+
+    def __record_finished_drops(self, expiries):
+        """Add finished drops to the record saved across restarts. An ID
+        already there takes a new expiry only when it is more than
+        FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS later, so a drop stamped
+        a year from now each time it is seen doesn't rewrite the file.
+
+        A repeat of a reward group is left out: its "#N" ID is numbered by
+        this session and can name another repeat after a restart."""
+        expiries = {
+            str(drop_id): expires_at
+            for drop_id, expires_at in (expiries or {}).items()
+            if drop_id not in [None, ""] and not is_repeat_drop_id(drop_id)
+        }
+        if not expiries:
+            return
+        lock = self.__finished_drop_record_lock()
+        # A claim thread must not wait here for a thread end() interrupted
+        # holding the lock: shutdown waits for that claim thread and would
+        # save without its drop.
+        if lock.acquire(timeout=FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS):
+            try:
+                changed = self.__update_finished_drop_state(expiries)
+            finally:
+                lock.release()
+        else:
+            updates = getattr(self, "finished_drop_unlocked_updates", None)
+            if updates is None:
+                updates = self.finished_drop_unlocked_updates = []
+            # Only the next change made with the lock folds these in, and
+            # that can be far off, so the ones that have fully expired are
+            # dropped here to keep the list bounded, and an entry already
+            # expired is never added. Each goes with one list.remove, which
+            # another thread's append or a fold's own removal can't
+            # interleave with, and the list stays the same object. A save
+            # needn't see an expired entry anywhere, and the version holds
+            # the updates themselves, so a read after this one has another
+            # version (or the same entries).
+            self.__prune_expired_unlocked_updates(updates)
+            now = time.time()
+            expiries = {
+                drop_id: expires_at
+                for drop_id, expires_at in expiries.items()
+                if expires_at > now
+            }
+            record, _version = self.__finished_drop_entries()
+            changed = any(
+                drop_id not in record
+                or expires_at
+                > record[drop_id] + FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS
+                for drop_id, expires_at in expiries.items()
+            )
+            if changed:
+                # Appended, never replaced, so two such changes can't
+                # overwrite each other or one made under the lock; every save
+                # reads them, and the next change made with the lock folds
+                # them in.
+                updates.append(expiries)
+        # Outside the record lock. The miner's listener only wakes its saver,
+        # so callers holding the inventory or claim lock never wait on disk.
+        listener = getattr(self, "finished_drops_listener", None)
+        if changed and listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.debug(
+                    "Unable to schedule the finished Drops save", exc_info=True
+                )
+
+    def __restore_finished_drop_repeats(self, repeats, wait):
+        """Merge the reward groups' repeat numbers a previous session saved
+        (FinishedDropsLoad.repeats) into those this session keeps (see
+        __note_repeat_drop_ids). An entry this session already has stays:
+        it is newer. False when watch_reward_lock wasn't taken.
+
+        Under watch_reward_lock, like every change of them, so a listing
+        storing a record meanwhile loses nothing. Held only for this merge
+        in memory. With wait False it is waited for only as long as a
+        change waits for the record lock: the miner's save calls this, and
+        must not wait on a thread end() interrupted holding it.
+
+        Already in the file, so they make no new version to save, unless
+        this session holds entries the file lacks."""
+        if not isinstance(repeats, Mapping):
+            repeats = {}
+        lock = _watch_reward_lock(self)
+        if not lock.acquire(
+            timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
+        ):
+            return False
+        try:
+            current, version = self.__finished_drop_repeat_state()
+            now = time.time()
+            saved = normalize_finished_drop_repeats(repeats, now)
+            merged = normalize_finished_drop_repeats({**saved, **current}, now)
+            if merged != dict(current):
+                if merged != saved:
+                    version += 1
+                self.finished_drop_repeat_state = (MappingProxyType(merged), version)
+        finally:
+            lock.release()
+        return True
+
+    def restore_finished_drops(
+        self, entries, changed=False, wait=True, evidence=None, repeats=None
+    ):
+        """Take the finished drops a previous session saved: they count as
+        finished in channel checks and category discovery, though Twitch may
+        no longer list their campaign. They are not accepted claims, so a
+        claim the previous session never got accepted can still be sent.
+        The gist-match evidence saved with them (FinishedDropsLoad.evidence)
+        is taken too, and so are the reward groups' repeat numbers
+        (FinishedDropsLoad.repeats, see __restore_finished_drop_repeats).
+
+        They are already in the file, so they make no new version to save
+        unless changed is True (the file also held entries to leave out).
+        With wait False the record lock is waited for only as long as a
+        change waits for it, and False is returned when it wasn't taken: the
+        miner's save calls this, and must not wait on a thread end()
+        interrupted holding it."""
+        if not isinstance(entries, dict):
+            entries = {}
+        entries = {
+            str(drop_id): expires_at
+            for drop_id, expires_at in entries.items()
+            if drop_id not in [None, ""] and not is_repeat_drop_id(drop_id)
+        }
+        # Before the record lock, never under it: that is a leaf. Merged
+        # again, to the same entries, when the record lock isn't taken.
+        if not self.__restore_finished_drop_repeats(repeats, wait):
+            return False
+        lock = self.__finished_drop_record_lock()
+        if not lock.acquire(
+            timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
+        ):
+            return False
+        try:
+            self.__merge_finished_drop_evidence(evidence or (), from_file=True)
+            self.__update_finished_drop_state(
+                entries, adds_count=False, changed=changed
+            )
+            if entries:
+                self.restored_finished_drop_ids = frozenset(
+                    getattr(self, "restored_finished_drop_ids", None) or ()
+                ) | frozenset(entries)
+        finally:
+            lock.release()
+        return True
+
+    def restore_captured_drops(self, snapshot, now=None):
+        """Take the drops a saved daily-report snapshot shows captured as
+        finished, and add them to the record saved across restarts, so they
+        stay finished once the daily report is turned off.
+
+        A row marked "awaiting_claim" (a stored reward campaign's drop not
+        yet claimed, see __reward_row_awaits_claim) is finished for this
+        session only, as every captured row was before the record: it is
+        not saved, since Twitch can hold its reward until a game account is
+        linked, and a drop saved as finished would not be handed back to
+        the claim then. A row an older version wrote has no marker and is
+        saved as before.
+
+        Their gist-match evidence is saved too (see
+        __finished_drop_evidence_of), so it migrates from the daily-report
+        state along with the IDs."""
+        if not isinstance(snapshot, dict):
+            return
+        self.__add_finished_drop_evidence(
+            self.__finished_drop_evidence_of(snapshot.values()), wait=True
+        )
+        now = time.time() if now is None else now
+        captured = {}
+        awaiting_claim = set()
+        for payload in snapshot.values():
+            if not isinstance(payload, dict) or payload.get("status") != "captured":
+                continue
+            drop_id = payload.get("drop_id")
+            if drop_id in [None, ""] or is_repeat_drop_id(drop_id):
+                continue
+            if payload.get("awaiting_claim") is True:
+                awaiting_claim.add(str(drop_id))
+                continue
+            recorded_ms = payload.get("x")
+            expires_at = self.__finished_drop_expiry(
+                self.__parse_twitch_datetime(payload.get("drop_end_at")),
+                recorded_at=(
+                    recorded_ms / 1000
+                    if isinstance(recorded_ms, (int, float))
+                    and not isinstance(recorded_ms, bool)
+                    else None
+                ),
+            )
+            if expires_at > now:
+                captured[str(drop_id)] = max(
+                    expires_at, captured.get(str(drop_id), expires_at)
+                )
+        # A drop with rows under several categories is saved only when none
+        # of them awaits its claim.
+        captured = {
+            drop_id: expires_at
+            for drop_id, expires_at in captured.items()
+            if drop_id not in awaiting_claim
+        }
+        if not captured and not awaiting_claim:
+            return
+        if captured:
+            self.__record_finished_drops(captured)
+        with self.__finished_drop_record_lock():
+            self.restored_finished_drop_ids = (
+                frozenset(getattr(self, "restored_finished_drop_ids", None) or ())
+                | frozenset(captured)
+                | frozenset(awaiting_claim)
+            )
+
+    def finished_drops_to_save(self, now=None, with_evidence=False, with_repeats=False):
+        """(entries, token) when the record, the gist-match evidence or the
+        reward groups' repeat numbers changed since they were last saved,
+        without the expired entries; None otherwise. With with_evidence,
+        (entries, token, evidence): also the evidence still needed, and with
+        with_repeats as well, (entries, token, evidence, repeats): also the
+        repeat numbers still needed, for save_finished_drops. The token is
+        for finished_drops_saved.
+
+        The token covers the record's version, the evidence's (its version
+        and the evidence added without the record lock) and the repeat
+        numbers' version, so a save holding an older token never marks
+        newer evidence or numbers saved. It is the record's version alone
+        until there is evidence or a changed number to save, as before
+        #479, and without a changed number, what it was before #353.
+
+        Takes no lock, nor does finished_drops_saved: end() saves as a signal
+        handler, possibly on a thread interrupted while holding the record
+        lock, and the saver must not wait on that thread either."""
+        now = time.time() if now is None else now
+        held, evidence_version, pending = self.__finished_drop_evidence_parts()
+        repeats, repeats_version = self.__finished_drop_repeat_state()
+        record, version = self.__finished_drop_entries()
+        if repeats_version:
+            token = (version, evidence_version, pending, repeats_version)
+        elif evidence_version or pending:
+            token = (version, evidence_version, pending)
+        else:
+            token = version
+        if token == getattr(self, "finished_drop_record_saved_version", 0):
+            return None
+        entries = {
+            drop_id: expires_at
+            for drop_id, expires_at in record.items()
+            if expires_at > now
+        }
+        if not with_evidence:
+            return entries, token
+        evidence = normalize_finished_drop_evidence(held.union(*pending), now)
+        if not with_repeats:
+            return entries, token, evidence
+        return entries, token, evidence, normalize_finished_drop_repeats(repeats, now)
+
+    def finished_drops_saved(self, token):
+        """The file now holds what finished_drops_to_save returned with this
+        token. Not the newest saved: a save interrupted by a signal handler's
+        own can finish last, putting an older one back, which the next save
+        must replace."""
+        self.finished_drop_record_saved_version = token
+
+    def __finished_drop_evidence_state(self):
+        # (frozenset of (category, campaign, item_name, drop_end_at) tuples,
+        # version), replaced whole with the record lock held, so the evidence
+        # and its version are read together without a lock. Absent before the
+        # first evidence, and in tests that build Twitch with object.__new__.
+        state = getattr(self, "finished_drop_evidence_state", None)
+        return state if isinstance(state, tuple) else (frozenset(), 0)
+
+    def __finished_drop_evidence_parts(self):
+        """(held, version, pending) without a lock: the held evidence, its
+        version, and the evidence added without the record lock, as a tuple
+        of the entry tuples each addition appended.
+
+        Pending is read first: a fold assigns the held evidence before it
+        removes what it took, so read in this order each entry is in one or
+        the other (or both)."""
+        pending = tuple(getattr(self, "finished_drop_unlocked_evidence", None) or ())
+        held, version = self.__finished_drop_evidence_state()
+        return held, version, pending
+
+    def __finished_drop_evidence(self):
+        """Every evidence entry held, with those added without the record
+        lock: what the gist match reads and the next save writes."""
+        held, _version, pending = self.__finished_drop_evidence_parts()
+        return held.union(*pending)
+
+    @staticmethod
+    def __finished_drop_evidence_of(rows):
+        """The gist-match evidence of captured report rows: their category,
+        campaign, item name and drop end exactly as the rows hold them, as
+        the analytics file gives them to the match when analytics is on.
+
+        Left out like the IDs restore_captured_drops saves: a row awaiting
+        its claim (and every row of a drop with one), since Twitch may still
+        hold that reward until a game account is linked, and a repeat of a
+        reward group, since one repeat earned doesn't finish its reward. A
+        row without a usable end can never match, and is left out too. This
+        session still matches all of them from memory, or from the analytics
+        file (see __captured_drop_history)."""
+        captured = []
+        awaiting_claim = set()
+        for row in rows or ():
+            if not isinstance(row, dict) or row.get("status") != "captured":
+                continue
+            drop_id = row.get("drop_id")
+            drop_id = None if drop_id in [None, ""] else str(drop_id)
+            if drop_id is not None and is_repeat_drop_id(drop_id):
+                continue
+            if row.get("awaiting_claim") is True:
+                if drop_id is not None:
+                    awaiting_claim.add(drop_id)
+                continue
+            captured.append((drop_id, row))
+        entries = set()
+        for drop_id, row in captured:
+            if drop_id is not None and drop_id in awaiting_claim:
+                continue
+            entry = finished_drop_evidence_entry(row)
+            if entry is not None:
+                entries.add(entry)
+        return entries
+
+    def __merge_finished_drop_evidence(self, entries, from_file=False):
+        """With the record lock held: merge evidence entries, and fold in
+        those added without the lock, leaving out the ones no longer needed.
+        Returns whether any was added.
+
+        The evidence and its new version are one assignment: a signal
+        handler's save reads either the old pair or the new, never new
+        evidence under a version already saved. The version is new unless
+        nothing was added or folded (pruning alone makes none: a save leaves
+        those out anyway), or the merge restored the file's evidence
+        (from_file) and holds nothing else: that is already in the file."""
+        unlocked = getattr(self, "finished_drop_unlocked_evidence", None)
+        while True:
+            before = getattr(self, "finished_drop_evidence_state", None)
+            # Only these: others may be appended meanwhile, and stay for later.
+            taken = list(unlocked or ())
+            current, version = self.__finished_drop_evidence_state()
+            now = time.time()
+            merged = frozenset(
+                normalize_finished_drop_evidence(current.union(entries, *taken), now)
+            )
+            added = bool(merged - current)
+            # Reentrant lock: a signal handler's save on this thread may have
+            # restored the file's evidence meanwhile; start again from it.
+            if getattr(self, "finished_drop_evidence_state", None) is not before:
+                continue
+            if not added and not taken:
+                if merged != current:
+                    self.finished_drop_evidence_state = (merged, version)
+                return False
+            if (
+                from_file
+                and not taken
+                and merged == frozenset(normalize_finished_drop_evidence(entries, now))
+            ):
+                new_version = version
+            else:
+                new_version = next(_FINISHED_DROP_EVIDENCE_VERSIONS)
+            self.finished_drop_evidence_state = (merged, new_version)
+            for pending in taken:
+                # By value, one at a time, after the assignment (see
+                # __finished_drop_evidence_parts): a handler's fold may have
+                # removed it already, and one with the same entries is folded.
+                try:
+                    unlocked.remove(pending)
+                except ValueError:
+                    pass
+            return added
+
+    def __add_unlocked_finished_drop_evidence(self, entries):
+        """Without the record lock, held by a thread end() interrupted: keep
+        the new evidence entries where every save reads them (see
+        finished_drops_to_save), like the record's unlocked updates, for the
+        next merge made with the lock to fold in. Returns whether any was
+        new.
+
+        Appended, never replaced, so two additions can't overwrite each
+        other or a fold. An addition whose entries no save would write any
+        more (ended past the grace) is dropped here, to keep the list
+        bounded, with one list.remove, which an append or a fold's own
+        removal can't interleave with."""
+        unlocked = getattr(self, "finished_drop_unlocked_evidence", None)
+        if unlocked is None:
+            with _FINISHED_DROP_UNLOCKED_EVIDENCE_CREATE_LOCK:
+                unlocked = getattr(self, "finished_drop_unlocked_evidence", None)
+                if unlocked is None:
+                    unlocked = self.finished_drop_unlocked_evidence = []
+        now = time.time()
+        for pending in tuple(unlocked):
+            if not normalize_finished_drop_evidence(pending, now):
+                try:
+                    unlocked.remove(pending)
+                except ValueError:
+                    pass
+        new = frozenset(entries) - self.__finished_drop_evidence()
+        if not new:
+            return False
+        unlocked.append(tuple(sorted(new)))
+        return True
+
+    def __add_finished_drop_evidence(self, entries, wait=False):
+        """Merge evidence entries, saving the new ones. Idempotent: entries
+        already held take no lock and make no version. Without wait the
+        record lock is waited for only as long as a change waits for it;
+        when it isn't taken, the new entries are added without it (see
+        __add_unlocked_finished_drop_evidence), so a save made after that,
+        end()'s included, still writes them."""
+        entries = frozenset(normalize_finished_drop_evidence(entries))
+        if not entries or entries <= self.__finished_drop_evidence():
+            return False
+        lock = self.__finished_drop_record_lock()
+        if lock.acquire(timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS):
+            try:
+                added = self.__merge_finished_drop_evidence(entries)
+            finally:
+                lock.release()
+        else:
+            added = self.__add_unlocked_finished_drop_evidence(entries)
+        # Outside the record lock, like __record_finished_drops.
+        listener = getattr(self, "finished_drops_listener", None)
+        if added and listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.debug(
+                    "Unable to schedule the finished Drops save", exc_info=True
+                )
+        return added
+
+    def sync_finished_drop_evidence(self, timeout=None):
+        """Save the gist-match evidence of the captured rows the drop report
+        holds in memory (with analytics on or off), so a gist-only campaign
+        this account finished stays finished after a restart (#479).
+
+        The claim path records a drop's ID and stores its report row at
+        different moments, so this reconciles rather than hooking either: it
+        runs before each gist match, on every main loop pass, at startup,
+        before a requested restart saves, and as each worker that claims
+        drops finishes (see __sync_finished_drop_evidence_after_work), so a
+        claim shutdown waits for is in its final save. It changes nothing (no
+        version, no write) once the evidence is held.
+
+        Takes analytics_mutex, waiting at most timeout seconds when given
+        (False, nothing taken, when it wasn't had), then, after releasing it,
+        the record lock with a timeout; the evidence is kept for the saves
+        without it when that times out (a thread end() interrupted holds it).
+        Not for end(), nor with either lock held."""
+        mutex = getattr(self, "analytics_mutex", None)
+        if mutex is None or timeout is None:
+            with mutex if mutex is not None else nullcontext():
+                entries = self.__captured_finished_drop_evidence()
+        elif mutex.acquire(timeout=timeout):
+            try:
+                entries = self.__captured_finished_drop_evidence()
+            finally:
+                mutex.release()
+        else:
+            return False
+        return self.__add_finished_drop_evidence(entries)
+
+    def __captured_finished_drop_evidence(self):
+        # With analytics_mutex held.
+        return self.__finished_drop_evidence_of(
+            row
+            for row in (getattr(self, "drop_report_state", None) or {}).values()
+            if isinstance(row, dict) and row.get("status") == "captured"
+        )
+
+    def __sync_finished_drop_evidence_after_work(self):
+        """On a worker thread that may have claimed drops, as it finishes a
+        claim or a pass: take the evidence of the rows it captured. The main
+        loop's sync may have run for the last time already (shutdown waits
+        for these workers, then saves without another sync, as end() can't
+        take analytics_mutex), so this is what puts them in that save.
+
+        Never on a signal handler (they run on the main thread), and with a
+        bounded wait, since shutdown waits for this thread. Never raises."""
+        try:
+            self.sync_finished_drop_evidence(
+                timeout=FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS
+            )
+        except Exception:
+            logger.debug("Unable to update the finished Drops evidence", exc_info=True)
 
     @staticmethod
     def __campaign_link_from_inventory(campaign):
@@ -10925,6 +17281,8 @@ class Twitch(object):
             "campaign_id": campaign.get("id"),
             "connected": connected if isinstance(connected, bool) else None,
             "url": campaign.get("accountLinkURL") or None,
+            # Raw: the campaign's end, for a refused claim's link warning.
+            "ends_at": campaign.get("endAt") or None,
         }
 
     @staticmethod
@@ -11077,7 +17435,12 @@ class Twitch(object):
         # the drop unclaimed. Not a claim: no Claim log, no DROP_CLAIM, no
         # analytics, and the caller keeps is_claimed False. Warn once per
         # campaign (again after a restart, as a reminder) and back off until
-        # the inventory reports the account linked.
+        # the inventory reports the account linked. The campaign is recorded
+        # in reward_group_link_warned too, so neither path warns again once
+        # this entry ages out or the inventory stops listing the drop; it
+        # leaves the set the way a listing's warning does (a newer listing
+        # no longer asking for the link, or the campaign's end), or once the
+        # reward is delivered (see __forget_unlinked_claim).
         instance_id = drop.drop_instance_id
         self.accepted_drop_claims.pop(instance_id, None)
         campaign_id = self.__link_campaign_id(campaign, campaign_link)
@@ -11087,28 +17450,72 @@ class Twitch(object):
             game = campaign.game or {}
             category_name = game.get("displayName") or game.get("name")
         url = campaign_link.get("url") if isinstance(campaign_link, dict) else None
-        alive = self.unlinked_drop_claims
-        already_warned = instance_id in alive or (
-            campaign_id is not None
-            and any(entry["campaign_id"] == campaign_id for entry in alive.values())
+        ends_at = (
+            self.__parse_twitch_datetime(campaign_link.get("ends_at"))
+            if isinstance(campaign_link, dict)
+            and isinstance(campaign_link.get("ends_at"), str)
+            else None
         )
-        self.unlinked_drop_claims = {
-            **alive,
-            instance_id: {
-                "stamp": now,
-                "campaign_id": campaign_id,
-                "drop_id": str(drop.id) if getattr(drop, "id", None) else None,
-                "campaign": campaign_name,
-                "category": category_name,
-                "url": url,
-                "drop": str(getattr(drop, "name", None) or "Unknown drop"),
-                "connected": (
-                    campaign_link.get("connected")
-                    if isinstance(campaign_link, dict)
-                    else None
-                ),
-            },
-        }
+        if ends_at is None and campaign_id is not None:
+            entity_end = getattr(campaign, "end_at", None)
+            if (
+                isinstance(entity_end, datetime)
+                and str(getattr(campaign, "id", None) or "") == campaign_id
+            ):
+                ends_at = entity_end
+        # Under the same leaf lock as __remember_finished_reward_groups, which
+        # also warns about a link: whichever path comes first warns.
+        with self.__drop_state_lock("reward_group_finished_lock"):
+            alive = self.unlinked_drop_claims
+            already_warned = (
+                instance_id in alive
+                or (
+                    campaign_id is not None
+                    and any(
+                        entry["campaign_id"] == campaign_id for entry in alive.values()
+                    )
+                )
+                or campaign_id
+                in (getattr(self, "reward_group_link_warned", None) or ())
+            )
+            if campaign_id is not None:
+                warned = frozenset(
+                    getattr(self, "reward_group_link_warned", None) or ()
+                )
+                if campaign_id not in warned:
+                    self.reward_group_link_warned = warned | {campaign_id}
+                # Its end, for __prune_ended_reward_groups: a campaign no
+                # listing reports leaves the set once it ended.
+                claim_ends = dict(
+                    getattr(self, "reward_group_claim_warned_ends", None) or {}
+                )
+                if ends_at is not None or campaign_id not in claim_ends:
+                    claim_ends[campaign_id] = ends_at
+                self.reward_group_claim_warned_ends = claim_ends
+                if ends_at is not None:
+                    due = ends_at + timedelta(
+                        seconds=self.__reward_group_prune_grace_seconds()
+                    )
+                    prune_at = getattr(self, "reward_group_prune_at", None)
+                    if prune_at is None or due < prune_at:
+                        self.reward_group_prune_at = due
+            self.unlinked_drop_claims = {
+                **alive,
+                instance_id: {
+                    "stamp": now,
+                    "campaign_id": campaign_id,
+                    "drop_id": str(drop.id) if getattr(drop, "id", None) else None,
+                    "campaign": campaign_name,
+                    "category": category_name,
+                    "url": url,
+                    "drop": str(getattr(drop, "name", None) or "Unknown drop"),
+                    "connected": (
+                        campaign_link.get("connected")
+                        if isinstance(campaign_link, dict)
+                        else None
+                    ),
+                },
+            }
         self.__mark_drop_accepted(drop)
         if not already_warned:
             logger.warning(
@@ -11119,6 +17526,36 @@ class Twitch(object):
                 extra={"emoji": ":warning:", "event": Events.DROP_LINK_REQUIRED},
             )
         return False
+
+    def __clear_link_warning_after_delivery(self, campaign_id):
+        # Called under the claim lock, once no refused claim of the campaign
+        # is left. A reward of the campaign went out, so the account got
+        # linked: the campaign is warned about again if a later claim or
+        # listing needs a link, unless the newest listing of one of its drops
+        # still asks for one (that listing's warning stands until a newer one
+        # stops asking, see __remember_finished_reward_groups).
+        with self.__drop_state_lock("reward_group_finished_lock"):
+            warned = frozenset(getattr(self, "reward_group_link_warned", None) or ())
+            if campaign_id not in warned:
+                return
+            listed_waiting = any(
+                status[4] == campaign_id
+                and status[1] == CLAIMABLE_GROUP_STATUS
+                and status[2]
+                for status in (
+                    getattr(self, "reward_group_latest_status", None) or {}
+                ).values()
+            )
+            if listed_waiting:
+                return
+            self.reward_group_link_warned = warned - {campaign_id}
+            claim_ends = getattr(self, "reward_group_claim_warned_ends", None) or {}
+            if campaign_id in claim_ends:
+                self.reward_group_claim_warned_ends = {
+                    other: ends_at
+                    for other, ends_at in claim_ends.items()
+                    if other != campaign_id
+                }
 
     def __forget_unlinked_claim(self, instance_id, entry, delivered):
         # Called under the claim lock. The reward is delivered, so the
@@ -11136,6 +17573,8 @@ class Twitch(object):
             for other in self.unlinked_drop_claims.values()
         ):
             return
+        if campaign_id is not None:
+            self.__clear_link_warning_after_delivery(campaign_id)
         # Says what was observed: the inventory does not tell who claimed it.
         logger.info(
             f'Drops from "{entry["campaign"] or "Unknown campaign"}" have been '
@@ -11151,9 +17590,15 @@ class Twitch(object):
         campaign_name_override=None,
         category_name_override=None,
         campaign_link=None,
+        campaign_id_override=None,
+        reward_group=False,
+        defer_report=False,
     ):
         # Held across the request so a concurrent pass sees the accepted claim
-        # instead of claiming and notifying a second time.
+        # instead of claiming and notifying a second time. With defer_report
+        # (the quest claim pass), an accepted claim's report rows are written
+        # after this returns, by the claim report writer (see
+        # __defer_claim_report); otherwise before, under this lock.
         with self.__claim_lock():
             result = self.__claim_drop(
                 drop,
@@ -11162,6 +17607,9 @@ class Twitch(object):
                 campaign_name_override=campaign_name_override,
                 category_name_override=category_name_override,
                 campaign_link=campaign_link,
+                campaign_id_override=campaign_id_override,
+                reward_group=reward_group,
+                defer_report=defer_report,
             )
             if getattr(drop, "id", None):
                 self.__update_pending_drop_claim(
@@ -11177,7 +17625,23 @@ class Twitch(object):
         campaign_name_override=None,
         category_name_override=None,
         campaign_link=None,
+        campaign_id_override=None,
+        reward_group=False,
+        defer_report=False,
     ):
+        # A reward group of a reward campaign (a quest): sent by
+        # __claim_watch_reward_drop (reward_group=True), or by a sync of a
+        # Campaign built from a converted reward campaign, whose
+        # reward_categories are never empty. Every such group is sitewide:
+        # campaign_from_reward_groups keeps only the groups any channel of a
+        # category earns (one limited to channels is left out), and the
+        # dashboard listing only offers those Twitch doesn't mark isSitewide
+        # false (is_watch_reward_listing). The raw isSitewide isn't kept in
+        # the converted record, and needn't be. Its claim is judged as
+        # Twitch's own drops page judges it (see the response checks below).
+        reward_group = reward_group is True or bool(
+            getattr(campaign, "reward_categories", None)
+        )
         if getattr(self, "accepted_drop_claims", None) is None:
             self.accepted_drop_claims = {}
         now = time.monotonic()
@@ -11230,7 +17694,7 @@ class Twitch(object):
                         **self.unlinked_drop_claims,
                         instance_id: {**unlinked, "url": link_url},
                     }
-                self.__mark_drop_accepted(drop)
+                self.__mark_drop_accepted(drop, defer_report=defer_report)
                 return False
             else:
                 # Stamp the retry before sending it, as for accepted claims.
@@ -11238,6 +17702,44 @@ class Twitch(object):
                     **self.unlinked_drop_claims,
                     instance_id: {**unlinked, "stamp": now},
                 }
+
+        def journal_claim(already_claimed):
+            # Before the Drops data entry, which can only be written later.
+            # Never raises: on the retry paths it runs before the claim
+            # request, which must still be sent.  Returns the drop's reward
+            # variants, for the Drops data entry ([] when unreadable).
+            variants = []
+            try:
+                try:
+                    variants = self.__drop_variant_entries_from_drop(drop)
+                except Exception:
+                    logger.debug("Unable to read a drop's rewards", exc_info=True)
+                    variants = []
+                self.__journal_drop_claim(
+                    drop,
+                    variants,
+                    campaign=campaign,
+                    campaign_name_override=campaign_name_override,
+                    category_name_override=category_name_override,
+                    campaign_id=self.__link_campaign_id(campaign, campaign_link)
+                    or campaign_id_override,
+                    already_claimed=already_claimed,
+                )
+            except Exception:
+                logger.debug("Unable to journal a drop claim", exc_info=True)
+            return variants
+
+        def has_unwritten_claim():
+            try:
+                return bool(
+                    getattr(drop, "id", None)
+                ) and history_journal.JOURNAL.has_unwritten_claim(
+                    f"{drop.drop_instance_id}|{drop.id}"
+                )
+            except Exception:
+                logger.debug("Unable to read History's journal", exc_info=True)
+                return False
+
         accepted_at = self.accepted_drop_claims.get(instance_id)
         accepted_for = getattr(self, "accepted_claim_drop_ids", None)
         if accepted_for is None:
@@ -11251,6 +17753,10 @@ class Twitch(object):
             # claim, not a retry of the accepted one.
             accepted_at = None
         if accepted_at is not None:
+            # Twitch accepted it in this process.  Writes nothing once
+            # History has the claim; a record that could not be written then
+            # is written now, whatever this pass does with the claim.
+            journal_claim(False)
             if (now - accepted_at) < ACCEPTED_CLAIM_RETRY_SECONDS:
                 # Repeats on every claim pass while the inventory lags.
                 self.__log_drop_check(
@@ -11258,7 +17764,7 @@ class Twitch(object):
                     "it and the inventory has not caught up yet",
                     level=logging.DEBUG,
                 )
-                self.__mark_drop_accepted(drop)
+                self.__mark_drop_accepted(drop, defer_report=defer_report)
                 return True
             # Stamp the retry before sending it, so a failed retry also waits
             # a full interval instead of repeating on every pass.
@@ -11268,10 +17774,27 @@ class Twitch(object):
                 "unclaimed after Twitch accepted it",
                 extra={"emoji": ":package:"},
             )
+        elif has_unwritten_claim():
+            # Twitch accepted it before, but History's record could not be
+            # written then, and the accepted claim is no longer remembered
+            # here: written now, whatever this request does.
+            journal_claim(False)
 
+        if self.__claims_stopping():
+            # The miner stopped while this claim waited for the claim lock:
+            # no new request (one already sent is finished by its caller).
+            return False
         self.claim_requests_sent = getattr(self, "claim_requests_sent", 0) + 1
+        send_claim = self.gql.claim_drop_rewards
+        if reward_group:
+            # Reads an answer without a status instead of failing it as
+            # malformed. A client without it (a test stand-in) sends the
+            # claim the strict way.
+            send_claim = (
+                getattr(self.gql, "claim_reward_group_rewards", None) or send_claim
+            )
         try:
-            response = self.gql.claim_drop_rewards(drop.drop_instance_id)
+            response = send_claim(drop.drop_instance_id)
         except RetryError as error:
             logger.error(f"Unable to claim {drop}: {error}")
             return False
@@ -11279,13 +17802,35 @@ class Twitch(object):
             if response.errors:
                 logger.error(f"Unable to claim {drop}: {response.errors}")
                 return False
+            status = response.status
+            if reward_group and (
+                status == "LIMITED"
+                or (status is None and getattr(response, "claim_present", None) is True)
+            ):
+                # Twitch's drops page counts a reward group's claim as
+                # accepted when the answer has a payload whose status is
+                # LIMITED or missing, as well as ELIGIBLE_FOR_ALL or
+                # DROP_INSTANCE_ALREADY_CLAIMED; a null payload is still a
+                # failure. Neither says the reward went out earlier, so it
+                # is recorded and notified as a fresh claim, like
+                # ELIGIBLE_FOR_ALL. A Drop claim answered so stays a failure.
+                self.__log_drop_check(
+                    f"Twitch answered the claim of drop {drop.id} with "
+                    f"{status or 'no status'}; counted as accepted, as for "
+                    "any reward group",
+                    level=logging.DEBUG,
+                )
+                status = "ELIGIBLE_FOR_ALL"
             # Checked before the accepted statuses: an unlinked response is
             # accepted by Twitch but delivers nothing, and must not re-stamp
             # the accepted claim or count as one. An already-claimed drop is
-            # delivered whatever the flag says.
+            # delivered whatever the flag says. A sitewide reward group has
+            # no game account to link, so its flag says nothing about
+            # delivery: the claim is accepted.
             if (
-                response.status == "ELIGIBLE_FOR_ALL"
+                status == "ELIGIBLE_FOR_ALL"
                 and getattr(response, "is_user_account_connected", None) is False
+                and not reward_group
             ):
                 return self.__record_unlinked_claim(
                     drop,
@@ -11295,7 +17840,7 @@ class Twitch(object):
                     campaign_name_override=campaign_name_override,
                     category_name_override=category_name_override,
                 )
-            if response.status in [
+            if status in [
                 "ELIGIBLE_FOR_ALL",
                 "DROP_INSTANCE_ALREADY_CLAIMED",
             ]:
@@ -11315,10 +17860,10 @@ class Twitch(object):
                     },
                     drop.drop_instance_id: str(drop.id),
                 }
-                self.__mark_drop_accepted(drop)
+                self.__mark_drop_accepted(drop, defer_report=defer_report)
                 if accepted_at is not None:
                     return True
-                if response.status == "DROP_INSTANCE_ALREADY_CLAIMED":
+                if status == "DROP_INSTANCE_ALREADY_CLAIMED":
                     # Claimed earlier, for example before a restart: that
                     # claim already sent the notification.
                     logger.info(
@@ -11332,6 +17877,27 @@ class Twitch(object):
                     )
                 if unlinked is not None:
                     self.__forget_unlinked_claim(instance_id, unlinked, True)
+                elif (
+                    status == "ELIGIBLE_FOR_ALL"
+                    # A reward group's claim accepted with the flag false
+                    # doesn't say the account got linked.
+                    and getattr(response, "is_user_account_connected", None)
+                    is not False
+                ):
+                    # Delivered with the account linked: a campaign a refused
+                    # claim warned about, whose entry is gone, is warned about
+                    # again if it needs a link later.
+                    linked_campaign_id = (
+                        self.__link_campaign_id(campaign, campaign_link)
+                        or campaign_id_override
+                    )
+                    if linked_campaign_id and not any(
+                        entry["campaign_id"] == str(linked_campaign_id)
+                        for entry in self.unlinked_drop_claims.values()
+                    ):
+                        self.__clear_link_warning_after_delivery(
+                            str(linked_campaign_id)
+                        )
                 if campaign is not None:
                     remaining_drops = [
                         campaign_drop
@@ -11345,17 +17911,37 @@ class Twitch(object):
                             f"campaign {campaign.id} final drop {drop.id} claimed; "
                             "waiting for inventory completion confirmation"
                         )
-                for variant in self.__drop_variant_entries_from_drop(drop):
-                    self.__save_drop_claim_analytics(
-                        drop,
-                        campaign=campaign,
-                        streamer_username=streamer_username,
-                        campaign_name_override=campaign_name_override,
-                        category_name_override=category_name_override,
-                        item_name_override=variant.get("name"),
-                        benefit_override=variant.get("benefit"),
-                        item_art_url_override=variant.get("item_art_url"),
-                    )
+                variants = journal_claim(status == "DROP_INSTANCE_ALREADY_CLAIMED")
+
+                def save_claim_rows():
+                    # Twitch accepted the claim: the Drops data entries can't
+                    # make this report it as failed, and one reward that fails
+                    # to save doesn't stop the others.
+                    for variant in variants:
+                        try:
+                            self.__save_drop_claim_analytics(
+                                drop,
+                                campaign=campaign,
+                                streamer_username=streamer_username,
+                                campaign_name_override=campaign_name_override,
+                                category_name_override=category_name_override,
+                                item_name_override=variant.get("name"),
+                                benefit_override=variant.get("benefit"),
+                                item_art_url_override=variant.get("item_art_url"),
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Unable to save a claimed drop to the Drops data",
+                                exc_info=True,
+                            )
+
+                if defer_report:
+                    if variants:
+                        # After the rows __mark_drop_accepted queued: written
+                        # in that order (see __defer_claim_report).
+                        self.__defer_claim_report(save_claim_rows)
+                else:
+                    save_claim_rows()
                 return True
             logger.error(f"Unable to claim {drop}: unexpected status {response.status}")
             return False
@@ -11387,7 +17973,10 @@ class Twitch(object):
                         drop = Drop(drop_dict)
                         drop.update(drop_dict["self"])
                         campaign_drops.append(drop)
-                        if drop.is_claimable is True:
+                        # Once the miner stops, nothing more is claimed (a
+                        # request already sent still completes); the drops
+                        # are still listed, so the checks below stay right.
+                        if drop.is_claimable is True and not self.__claims_stopping():
                             sent_before = getattr(self, "claim_requests_sent", 0)
                             drop.is_claimed = self.claim_drop(
                                 drop,
@@ -11400,7 +17989,7 @@ class Twitch(object):
                             # Pace requests only; a claim skipped by its
                             # backoff sent nothing.
                             if getattr(self, "claim_requests_sent", 0) != sent_before:
-                                time.sleep(random.uniform(5, 10))
+                                self.__pause_claims(random.uniform(5, 10))
                     if campaign_drops and all(
                         drop.is_claimed is True for drop in campaign_drops
                     ):
@@ -11420,23 +18009,33 @@ class Twitch(object):
         logger.debug(f"PubSub drop-claim received: {data}")
         if not data.get("drop_instance_id"):
             return
-        Thread(
-            target=self.__claim_drops_from_event_worker,
-            name="Drop claim (PubSub)",
-            daemon=True,
-        ).start()
+        self.__start_drop_claim_thread(
+            self.__claim_drops_from_event_worker, "Drop claim (PubSub)"
+        )
 
     def __claim_drops_from_event_worker(self):
-        # Give the inventory a moment to reflect the new dropInstanceID
-        time.sleep(random.uniform(2, 5))
+        # Give the inventory a moment to reflect the new dropInstanceID; a
+        # stop ends the wait at once.
+        if self.__pause_claims(random.uniform(2, 5)):
+            return
         # A running pass may hold an inventory that predates this drop: wait for
         # it to finish, then run our own sweep rather than dropping the event.
-        if not self.prompt_claim_pass_lock.acquire(timeout=300):
-            logger.warning(
-                "Drop claim after PubSub event timed out waiting for a running claim pass"
-            )
-            return
+        # Waits in short steps, so a stop is noticed while waiting.
+        deadline = time.monotonic() + DROP_CLAIM_LOCK_WAIT_SECONDS
+        while not self.prompt_claim_pass_lock.acquire(
+            timeout=DROP_CLAIM_LOCK_POLL_SECONDS
+        ):
+            if self.__claims_stopping():
+                return
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Drop claim after PubSub event timed out waiting for a running "
+                    "claim pass"
+                )
+                return
         try:
+            if self.__claims_stopping():
+                return
             self.claim_all_drops_from_inventory()
         except Exception:
             logger.error(
@@ -11464,12 +18063,10 @@ class Twitch(object):
                 for instance_id, stamp in self.prompt_claim_last.items()
                 if (now - stamp) < PROMPT_CLAIM_DEBOUNCE_SECONDS
             }
-        Thread(
-            target=self.__run_prompt_claim,
-            args=(drop, campaign),
-            name=f"prompt-claim-{campaign.id}",
-            daemon=True,
-        ).start()
+        if not self.__start_drop_claim_thread(
+            self.__run_prompt_claim, f"prompt-claim-{campaign.id}", (drop, campaign)
+        ):
+            self.__clear_prompt_claim_debounce(drop.drop_instance_id)
 
     def __clear_prompt_claim_debounce(self, drop_instance_id):
         # The debounce entry is written optimistically, before the claim is
@@ -11492,6 +18089,9 @@ class Twitch(object):
             self.__clear_prompt_claim_debounce(drop.drop_instance_id)
             return
         try:
+            if self.__claims_stopping():
+                self.__clear_prompt_claim_debounce(drop.drop_instance_id)
+                return
             logger.info(
                 f"Drop '{drop.name}' of campaign '{campaign.name}' reached 100%; "
                 "claiming inventory drops promptly"
@@ -11505,6 +18105,103 @@ class Twitch(object):
             self.__clear_prompt_claim_debounce(drop.drop_instance_id)
         finally:
             self.prompt_claim_pass_lock.release()
+
+    def __drop_claim_threads_lock(self):
+        # Reentrant: a claim thread's own end takes it, also when the thread
+        # ends inside start() (tests run threads synchronously).
+        lock = getattr(self, "drop_claim_threads_lock", None)
+        if lock is None:
+            with _drop_progress_lock_init:
+                lock = getattr(self, "drop_claim_threads_lock", None)
+                if lock is None:
+                    lock = self.drop_claim_threads_lock = RLock()
+        return lock
+
+    def __claims_stopping(self):
+        """The miner is stopping: no new claim work starts."""
+
+        event = getattr(self, "drop_claim_stop_event", None)
+        return getattr(self, "running", True) is False or (
+            event is not None and event.is_set()
+        )
+
+    def __pause_claims(self, seconds):
+        """Wait between claim steps.  Returns True (at once, when a stop ends
+        the wait) when the miner is stopping."""
+
+        event = getattr(self, "drop_claim_stop_event", None)
+        if event is None:
+            # Built without __init__ (tests): nothing can wake the wait.
+            time.sleep(seconds)
+        else:
+            event.wait(seconds)
+        return self.__claims_stopping()
+
+    def __start_drop_claim_thread(self, target, name, args=()):
+        """Start a claim thread that stop_drop_claim_workers and
+        join_drop_claim_workers know of.  Starts none once the miner is
+        stopping; returns whether it started one."""
+
+        lock = self.__drop_claim_threads_lock()
+
+        def run():
+            try:
+                target(*args)
+            finally:
+                # Still listed, so join_drop_claim_workers waits for this too.
+                self.__sync_finished_drop_evidence_after_work()
+                with lock:
+                    threads.discard(thread)
+
+        with lock:
+            # Under the lock that join_drop_claim_workers takes to list the
+            # threads: either it sees this one, or this one sees the stop.
+            if self.__claims_stopping():
+                return False
+            thread = Thread(target=run, name=name, daemon=True)
+            threads = getattr(self, "drop_claim_threads", None)
+            if threads is None:
+                threads = self.drop_claim_threads = set()
+            threads.add(thread)
+            try:
+                thread.start()
+            except RuntimeError:
+                # No thread could be started (a thread limit): nothing to
+                # wait for at shutdown; the next claim pass claims the drop.
+                threads.discard(thread)
+                logger.warning(
+                    f"Unable to start the {name} thread; the next claim pass "
+                    "will claim the drop",
+                    exc_info=True,
+                )
+                return False
+        return True
+
+    def stop_drop_claim_workers(self):
+        """Start no more claim threads, and wake those waiting to claim (they
+        then end without claiming)."""
+
+        lock = self.__drop_claim_threads_lock()
+        with lock:
+            event = getattr(self, "drop_claim_stop_event", None)
+            if event is None:
+                event = self.drop_claim_stop_event = Event()
+        event.set()
+
+    def join_drop_claim_workers(self, timeout):
+        """Stop the claim threads and wait for them, up to ``timeout`` seconds
+        in all; a claim Twitch is answering is finished first.  Returns the
+        names of those still running."""
+
+        self.stop_drop_claim_workers()
+        lock = self.__drop_claim_threads_lock()
+        with lock:
+            threads = list(getattr(self, "drop_claim_threads", None) or ())
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            if thread is not current_thread():
+                thread.join(max(0.0, deadline - time.monotonic()))
+        return [thread.name for thread in threads if thread.is_alive()]
 
     def __drop_state_lock(self, name):
         lock = getattr(self, name, None)
@@ -11723,12 +18420,15 @@ class Twitch(object):
             self.__publish_pending_drop_claims(pending)
             if any(entry["instance_id"] for entry in pending.values()):
                 return "pending_claim"
-            if any(
-                drop.is_claimable is True
-                and str(drop.id) not in self.__finished_drop_ids()
+            claimable = [
+                str(drop.id)
                 for campaign in campaigns
                 for drop in campaign.drops
-            ):
+                if drop.is_claimable is True
+            ]
+            # Read once, and only when a drop is claimable: it is built
+            # from several sets.
+            if claimable and not self.__finished_drop_ids().issuperset(claimable):
                 return "pending_claim"
             if any(
                 entry["last_full"] is None
@@ -11864,6 +18564,22 @@ class Twitch(object):
                 self.drop_inventory_progress_updated_at = time.time()
         return eligibility_changed
 
+    @staticmethod
+    def __session_channel(streamers, session):
+        """The channel a drop session credits: the miner's streamer with
+        the session's channel id, else the session's channel login, else
+        None."""
+
+        channel_id = getattr(session, "channel_id", None)
+        if channel_id:
+            for streamer in list(streamers):
+                if getattr(streamer, "channel_id", None) == channel_id:
+                    return streamer
+        login = getattr(session, "channel_login", None)
+        if isinstance(login, str) and login.strip():
+            return login
+        return None
+
     def __light_drop_progress(self, campaigns, streamers, events, now):
         reports = [(event[0], event[1], event[2]) for event in events]
         request_failed = False
@@ -11894,6 +18610,16 @@ class Twitch(object):
                     if session.errors:
                         raise ValueError("current drop session returned errors")
                     if session.has_session:
+                        # The channel credited with the drop, for History:
+                        # the one the session names.  The session is the
+                        # account's, so it can name a channel other than
+                        # the one asked about (and a reply without one
+                        # names none).
+                        credited = self.__session_channel(streamers, session)
+                        if credited is not None:
+                            history_journal.JOURNAL.note_drop_channel(
+                                credited, session.drop_id
+                            )
                         reports.append(
                             (
                                 session.drop_id,
@@ -11920,11 +18646,17 @@ class Twitch(object):
         self.__prune_light_drop_minutes(now)
         applied_minutes = dict(getattr(self, "drop_light_applied_minutes", {}))
         drops_by_id = {}
+        campaign_end_by_drop_id = {}
         for campaign in campaigns:
             for drop in campaign.drops:
                 drop.is_printable = False
                 drops_by_id.setdefault(drop.id, []).append(drop)
+                campaign_end_by_drop_id[drop.id] = getattr(campaign, "end_at", None)
         finished_ids = self.__finished_drop_ids()
+        # A stored reward campaign's drops are saved from its record, once
+        # claimed or accepted (see __finished_reward_drops): fully watched,
+        # the reward can still wait for a game account link.
+        reward_drop_ids = self.__stored_reward_drop_ids()
         # One report per drop per pass, keeping the highest valid minutes: a
         # PubSub event and a session reply for the same drop would otherwise
         # set and then clear a milestone's is_printable within one pass.
@@ -11952,6 +18684,18 @@ class Twitch(object):
                 cache_only[drop_id] = current
                 if required is not None and current >= required:
                     self.__update_pending_drop_claim(drop_id)
+                    # Its progress row says its preconditions were met and no
+                    # subscription is missing; its campaign's end is unknown.
+                    # Its requirement must be met too, should it be higher.
+                    cached_required = self.__cached_inventory_requirement(drop_id)
+                    if (
+                        cached_required is not None
+                        and current >= cached_required
+                        and drop_id not in reward_drop_ids
+                    ):
+                        self.__record_finished_drops(
+                            {drop_id: self.__finished_drop_expiry(None)}
+                        )
                 if self.__drop_progress_escalation_due("unknown_drop", drop_id, now):
                     reason = "unknown_drop"
                 continue
@@ -11966,6 +18710,32 @@ class Twitch(object):
                 applied = True
                 if current >= drop.minutes_required and drop.minutes_required > 0:
                     self.__update_pending_drop_claim(drop_id, drop.drop_instance_id)
+                    # Finished as the report counts it captured: an Inventory
+                    # read after this pass can still lag behind it, and the
+                    # miner can stop before one catches up (#473).
+                    # By the session's and the last Inventory's requirements
+                    # too, should either be higher (campaign details don't
+                    # update it): a saved drop stays finished after a restart.
+                    # Only while that Inventory lists it in progress: one that
+                    # left it out for unmet preconditions or a missing
+                    # subscription is recorded once an Inventory read says so.
+                    cached_required = self.__cached_inventory_requirement(drop_id)
+                    if (
+                        current >= (required or 0)
+                        and cached_required is not None
+                        and current >= cached_required
+                        and drop.has_preconditions_met is not False
+                        and drop.needs_subscription() is False
+                        and drop_id not in reward_drop_ids
+                    ):
+                        self.__record_finished_drops(
+                            {
+                                str(drop_id): self.__finished_drop_expiry(
+                                    getattr(drop, "end_at", None),
+                                    campaign_end_by_drop_id.get(drop_id),
+                                )
+                            }
+                        )
                 previous = updates.get(drop_id, (current, 0, False))
                 updates[drop_id] = (
                     current,
@@ -11984,6 +18754,29 @@ class Twitch(object):
         if request_failed:
             return "light_unavailable"
         return reason or self.__pending_drop_progress_reason(campaigns, now)
+
+    def __stored_reward_drop_ids(self):
+        # Read without the watch-reward lock, as the inventory sync reads the
+        # records: only the drop IDs are read, which a stored record never
+        # changes in place.
+        return frozenset(
+            str(drop.get("id"))
+            for campaign in list(self.__watch_reward_campaigns().values())
+            for drop in campaign.get("timeBasedDrops") or []
+            if isinstance(drop, dict) and drop.get("id") not in [None, ""]
+        )
+
+    def __cached_inventory_requirement(self, drop_id):
+        """The highest minutes the last Inventory read required for this
+        drop, or None when it didn't list it in progress: watchable, its
+        preconditions met and no subscription missing."""
+        required = [
+            row[5]
+            for rows in (getattr(self, "drop_inventory_progress", None) or {}).values()
+            for row in rows
+            if row[2] == drop_id
+        ]
+        return max(required) if required else None
 
     def __sync_drop_progress(
         self, campaigns, streamers, campaign_refresh, last_full_success, previous_step
@@ -12021,7 +18814,221 @@ class Twitch(object):
             self.__remove_ineligible_badge_drops(campaigns)
         return campaigns, last_full_success, now
 
+    def __without_unclaimable_finished_drops(self, campaigns):
+        """`campaigns` without the drops a channel's progress listing reports
+        finished (see __remember_finished_reward_groups) that Twitch has
+        issued no drop instance for, and without a campaign left with none.
+
+        Their entities come from campaign details that carry no progress,
+        and an inventory that never lists them never updates them, so they
+        read as unwatched: a configured or followed streamer, whose Drops
+        eligibility is read from these entities, would keep the Drops slot.
+        A drop with an instance is kept for the claim. A campaign that loses
+        a drop comes back as a copy holding the same Drop entities, so
+        progress synced into the sync's own campaigns shows in it too, and
+        the next pass, which starts from those again, puts back a drop that
+        no longer counts finished."""
+        finished = self.__reward_group_finished_ids()
+        if not finished:
+            return campaigns
+        kept_campaigns = []
+        for campaign in campaigns:
+            kept = [
+                drop
+                for drop in campaign.drops
+                if str(drop.id) not in finished or drop.drop_instance_id is not None
+            ]
+            if not kept:
+                continue
+            if len(kept) != len(campaign.drops):
+                campaign = copy.copy(campaign)
+                campaign.drops = kept
+            kept_campaigns.append(campaign)
+        return kept_campaigns
+
+    def __stopped_watching_reason(self, listed_campaigns, previous_campaigns=()):
+        """Why a channel watched for Drops has none left to watch, for the
+        status line. `listed_campaigns` are its campaigns before
+        __without_unclaimable_finished_drops: a drop that filter took out
+        while a channel listing says it waits for a game account link was
+        not captured, and the DROP_LINK_REQUIRED warning says so.
+        `previous_campaigns` are those the channel was watched for: a quest
+        drop among them on a lane no longer selected was not captured either
+        (see __campaign_for_stream)."""
+        selections = getattr(self, "reward_track_selections", None)
+        if any(
+            campaign.without_unselected_lanes(selections).drops != campaign.drops
+            for campaign in previous_campaigns
+            if getattr(campaign, "reward_categories", None)
+            and callable(getattr(campaign, "without_unselected_lanes", None))
+        ):
+            return "the lane it was watched for is no longer the one selected on Twitch"
+        latest = getattr(self, "reward_group_latest_status", None) or {}
+        waiting = {
+            drop_id
+            for drop_id, entry in list(latest.items())
+            if entry[1] == CLAIMABLE_GROUP_STATUS and entry[2]
+        }
+        if waiting and any(
+            str(drop.id) in waiting
+            for campaign in listed_campaigns or []
+            for drop in campaign.drops
+        ):
+            return "no drops are left to watch (some wait for a game account link)"
+        return "all drops were captured"
+
+    @staticmethod
+    def __running_campaign_entity(details, on_campaign=None):
+        """The entity the campaign sync keeps for a campaign's details: None
+        unless the campaign is running, else the campaign with the drops
+        that are inside their own dates. A campaign with no such drop comes
+        back without drops, for the caller to leave out."""
+        campaign = Campaign(details)
+        if on_campaign is not None:
+            on_campaign(campaign)
+        if campaign.dt_match is not True:
+            return None
+        # Remove all the drops already claimed or with dt not matching
+        campaign.clear_drops()
+        return campaign
+
+    def __add_opened_watch_reward_drops(self, campaigns, refreshed_ids):
+        """Between two refreshes of the campaigns, add what the stored
+        records of the watch-earned reward campaigns have for the sync to
+        watch that `campaigns` lacks, and return the campaigns.
+
+        A refresh leaves out a drop that is outside its dates, and a
+        campaign with no drop inside them: a repeat waiting for its window
+        to open, once the one before it is claimed. The sync between two
+        refreshes only updates the drops a campaign has. A repeat whose
+        window has opened would then go unwatched until the next refresh, up
+        to 15 minutes away, on a channel with nothing else to earn (#371).
+
+        Nothing is asked of Twitch. The record is what a refresh builds a
+        reward campaign from, and what the sync reads its progress from, so
+        a drop added here is the one a refresh made now would hold after
+        its sync: built by the same step and updated the same way.
+
+        Only added to: a drop that is over or claimed is taken out by the
+        sync, and a campaign by the next refresh. (With a repeat added, the
+        campaign loses a drop the record no longer has, which is the repeat
+        before it.) And only for the campaigns a refresh would take without
+        asking: those the last one took (`refreshed_ids`) and those a
+        channel has listed. A campaign that is over, or that Twitch's
+        account-wide listing named as closed, is left as the last refresh
+        had it."""
+        try:
+            return self.__with_opened_watch_reward_drops(campaigns, refreshed_ids)
+        except Exception as error:
+            # The campaigns are every Drop's: they are synced as they were.
+            self.__log_drop_check(
+                f"unable to add the reward campaign repeats that opened: {error}",
+                level=logging.DEBUG,
+            )
+            return campaigns
+
+    def __with_opened_watch_reward_drops(self, campaigns, refreshed_ids):
+        watch_rewards = self.__watch_reward_campaigns()
+        if not watch_rewards:
+            return campaigns
+        advertised = getattr(self, "advertised_drop_campaigns", None) or {}
+        # Each record whole, as a refresh takes it; a stream then gets its
+        # own category's part (see __campaign_for_stream). Copied under the
+        # lock the records are stored under, and worked on outside it.
+        with _watch_reward_lock(self):
+            records = {
+                campaign_id: copy.deepcopy(stored)
+                for campaign_id, stored in watch_rewards.items()
+            }
+        result = list(campaigns)
+        held = {str(campaign.id): index for index, campaign in enumerate(result)}
+        for campaign_id, details in records.items():
+            listed = advertised.get(campaign_id)
+            if campaign_id not in refreshed_ids and not (
+                isinstance(listed, dict)
+                and self.__is_open_drop_campaign(listed) is True
+            ):
+                continue
+            if self.__is_open_drop_campaign(
+                details
+            ) is not True or self.__quest_named_closed(campaign_id):
+                continue
+            entity = self.__running_campaign_entity(details)
+            if entity is None:
+                continue
+            # What the sync after a refresh makes of it: the record's own
+            # progress, and a claimed drop taken out. Its claims are sent
+            # from the record, not from here.
+            entity.sync_drops(details["timeBasedDrops"], _reward_claim_already_sent)
+            entity.clear_drops()
+            entity.in_inventory = True
+            index = held.get(campaign_id)
+            current = result[index] if index is not None else None
+            if current is not None and not getattr(current, "reward_categories", None):
+                # Built before the record was stored, from Twitch's details
+                # of the campaign as a Drop campaign, which no stream is
+                # matched to. A refresh puts the record's in its place.
+                current = None
+            known = set() if current is None else {drop.id for drop in current.drops}
+            # One on a lane not selected now isn't watched for (see
+            # __campaign_for_stream): added once its lane is, on that pass.
+            lanes = entity.without_unselected_lanes(
+                getattr(self, "reward_track_selections", None)
+            )
+            opened = [
+                drop
+                for drop in lanes.drops
+                if drop.id not in known
+                # The sync takes a badge the account has out again.
+                and self.__drop_badge_skip_reason(entity, drop) is None
+            ]
+            if not opened:
+                continue
+            if current is None:
+                entity.drops = opened
+                if index is None:
+                    held[campaign_id] = len(result)
+                    result.append(entity)
+                else:
+                    result[index] = entity
+            else:
+                # In the record's order, as a refresh would hold them. The
+                # drops the campaign has stay the objects they are: the
+                # streams' views share them, with their progress. Except
+                # one the record no longer has: it holds one drop for a
+                # group, so the repeat added takes the place of the one
+                # before it, which the campaign may still hold.
+                order = {
+                    drop["id"]: position
+                    for position, drop in enumerate(details["timeBasedDrops"])
+                }
+                current.reward_categories = entity.reward_categories
+                current.reward_drop_category_ids = entity.reward_drop_category_ids
+                current.reward_drop_report_categories = (
+                    entity.reward_drop_report_categories
+                )
+                current.drops = sorted(
+                    [drop for drop in current.drops if drop.id in order] + opened,
+                    key=lambda drop: order[drop.id],
+                )
+            self.__log_drop_check(
+                f"reward campaign {campaign_id}: watching for "
+                + ", ".join(sorted(drop.name for drop in opened))
+                + " from this sync on; opened since the campaigns were refreshed",
+                level=logging.DEBUG,
+            )
+        return result
+
     def sync_campaigns(self, streamers, chunk_size=3):
+        """The campaign sync and inventory claim thread."""
+        try:
+            self.__sync_campaigns_loop(streamers, chunk_size)
+        finally:
+            # A claim of its last pass, which shutdown waits for, is in
+            # shutdown's final save (see sync_finished_drop_evidence).
+            self.__sync_finished_drop_evidence_after_work()
+
+    def __sync_campaigns_loop(self, streamers, chunk_size):
         from TwitchChannelPointsMiner.eranio import awards as eranio_awards
         from TwitchChannelPointsMiner.eranio import drops as eranio_drops
 
@@ -12032,10 +19039,14 @@ class Twitch(object):
         CAMPAIGNS_RETRY_SECONDS = 5 * 60
         next_campaigns_refresh = 0
         campaigns = []
+        # The watch-earned reward campaigns the last refresh took, with or
+        # without a drop to keep (see __add_opened_watch_reward_drops).
+        refreshed_reward_ids = set()
         last_full_success = None
         previous_progress_step = time.monotonic()
         while self.running:
             try:
+                held_campaigns = list(campaigns)
                 campaign_refresh = time.time() >= next_campaigns_refresh
                 if campaign_refresh:
                     # Stays at the retry delay unless the refresh completes.
@@ -12055,7 +19066,9 @@ class Twitch(object):
                     # campaign from the viewer dashboard while a channel still
                     # exposes its campaign ID and drop metadata.
                     campaign_candidates = {}
+                    dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
                     dashboard = self.__get_drops_dashboard()
+                    self.__note_listing_word(dashboard_order, dashboard)
                     # The dashboard helper reports a failed request as an
                     # empty list; tell that apart from "no open campaigns".
                     dashboard_unavailable = bool(
@@ -12114,6 +19127,11 @@ class Twitch(object):
                         )
                         for details in campaigns_details
                     ]
+                    reward_ids = {
+                        str(details.get("id"))
+                        for details in campaigns_details
+                        if is_watch_reward_campaign(details)
+                    }
 
                     # A reward campaign's drops are reported under the
                     # category each counts in, not all under its first.
@@ -12152,16 +19170,17 @@ class Twitch(object):
                     # Going to clear array and structure. Remove all the timeBasedDrops expired or not started yet
                     for index in range(0, len(campaigns_details)):
                         if campaigns_details[index] is not None:
-                            campaign = Campaign(campaigns_details[index])
-                            eranio_awards.mark_awarded(
-                                campaign, awards_inventory, awards_shared_ids
+                            campaign = self.__running_campaign_entity(
+                                campaigns_details[index],
+                                lambda found: (
+                                    eranio_awards.mark_awarded(
+                                        found, awards_inventory, awards_shared_ids
+                                    ),
+                                    eranio_drops.remember(found),
+                                ),
                             )
-                            eranio_drops.remember(campaign)
-                            if campaign.dt_match is True:
-                                # Remove all the drops already claimed or with dt not matching
-                                campaign.clear_drops()
-                                if campaign.drops != []:
-                                    refreshed_campaigns.append(campaign)
+                            if campaign is not None and campaign.drops != []:
+                                refreshed_campaigns.append(campaign)
                         else:
                             continue
                     # Keep what a failed request could not refresh: every
@@ -12176,6 +19195,11 @@ class Twitch(object):
                         and (dashboard_unavailable or campaign.id in failed_detail_ids)
                     ]
                     campaigns = refreshed_campaigns + kept_campaigns
+                    # Without the dashboard, the reward campaigns it named
+                    # last time are kept like the campaigns above.
+                    refreshed_reward_ids = reward_ids | (
+                        refreshed_reward_ids if dashboard_unavailable else set()
+                    )
                     if dashboard_unavailable or failed_detail_ids:
                         logger.warning(
                             "Drops campaign refresh was incomplete; keeping the "
@@ -12184,6 +19208,28 @@ class Twitch(object):
                         )
                     else:
                         next_campaigns_refresh = time.time() + CAMPAIGNS_REFRESH_SECONDS
+                else:
+                    campaigns = self.__add_opened_watch_reward_drops(
+                        campaigns, refreshed_reward_ids
+                    )
+                # Every pass, the refresh's and those between: a quest an
+                # account-wide listing (this refresh's dashboard, or an
+                # evaluation's listing on another thread) has named as
+                # closed since is not watched for from its record. Read once,
+                # for the log lines below too, over the campaigns held before
+                # a refresh as well: one the refresh no longer lists may be
+                # gone because Twitch closed it.
+                closed_ids = {
+                    campaign.id
+                    for campaign in held_campaigns + campaigns
+                    if self.__quest_named_closed(campaign.id)
+                }
+                campaigns = [
+                    campaign for campaign in campaigns if campaign.id not in closed_ids
+                ]
+                # The lanes this pass's views of the quests follow (see
+                # __campaign_for_stream), read again when due.
+                self.__follow_quest_lanes()
 
                 # Divide et impera :)
                 campaigns, last_full_success, previous_progress_step = (
@@ -12208,7 +19254,16 @@ class Twitch(object):
                     if (
                         streamer.settings.claim_drops is True
                         and streamer.is_online is True
-                        and streamer.stream.campaigns_ids != []
+                        and (
+                            streamer.stream.campaigns_ids != []
+                            # A channel check that left the quest out as
+                            # closed can leave the stream no IDs: what it
+                            # held still goes, with the reason.
+                            or any(
+                                self.__quest_named_closed(campaign.id)
+                                for campaign in streamer.stream.campaigns
+                            )
+                        )
                     ):
                         previous_campaigns = list(streamer.stream.campaigns)
                         # yes! The streamer has the drops_tags enabled and we It's currently stream a game with campaign active!
@@ -12223,6 +19278,10 @@ class Twitch(object):
                             )
                             if campaign is not None and campaign.drops != []
                         ]
+                        listed_campaigns = current_campaigns
+                        current_campaigns = self.__without_unclaimable_finished_drops(
+                            current_campaigns
+                        )
 
                         previous_signature = self.__campaign_signature(
                             previous_campaigns
@@ -12233,9 +19292,65 @@ class Twitch(object):
                             previous_signature != current_signature
                             and is_drop_discovered(streamer)
                         ):
-                            if previous_signature != "" and current_signature == "":
+                            # A stream's campaigns can be older than this
+                            # pass's lists: one held while the channel was
+                            # offline is in neither.
+                            closed_campaigns = [
+                                campaign
+                                for campaign in previous_campaigns
+                                if campaign.id in closed_ids
+                                or self.__quest_named_closed(campaign.id)
+                            ]
+                            if (
+                                previous_signature != ""
+                                and current_signature == ""
+                                and closed_campaigns
+                                and self.__category_drops_condition(streamer) is True
+                            ):
+                                # The channel's last count, which may
+                                # include the quest, stands until its next
+                                # check, which is asked for now.
+                                request_refresh = getattr(
+                                    streamer.stream, "request_refresh", None
+                                )
+                                if callable(request_refresh):
+                                    request_refresh()
                                 logger.info(
-                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because all drops were captured for {self.__describe_campaigns(previous_campaigns)}{Fore.RESET}",
+                                    f"{self.__describe_campaigns(closed_campaigns)} ended on category channel {streamer.username} for {game_label}; checking the channel again for its other Drops campaigns",
+                                    extra={
+                                        "event": Events.DROP_STATUS,
+                                        **SKIP_NOTIFICATIONS,
+                                    },
+                                )
+                            elif previous_signature != "" and current_signature == "":
+                                # The closed quests were left out because
+                                # Twitch closed them; the other campaigns
+                                # because their drops were captured. Each is
+                                # named with its own reason.
+                                closed_campaign_ids = {
+                                    campaign.id for campaign in closed_campaigns
+                                }
+                                captured_campaigns = [
+                                    campaign
+                                    for campaign in previous_campaigns
+                                    if campaign.id not in closed_campaign_ids
+                                ]
+                                reasons = []
+                                if captured_campaigns:
+                                    # Captured, or (master's #474) waiting
+                                    # for a game account link.
+                                    reason = self.__stopped_watching_reason(
+                                        listed_campaigns, captured_campaigns
+                                    )
+                                    reasons.append(
+                                        f"{reason} for {self.__describe_campaigns(captured_campaigns)}"
+                                    )
+                                if closed_campaigns:
+                                    reasons.append(
+                                        f"{self.__describe_campaigns(closed_campaigns)} ended"
+                                    )
+                                logger.info(
+                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because {' and '.join(reasons)}{Fore.RESET}",
                                     extra={
                                         "event": Events.DROP_STATUS,
                                         **SKIP_NOTIFICATIONS,
@@ -12312,6 +19427,17 @@ class Twitch(object):
                         )
 
     def contribute_to_community_goal(self, streamer, goal_id, title, amount):
+        # Registered while it runs, so stopping the miner waits for its spend
+        # record (see Journal.spend_in_progress).
+        with history_journal.JOURNAL.spend_in_progress() as admitted:
+            if not admitted:
+                logger.info(
+                    f"Not contributing to community goal '{title}': the miner is stopping"
+                )
+                return
+            self._contribute_to_community_goal(streamer, goal_id, title, amount)
+
+    def _contribute_to_community_goal(self, streamer, goal_id, title, amount):
         try:
             response = self.gql.contribute_to_community_goal(
                 streamer.channel_id, goal_id, amount
@@ -12330,3 +19456,10 @@ class Twitch(object):
                 f"Contributed {amount} channel points to community goal '{title}'"
             )
             streamer.channel_points -= amount
+            history_journal.JOURNAL.record_spend(
+                streamer,
+                "goal",
+                amount,
+                f"goal:{goal_id}:{uuid.uuid4().hex}",
+                title=title,
+            )

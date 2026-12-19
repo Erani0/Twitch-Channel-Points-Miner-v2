@@ -1,6 +1,6 @@
 import copy
 import datetime
-from typing import Any, Callable, ContextManager, TypeVar
+from typing import Any, Callable, ContextManager, TypeVar, cast
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
     campaign_from_channel_progress,
@@ -10,6 +10,8 @@ from TwitchChannelPointsMiner.classes.gql.data.response import (
     Drops,
     PlaybackAccessToken,
     Predictions,
+    RewardList,
+    StreamLiveStatus,
 )
 from TwitchChannelPointsMiner.classes.gql.data.response.BroadcastSettings import (
     BroadcastSettings,
@@ -340,6 +342,38 @@ def stream_parser(value: Any) -> Stream:
     )
 
 
+def live_stream_parser(value: Any) -> StreamLiveStatus.LiveStream:
+    expect_dict(value)
+    return StreamLiveStatus.LiveStream(
+        _id=parse_expected_value(value, "id", expect_str),
+        created_at=parse_expected_value(
+            value, "createdAt", optional_parser(expect_iso_8601)
+        ),
+    )
+
+
+def watch_streak_milestone_parser(
+    value: Any,
+) -> RewardList.WatchStreakMilestone | None:
+    expect_dict(value)
+    milestone = parse_value(value, "watchStreakMilestone", optional_parser(expect_dict))
+    if milestone is None:
+        return None
+
+    with JsonParentContext("watchStreakMilestone"):
+        achievement_timestamp = parse_value(
+            milestone, "achievementTimestamp", optional_parser(expect_iso_8601)
+        )
+    if achievement_timestamp is None:
+        return None
+
+    return RewardList.WatchStreakMilestone(
+        value=parse_value(milestone, "value", optional_parser(expect_str)),
+        achievement_timestamp=achievement_timestamp,
+        expires_at=parse_value(value, "expiresAt", optional_parser(expect_iso_8601)),
+    )
+
+
 def user_parser(value: Any) -> User:
     expect_dict(value)
     _id = parse_expected_value(value, "id", expect_str)
@@ -630,6 +664,11 @@ def goal_contribution_parser(value: Any) -> ChannelPointsContext.GoalContributio
 class Parser:
     """Class that can parse responses from the Twitch GQL API."""
 
+    # The lanes selected on the account (a RewardCampaign.TrackSelections)
+    # that quests in channel listings are converted with. Twitch sets it on
+    # its own GQL's parser; None decides lanes as if no selection were known.
+    track_selections = None
+
     def parse_base_response(
         self, response: Any, expect_no_errors: bool
     ) -> tuple[list[Error], str, dict]:
@@ -644,16 +683,72 @@ class Parser:
         response_dict = expect_dict(response)
         if response_dict == {}:
             raise InvalidJsonShapeException([], "response was empty")
-        errors = parse_value(response_dict, "errors", list_parser(error_parser), [])
-        extensions = parse_value(response_dict, "extensions", expect_dict, {}) or {}
+        # The cast only types the empty default for mypy, which can't infer it.
+        errors = parse_value(
+            response_dict, "errors", list_parser(error_parser), cast("list[Error]", [])
+        )
+        extensions: dict = (
+            parse_value(response_dict, "extensions", expect_dict, {}) or {}
+        )
         with JsonParentContext("extensions"):
-            operation_name = parse_value(
-                extensions, "operationName", expect_str, "unknown"
+            # Never None: a missing name gives the default, any other
+            # non-string raises.
+            operation_name = cast(
+                str, parse_value(extensions, "operationName", expect_str, "unknown")
             )
         if expect_no_errors and errors is not None and len(errors) > 0:
             raise GQLResponseErrors(operation_name, errors)
         data = parse_value(response_dict, "data", expect_dict)
         return errors or [], operation_name, data or {}
+
+    def parse_stream_live_status_response(self, response: Any):
+        """
+        Parses responses to WithIsStreamLiveQuery requests.
+        :param response: The response to parse.
+        :return: The live stream status, including the broadcast creation time.
+        :raises: GQLError: If the response contains errors or there is an issue parsing the response.
+        """
+        _, _, data = self.parse_base_response(response, True)
+        with JsonParentContext("data"):
+            user = parse_expected_value(data, "user", optional_parser(expect_dict))
+            if user is None:
+                return StreamLiveStatus.StreamLiveStatusResponse(None, None)
+            with JsonParentContext("user"):
+                return StreamLiveStatus.StreamLiveStatusResponse(
+                    channel_id=parse_value(user, "id", expect_str),
+                    stream=parse_value(
+                        user, "stream", optional_parser(live_stream_parser)
+                    ),
+                )
+
+    def parse_reward_list_response(self, response: Any):
+        """
+        Parses responses to RewardList requests.
+        :param response: The response to parse.
+        :return: The viewer's watch-streak milestone for the requested channel.
+        :raises: GQLError: If the response contains errors or there is an issue parsing the response.
+        """
+        _, _, data = self.parse_base_response(response, True)
+        with JsonParentContext("data"):
+            channel = parse_expected_value(
+                data, "channel", optional_parser(expect_dict)
+            )
+            if channel is None:
+                return RewardList.RewardListResponse(None)
+            with JsonParentContext("channel"):
+                channel_self = parse_value(
+                    channel, "self", optional_parser(expect_dict)
+                )
+                if channel_self is None:
+                    return RewardList.RewardListResponse(None)
+                with JsonParentContext("self"):
+                    return RewardList.RewardListResponse(
+                        watch_streak_milestone=parse_value(
+                            channel_self,
+                            "watchStreakMilestone",
+                            optional_parser(watch_streak_milestone_parser),
+                        )
+                    )
 
     def parse_video_player_stream_info_overlay_channel_data(self, response: Any):
         """
@@ -852,7 +947,9 @@ class Parser:
             campaigns = []
             if progress_campaigns is not None:
                 for campaign in progress_campaigns:
-                    converted = campaign_from_channel_progress(campaign)
+                    converted = campaign_from_channel_progress(
+                        campaign, track_selections=self.track_selections
+                    )
                     if converted is not None:
                         campaigns.append(converted)
             return DropsHighlightServiceAvailableDropsResponse(
@@ -877,8 +974,18 @@ class Parser:
                 )
                 if session is None:
                     return Drops.DropCurrentSessionResponse()
+                # Only names History's channel for the drop: a missing or
+                # odd value leaves it unknown and the minutes still count.
+                channel = session.get("channel")
+                channel = channel if isinstance(channel, dict) else {}
+                channel_id = channel.get("id")
+                channel_login = channel.get("name")
                 return Drops.DropCurrentSessionResponse(
                     has_session=True,
+                    channel_id=channel_id if isinstance(channel_id, str) else None,
+                    channel_login=(
+                        channel_login if isinstance(channel_login, str) else None
+                    ),
                     drop_id=parse_value(session, "dropID", optional_parser(expect_str)),
                     current_minutes_watched=parse_value(
                         session, "currentMinutesWatched", optional_parser(expect_int)
@@ -951,10 +1058,16 @@ class Parser:
                     raw_campaign=copy.deepcopy(user.get("dropCampaign")),
                 )
 
-    def parse_drop_page_claim_drop_rewards(self, response: Any):
+    def parse_drop_page_claim_drop_rewards(
+        self, response: Any, status_optional: bool = False
+    ):
         """
         Parses responses to DropPage_ClaimDropRewards requests.
         :param response: The response to parse.
+        :param status_optional: Whether a claimDropRewards payload may come
+            without a status (missing or null), read as None. Off by default:
+            a Drop claim's payload must say its status. Reward group (quest)
+            claims turn it on (see parse_reward_group_claim_drop_rewards).
         :return: The parsed response.
         :raises: GQLError: If the response contains errors or there is an issue parsing the response.
         """
@@ -968,9 +1081,14 @@ class Parser:
             # Apparently this can be None but I couldn't find a case where it was
             if claim_drop_rewards is not None:
                 with JsonParentContext("claimDropRewards"):
-                    status = parse_expected_value(
-                        claim_drop_rewards, "status", expect_str
-                    )
+                    if status_optional:
+                        status = parse_value(
+                            claim_drop_rewards, "status", optional_parser(expect_str)
+                        )
+                    else:
+                        status = parse_expected_value(
+                            claim_drop_rewards, "status", expect_str
+                        )
                     is_user_account_connected = parse_value(
                         claim_drop_rewards,
                         "isUserAccountConnected",
@@ -979,8 +1097,23 @@ class Parser:
 
             data_errors = parse_value(data, "errors", optional_parser(expect_list))
             return Drops.DropsPageClaimDropsResponse(
-                status, data_errors, is_user_account_connected
+                status,
+                data_errors,
+                is_user_account_connected,
+                claim_present=claim_drop_rewards is not None,
             )
+
+    def parse_reward_group_claim_drop_rewards(self, response: Any):
+        """
+        Parses responses to DropPage_ClaimDropRewards requests that claim a
+        reward group (quest): like parse_drop_page_claim_drop_rewards, but a
+        payload without a status is read rather than refused, so the caller
+        can tell it (claim_present True, status None) from a null payload.
+        :param response: The response to parse.
+        :return: The parsed response.
+        :raises: GQLError: If the response contains errors or there is an issue parsing the response.
+        """
+        return self.parse_drop_page_claim_drop_rewards(response, status_optional=True)
 
     def parse_user_points_contribution(
         self, response: Any

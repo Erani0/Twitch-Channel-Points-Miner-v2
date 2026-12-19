@@ -180,6 +180,7 @@ class DropsPageClaimDropsResponse:
         status: str | None,
         errors: list | None,
         is_user_account_connected: bool | None = None,
+        claim_present: bool | None = None,
     ):
         # The type of `errors` is unknown because I couldn't find an instance of it happening
         self.status = status
@@ -187,6 +188,10 @@ class DropsPageClaimDropsResponse:
         # False when the campaign's game account is not linked to Twitch: the
         # claim is accepted but the reward is not delivered. None when absent.
         self.is_user_account_connected = is_user_account_connected
+        # Whether the response held a claimDropRewards payload (True) or a
+        # null one (False). None when not known: a status without a payload
+        # cannot happen, so only a missing status needs it.
+        self.claim_present = claim_present
 
     def __repr__(self):
         return f"DropsPageClaimDropsResponse({self.__dict__})"
@@ -200,9 +205,16 @@ class DropCurrentSessionResponse:
         current_minutes_watched=None,
         required_minutes_watched=None,
         errors=None,
+        channel_id=None,
+        channel_login=None,
     ):
         self.has_session = has_session
         self.drop_id = drop_id
         self.current_minutes_watched = current_minutes_watched
         self.required_minutes_watched = required_minutes_watched
         self.errors = errors or []
+        # The channel Twitch credits the session's progress to.  The session
+        # is the account's: it can name a channel other than the one asked
+        # about.
+        self.channel_id = channel_id
+        self.channel_login = channel_login
