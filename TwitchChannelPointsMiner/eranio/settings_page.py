@@ -323,6 +323,57 @@ def install(app, server, password, miner_info=None):
             )
         return json_response(analytics_store.db_info())
 
+    def reports_view():
+        denied = require()
+        if denied:
+            return denied
+        from TwitchChannelPointsMiner.eranio import daily_reports
+
+        if not daily_reports.active():
+            return json_response({"active": False, "days": []})
+        return json_response({"active": True, "days": daily_reports.list_days()})
+
+    def reports_download():
+        denied = require()
+        if denied:
+            return denied
+        from TwitchChannelPointsMiner.eranio import daily_reports
+
+        if not daily_reports.active():
+            return json_response({"error": "Die Datenbank ist nicht aktiv."}, 409)
+        day = request.args.get("day", "").strip()
+        first = request.args.get("from", "").strip()
+        last = request.args.get("to", "").strip()
+        if day:
+            if not daily_reports.DAY_PATTERN.match(day):
+                return json_response({"error": "Ungültiger Tag."}, 400)
+            days, name = [day], f"report_{day}.xlsx"
+        else:
+            if not (daily_reports.DAY_PATTERN.match(first) and daily_reports.DAY_PATTERN.match(last)):
+                return json_response({"error": "Ungültiger Zeitraum."}, 400)
+            if first > last:
+                first, last = last, first
+            days, name = daily_reports.days_between(first, last), f"report_{first}_bis_{last}.xlsx"
+        data = daily_reports.build_workbook(days) if days else None
+        if data is None:
+            return json_response({"error": "Für diesen Zeitraum gibt es keine Daten."}, 404)
+        response = Response(
+            data,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        response.headers["Content-Disposition"] = f'attachment; filename="{name}"'
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    app.add_url_rule(
+        "/settings/api/reports", "eranio_settings_reports", reports_view, methods=["GET"]
+    )
+    app.add_url_rule(
+        "/settings/api/reports/download",
+        "eranio_settings_reports_download",
+        reports_download,
+        methods=["GET"],
+    )
     app.add_url_rule(
         "/settings/api/database",
         "eranio_settings_database",

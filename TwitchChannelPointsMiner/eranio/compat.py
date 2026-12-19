@@ -9,6 +9,7 @@ from TwitchChannelPointsMiner.eranio import (
     analytics_hooks,
     analytics_store,
     android,
+    cleanup,
     config_file,
     drops,
     export,
@@ -172,6 +173,10 @@ class TwitchChannelPointsMiner(BaseMiner):
             os.path.join(state_dir, f"watch_streak_cache.{self.username.lower()}.json"),
             self.watch_streak_min_offline_seconds,
         )
+        try:
+            cleanup.start_hook()
+        except Exception:
+            logger.debug("cleanup failed", exc_info=True)
         export.configure(self.username)
         streak.configure(
             max_parallel=self.watch_streak_max_parallel,

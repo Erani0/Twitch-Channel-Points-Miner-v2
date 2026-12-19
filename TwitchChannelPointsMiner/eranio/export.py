@@ -16,7 +16,13 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from TwitchChannelPointsMiner.classes.Settings import FollowersOrder, Settings
 from TwitchChannelPointsMiner.constants import GQLOperations
-from TwitchChannelPointsMiner.eranio import analytics_store, follows, streak, streak_history
+from TwitchChannelPointsMiner.eranio import (
+    analytics_store,
+    daily_reports,
+    follows,
+    streak,
+    streak_history,
+)
 from TwitchChannelPointsMiner.utils import _millify
 
 logger = logging.getLogger(__name__)
@@ -35,7 +41,7 @@ INTERVAL_SECONDS = 10 * 60
 START_POLL_SECONDS = 5
 
 
-def style_sheet(sheet) -> None:
+def style_sheet(sheet, table_name="StreamersExportTable") -> None:
     header_fill = PatternFill("solid", fgColor="1F4E78")
     success_fill = PatternFill("solid", fgColor="E8F5E9")
     soft_success_fill = PatternFill("solid", fgColor="F1F8E9")
@@ -118,7 +124,7 @@ def style_sheet(sheet) -> None:
     data_ref = f"A1:{get_column_letter(sheet.max_column)}{sheet.max_row}"
 
     if sheet.max_row >= 2:
-        table = Table(displayName="StreamersExportTable", ref=data_ref)
+        table = Table(displayName=table_name, ref=data_ref)
         table.tableStyleInfo = TableStyleInfo(
             name="TableStyleMedium2",
             showFirstColumn=False,
@@ -182,6 +188,8 @@ class ExportState:
         self.anchor = {}
         self.baseline_dirty = False
         self.baseline_path = None
+        self.points_values = {}
+        self.logs_dir = "logs"
         self.thread = None
         self.stop = threading.Event()
         self.lock = threading.RLock()
@@ -224,6 +232,7 @@ def configure(
 ):
     STATE.reset()
     STATE.interval = interval
+    STATE.logs_dir = directory
     STATE.follow_order = followers_order
     STATE.path = dated_path(directory, username)
     STATE.baseline_path = os.path.join(
@@ -513,12 +522,14 @@ def build_rows(miner):
         return points if isinstance(points, (int, float)) else float("-inf")
 
     rows = []
+    STATE.points_values = {}
     for streamer in sorted(list(miner.streamers), key=sort_key, reverse=True):
         if not listed(streamer):
             continue
         points = streamer.channel_points
         points_value = points if isinstance(points, (int, float)) else 0
         days = watch_streak_days(miner, streamer)
+        STATE.points_values[streamer.username] = points_value
         if Settings.enable_analytics is True:
             streak_history.record(streamer, days)
         rows.append(
@@ -568,7 +579,20 @@ def export_snapshot(miner):
     with STATE.lock:
         try:
             load_follow_dates(miner)
-            write_xlsx(miner, build_rows(miner))
+            rows = build_rows(miner)
+            if daily_reports.active():
+                try:
+                    daily_reports.save_rows(
+                        datetime.now().strftime("%Y-%m-%d"), rows, STATE.points_values
+                    )
+                    return
+                except Exception as error:
+                    logger.warning(
+                        "Tagesbericht nicht in der Datenbank gespeichert (%s), "
+                        "es wird eine Datei geschrieben",
+                        error,
+                    )
+            write_xlsx(miner, rows)
         except Exception as error:
             logger.warning(
                 "Failed to update streamers export %s: %s", STATE.path, error
@@ -588,6 +612,16 @@ def start(miner):
                 break
         else:
             return
+        try:
+            if daily_reports.active():
+                daily_reports.import_and_pack(
+                    STATE.logs_dir,
+                    miner.username,
+                    archive_dir=os.path.join(analytics_store.STATE.folder or ".", "_archiv"),
+                    stop=STATE.stop,
+                )
+        except Exception:
+            logger.warning("Import der alten Tagesberichte fehlgeschlagen", exc_info=True)
         export_snapshot(miner)
         while not STATE.stop.wait(STATE.interval):
             if not miner.running:

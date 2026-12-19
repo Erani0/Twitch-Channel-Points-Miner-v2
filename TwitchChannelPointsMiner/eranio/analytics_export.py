@@ -1,7 +1,7 @@
 """Daily export of the database as packed JSON, and the way back to files.
 
 - ``export_all``: ``_export/<account>_<date>.json.gz`` with every channel in
-  the old file layout, the follow list, the archive table and the small documents.  The newest
+  the old file layout, the follow list, the archive table, the daily reports and the small documents.  The newest
   14 are kept.
 - ``load_export``: read such a file back into a database (same state).
 - ``restore_json_files``: write the old ``<channel>.json`` files from the
@@ -90,7 +90,14 @@ def export_all(db, folder, account, keep=KEEP_EXPORTS, day=None):
             if index:
                 handle.write(",")
             json.dump(dict(row), handle, ensure_ascii=False, separators=(",", ":"))
-        handle.write('],"docs":{')
+        handle.write('],"daily_reports":')
+        report_rows = db.reader().execute(
+            "SELECT day, streamer, points, points_text, points_gained, watch_streak_days, "
+            "followdate, last_stream, sub, banned, source, updated_at "
+            "FROM eranio_daily_report ORDER BY day, streamer"
+        )
+        json.dump([dict(row) for row in report_rows], handle, ensure_ascii=False, separators=(",", ":"))
+        handle.write(',"docs":{')
         for index, name in enumerate(db.doc_names()):
             if index:
                 handle.write(",")
@@ -158,6 +165,15 @@ def load_export(db, path):
                     ":reason, :archived_at, :source)",
                     row,
                 )
+        for row in payload.get("daily_reports") or []:
+            conn.execute(
+                "INSERT OR REPLACE INTO eranio_daily_report (day, streamer, points, "
+                "points_text, points_gained, watch_streak_days, followdate, last_stream, "
+                "sub, banned, source, updated_at) VALUES (:day, :streamer, :points, "
+                ":points_text, :points_gained, :watch_streak_days, :followdate, "
+                ":last_stream, :sub, :banned, :source, :updated_at)",
+                row,
+            )
         for name, body in (payload.get("docs") or {}).items():
             conn.execute(
                 "INSERT OR REPLACE INTO eranio_docs (name, body, updated_at) "

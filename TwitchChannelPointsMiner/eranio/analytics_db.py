@@ -16,6 +16,8 @@ Layout:
 - ``eranio_archive``: rows that are no longer needed, moved here with the
   time and the reason.  Nothing is ever deleted from it.
 - ``eranio_import_files``: which old JSON files were taken over.
+- ``eranio_daily_report``: the daily report (one row per day and channel,
+  replaces the ``logs/report_<date>_<account>.xlsx`` files, see ``daily_reports``).
 - ``eranio_docs``: small whole documents (drop history, points check, daily
   baseline) that used to be separate JSON files.
 - ``eranio_meta``: key/value state.
@@ -144,6 +146,23 @@ SCHEMA = (
         name TEXT PRIMARY KEY,
         body TEXT NOT NULL,
         updated_at REAL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS eranio_daily_report (
+        day TEXT NOT NULL,
+        streamer TEXT NOT NULL,
+        points REAL,
+        points_text TEXT,
+        points_gained INTEGER NOT NULL DEFAULT 0,
+        watch_streak_days INTEGER NOT NULL DEFAULT 0,
+        followdate TEXT,
+        last_stream TEXT,
+        sub INTEGER NOT NULL DEFAULT 0,
+        banned INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'live',
+        updated_at REAL,
+        PRIMARY KEY (day, streamer)
     )
     """,
 )

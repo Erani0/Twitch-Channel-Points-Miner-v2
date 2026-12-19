@@ -562,6 +562,35 @@
         ], 'Die Pflege läuft einmal im Monat von selbst. Punkte bleiben vollständig erhalten.');
     }
 
+    function reportsSection() {
+        var box = el('div', { class: 'settings-note', text: 'Wird geladen ...' });
+        var holder = el('div', {});
+        function link(query) { window.location.href = '/settings/api/reports/download?' + query; }
+        function show(info) {
+            box.textContent = '';
+            holder.textContent = '';
+            if (!info.active) { box.textContent = 'Die Datenbank ist nicht aktiv, es gibt keine Tagesberichte.'; return; }
+            if (!info.days.length) { box.textContent = 'Es sind noch keine Tagesberichte gespeichert.'; return; }
+            var newest = info.days[0].day, oldest = info.days[info.days.length - 1].day;
+            box.textContent = info.days.length + ' Tage gespeichert, von ' + oldest + ' bis ' + newest + '.';
+            var select = el('select', { class: 'input' }, info.days.map(function (entry) {
+                return el('option', { value: entry.day, text: entry.day + ' (' + entry.streamers + ' Streamer)' });
+            }));
+            var from = el('input', { class: 'input', type: 'date', value: oldest });
+            var to = el('input', { class: 'input', type: 'date', value: newest });
+            holder.appendChild(el('div', { class: 'settings-inline' }, [
+                select,
+                el('button', { class: 'button', type: 'button', text: 'Tag als Excel laden', onclick: function () { link('day=' + encodeURIComponent(select.value)); } })
+            ]));
+            holder.appendChild(el('div', { class: 'settings-inline' }, [
+                from, to,
+                el('button', { class: 'button', type: 'button', text: 'Zeitraum als Excel laden (ein Blatt je Tag)', onclick: function () { link('from=' + encodeURIComponent(from.value) + '&to=' + encodeURIComponent(to.value)); } })
+            ]));
+        }
+        api('GET', '/settings/api/reports').then(show).catch(function (error) { box.textContent = error.message; });
+        return section('Tagesberichte', 'live', [box, holder], 'Die Berichte stehen in der Datenbank. Die Excel-Datei wird beim Laden daraus erzeugt.');
+    }
+
     function sourceBar() {
         var items = [
             el('div', { class: 'settings-section-title' }, [
@@ -856,7 +885,7 @@
         if (name === 'bets') { return betSection(settings, spec); }
         if (name === 'notifications') { return [notificationSection(settings)]; }
         if (name === 'logging') { return loggingSection(settings, spec); }
-        if (name === 'account') { return [androidSection(settings), databaseSection()]; }
+        if (name === 'account') { return [androidSection(settings), databaseSection(), reportsSection()]; }
         return [];
     }
 
