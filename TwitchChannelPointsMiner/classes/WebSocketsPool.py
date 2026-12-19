@@ -215,17 +215,10 @@ def _check_online_in_background(twitch, streamer):
     pongs). It doesn't wait for a refresh already running on another thread.
     """
 
-    def check():
-        try:
-            twitch.check_streamer_online(streamer, blocking=False)
-        except Exception:
-            logger.error(
-                f"Exception raised while checking whether {streamer.username} "
-                "is online",
-                exc_info=True,
-            )
+    # Bounded shared pool, one check per streamer (eranio/online_check.py).
+    from TwitchChannelPointsMiner.eranio import online_check
 
-    Thread(target=check, name=f"online-check-{streamer.username}", daemon=True).start()
+    online_check.submit(twitch, streamer)
 
 
 def _stream_down_predates_online(message, streamer):

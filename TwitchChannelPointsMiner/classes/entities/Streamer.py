@@ -189,7 +189,12 @@ def run_under_state_lock(username, action, name):
                     f"Exception raised in {name} for {username}", exc_info=True
                 )
 
-    Thread(target=deferred, name=f"{name}-{username}", daemon=True).start()
+    try:
+        Thread(target=deferred, name=f"{name}-{username}", daemon=True).start()
+    except RuntimeError:
+        # No thread could be had (process limit): log instead of raising
+        # into the websocket handler on every message (#MINER-LEAK1).
+        logger.error(f"Could not start a thread for {name} of {username}")
 
 
 def streamer_state_generation(username):

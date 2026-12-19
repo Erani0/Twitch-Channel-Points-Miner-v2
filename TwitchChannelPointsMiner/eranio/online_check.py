@@ -1,0 +1,101 @@
+"""Bounded online checks triggered by websocket viewcount messages (#MINER-LEAK1).
+
+The base started a new thread for every viewcount message. With hundreds of
+streamers (one message about every 30 s each) and a slow Twitch request or a
+held lock, those threads piled up until the container's thread limit was hit
+("can't start new thread"). Here the checks run on a small shared pool:
+
+- one pending or running check per streamer (a second request is dropped),
+- at least ``MIN_INTERVAL_SECONDS`` between two checks of one streamer,
+- ``MAX_WORKERS`` threads in total, however many messages arrive,
+- a failure to start a thread is logged at most once a minute.
+"""
+
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+logger = logging.getLogger(__name__)
+
+MAX_WORKERS = 8
+MIN_INTERVAL_SECONDS = 60
+LOG_INTERVAL_SECONDS = 60
+
+
+class _State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.pool = None
+        self.in_flight = set()
+        self.last_started = {}
+        self.last_logged = {}
+        self.dropped = 0
+
+    def pool_or_create(self):
+        if self.pool is None:
+            self.pool = ThreadPoolExecutor(
+                max_workers=MAX_WORKERS, thread_name_prefix="online-check"
+            )
+        return self.pool
+
+
+STATE = _State()
+
+
+def _log_limited(key, level, message, **kwargs):
+    now = time.monotonic()
+    with STATE.lock:
+        if now - STATE.last_logged.get(key, -LOG_INTERVAL_SECONDS) < LOG_INTERVAL_SECONDS:
+            return
+        STATE.last_logged[key] = now
+    logger.log(level, message, **kwargs)
+
+
+def _run(twitch, streamer, username):
+    try:
+        twitch.check_streamer_online(streamer, blocking=False)
+    except Exception:
+        _log_limited(
+            ("error", username),
+            logging.ERROR,
+            f"Exception raised while checking whether {username} is online",
+            exc_info=True,
+        )
+    finally:
+        with STATE.lock:
+            STATE.in_flight.discard(username)
+
+
+def submit(twitch, streamer):
+    """Queue an online check for the streamer. Returns whether it was queued."""
+    username = getattr(streamer, "username", None) or str(id(streamer))
+    now = time.monotonic()
+    with STATE.lock:
+        if username in STATE.in_flight:
+            STATE.dropped += 1
+            return False
+        last = STATE.last_started.get(username)
+        if last is not None and now - last < MIN_INTERVAL_SECONDS:
+            STATE.dropped += 1
+            return False
+        STATE.in_flight.add(username)
+        STATE.last_started[username] = now
+        pool = STATE.pool_or_create()
+    try:
+        pool.submit(_run, twitch, streamer, username)
+    except RuntimeError as error:
+        # No thread could be started (process limit) or the pool is shut down.
+        with STATE.lock:
+            STATE.in_flight.discard(username)
+            STATE.last_started.pop(username, None)
+        _log_limited(
+            ("start", ""),
+            logging.WARNING,
+            f"Online check not started ({error}); the next message retries",
+        )
+        return False
+    return True
