@@ -22,6 +22,7 @@ from TwitchChannelPointsMiner.eranio import (
     startcheck,
     streak,
     streak_history,
+    streak_rescue,
     thread_census,
 )
 from TwitchChannelPointsMiner.eranio.streak_cache import migrate_old_cache
@@ -190,6 +191,13 @@ class TwitchChannelPointsMiner(BaseMiner):
             ),
             known_length=known_length,
         )
+        streak_rescue.configure(
+            os.path.join(
+                state_dir,
+                ".state",
+                f"eranio_rescue.{self.username.lower()}.json",
+            )
+        )
 
     @staticmethod
     def _as_list(priority):
@@ -325,6 +333,7 @@ class TwitchChannelPointsMiner(BaseMiner):
         pubsub_scope.start(self)
         health.start(self)
         streak_history.start(self)
+        streak_rescue.start(self)
         export.start(self)
         try:
             return super().mine(

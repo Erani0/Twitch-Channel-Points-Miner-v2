@@ -158,6 +158,7 @@ ERANIO_KEYS = (
     "guest_show_points",
     "guest_show_streaks",
     "hide_unfollowed_after_days",
+    "streak_rescue",
     "trusted_proxies",
     "design",
 )

@@ -86,6 +86,7 @@ class QuestDrop:
         self.subs_required = subs
         self.has_preconditions_met = False if waiting else True
         self.start_at = None
+        self.badge = False
 
 
 class Quest:
@@ -218,19 +219,23 @@ def build_quests(inventory, details, now):
                     )
             rewards = [r for r in group.get("rewards") or [] if isinstance(r, dict)]
             reward = rewards[0] if rewards else {}
-            quest.drops.append(
-                QuestDrop(
-                    group_id,
-                    detail.get("name") or group.get("name") or reward.get("name"),
-                    reward.get("name"),
-                    reward.get("thumbnailURL"),
-                    minutes if kind == "WATCH" else 0,
-                    watched,
-                    claimed,
-                    subs if kind == "SUB" else 0,
-                    waiting,
-                )
+            quest_drop = QuestDrop(
+                group_id,
+                detail.get("name") or group.get("name") or reward.get("name"),
+                reward.get("name"),
+                reward.get("thumbnailURL"),
+                minutes if kind == "WATCH" else 0,
+                watched,
+                claimed,
+                subs if kind == "SUB" else 0,
+                waiting,
             )
+            quest_drop.badge = any(
+                isinstance(r, dict) and r.get("distributionType") == "BADGE"
+                for source in (group, detail)
+                for r in source.get("rewards") or []
+            )
+            quest.drops.append(quest_drop)
             if kind == "WATCH":
                 for channel in criteria.get("channels") or []:
                     if isinstance(channel, dict) and channel.get("id"):
@@ -294,7 +299,7 @@ def refresh(twitch, now=None):
                         "requirementType requirements { minutesWatched subs } "
                         "channels { id login } categories { id displayName }"
                         "} "
-                        "rewards { id name thumbnailURL }"
+                        "rewards { id name distributionType thumbnailURL }"
                         "}"
                         "}"
                         "}"

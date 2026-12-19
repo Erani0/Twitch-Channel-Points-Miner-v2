@@ -25,6 +25,7 @@
         guest_show_streaks: 'Watch Streaks für Gäste sichtbar',
         trusted_proxies: 'Weitere vertrauenswürdige Proxys (Adressen, Komma getrennt; private Netze sind schon dabei)',
         storage: 'Statistik speichern (sqlite, json, both)',
+        streak_rescue: 'Abgebrochene Watch Streaks selbst retten (Clip oder VOD)',
         hide_unfollowed_after_days: 'Entfolgte Kanäle ausblenden nach (Tagen)',
         priority: 'Reihenfolge der Auswahl',
         save: 'Log in Datei speichern', less: 'Kurze Ausgabe', console_username: 'Konto im Log zeigen',
@@ -722,6 +723,8 @@
             return section('Drop-Reihenfolge', 'live', [el('p', { class: 'settings-note', text: 'Die Drop-Liste gibt es noch nicht. Der Miner legt sie nach dem ersten Abgleich der Kampagnen an.' })]);
         }
         var options = data.options || {};
+        var badges = el('input', { type: 'checkbox' });
+        badges.checked = options.badges_first !== false;
         var creator = el('input', { type: 'checkbox' });
         creator.checked = options.creator_quests !== false;
         var auto = el('input', { type: 'checkbox' });
@@ -793,6 +796,7 @@
             changed();
             gameList.querySelectorAll('.drop-order-campaign .drop-order-handle, .drop-order-campaign .drop-order-move').forEach(function (node) { node.classList.toggle('is-hidden', auto.checked); });
         });
+        badges.addEventListener('change', changed);
         creator.addEventListener('change', changed);
         linked.addEventListener('change', changed);
         followed.addEventListener('change', changed);
@@ -812,7 +816,7 @@
                 });
             });
             return { order: order, active: active, games_active: gamesActive, options: {
-                creator_quests: creator.checked, auto_within_game: auto.checked,
+                badges_first: badges.checked, creator_quests: creator.checked, auto_within_game: auto.checked,
                 linked_only: linked.checked, followed_only: followed.checked,
                 always_games: always.value.split(',').map(function (part) { return part.trim(); }).filter(function (part) { return part; })
             } };
@@ -825,6 +829,7 @@
         var content = section('Drop-Reihenfolge', 'live', [
             hints,
             el('div', { class: 'settings-grid' }, [
+                switchField(badges, 'Abzeichen zuerst', 'Kampagnen mit einem Twitch-Chat-Abzeichen als Belohnung kommen vor allen anderen, Kampagnen mit nicht verbundenem Spielkonto ganz ans Ende. Innerhalb dieser Gruppen gilt deine Reihenfolge. Aus: nur deine Reihenfolge.'),
                 switchField(creator, 'Creator-Quests sammeln', 'Quests, die nur auf einem bestimmten Kanal zählen (z. B. lacy, zarbex). Der Miner schaut den Kanal auch ohne Follow. Aus: Sie stehen nur als Hinweis in der Liste.'),
                 switchField(auto, 'Innerhalb eines Spiels automatisch ordnen', 'Tägliche Drops und Quests zuerst, danach die kürzeste Watchtime. Aus: deine Reihenfolge der Kampagnen gilt genau so.'),
                 switchField(linked, 'Nur Kampagnen mit verbundenem Spielkonto', 'Der Miner fragt alle 30 Minuten bei Twitch nach, bei welchen Spielen dein Konto verbunden ist. Alles andere bleibt aus, außer den Spielen unter „Immer sammeln“.'),

@@ -73,6 +73,7 @@ ERANIO_SPEC = {
     "guest_show_points": ("bool", False),
     "guest_show_streaks": ("bool", False),
     "hide_unfollowed_after_days": ("int", 0, 3650, 14),
+    "streak_rescue": ("bool", True),
     "trusted_proxies": ("text", None),
     "design": ("choice", ("dark", "light"), "dark"),
 }

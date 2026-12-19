@@ -8,6 +8,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from TwitchChannelPointsMiner.classes.DropBadgeCatalog import badge_match_reason
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
 from TwitchChannelPointsMiner.classes.entities.Streamer import is_drop_discovered
 from TwitchChannelPointsMiner.eranio import quests, selfcheck
@@ -26,6 +27,7 @@ HINT = [
     "Diese Datei pflegt der Miner selbst. Er trägt die Drop-Kampagnen ein, die er bei deinen Kanälen, in deinem Inventar und bei den Spielen findet, die er kennt (neue unter die letzte Kampagne desselben Spiels, sonst ans Ende).",
     "status zeigt den Stand: läuft, gerade kein Live-Kanal, heute erledigt (nächster Drop ab ...), pausiert (kein Fortschritt beim Zuschauen), nur mit Abo, Konto nicht verbunden, alles abgeholt oder abgelaufen. Abgelaufene und fertige Einträge löscht der Miner 14 Tage nach Kampagnenende von selbst.",
     "Die Reihenfolge in 'kampagnen' ist die Arbeitsreihenfolge: was oben steht, wird zuerst abgearbeitet. Zum Umsortieren einen Eintrag einfach nach oben oder unten verschieben.",
+    "abzeichen_zuerst (unter 'einstellungen', Standard true): Kampagnen, deren Belohnung ein Twitch-Chat-Abzeichen ist, stehen vor allen anderen, Kampagnen mit nicht verbundenem Spielkonto ganz hinten. Innerhalb dieser drei Gruppen gilt deine Reihenfolge. Auf false = nur deine Reihenfolge.",
     "aktiv: false = wird ausgelassen, bei einer Kampagne oder unter 'spiele' für ein ganzes Spiel. Ein Spiel unter 'spiele' mit 'slug' (der Teil der Twitch-Adresse, z. B. grand-theft-auto-vi) wird bei jedem Durchlauf gezielt nach Drop-Kanälen durchsucht.",
     "Die Datei wird jede Minute gelesen, Änderungen gelten ohne Neustart. Speicherst du sie fehlerhaft ab, repariert der Miner sie selbst und legt die fehlerhafte Fassung als drop_campaigns.fehlerhaft.json daneben.",
 ]
@@ -73,6 +75,32 @@ def day_key():
     return (utc.date(), local.date())
 
 
+BADGE_TYPE = "BADGE"
+BADGE_WORD = re.compile(r"\bbadges?\b", re.IGNORECASE)
+# Last resort when Twitch gave no reward type and the badge list does not know
+# the campaign: a reward or campaign name that says "badge". Set to False to
+# rely on Twitch's type and the badge list only.
+TITLE_FALLBACK = True
+
+
+def reward_is_badge(drop):
+    """True when Twitch itself marks a reward of the drop as a chat badge.
+
+    Time based drops carry it in benefitEdges[].benefit.distributionType,
+    quest rewards as the flag ``badge`` set by quests.build_quests.
+    """
+    if getattr(drop, "badge", None) is True:
+        return True
+    edges = getattr(drop, "benefit_edges", None)
+    if not isinstance(edges, (list, tuple)):
+        return False
+    for edge in edges:
+        benefit = edge.get("benefit") if isinstance(edge, dict) else None
+        if isinstance(benefit, dict) and benefit.get("distributionType") == BADGE_TYPE:
+            return True
+    return False
+
+
 class DropInfo:
     def __init__(self, drop):
         self.id = getattr(drop, "id", None)
@@ -86,6 +114,7 @@ class DropInfo:
         self.has_preconditions_met = getattr(drop, "has_preconditions_met", None)
         self.start_at = getattr(drop, "start_at", None)
         self.image = getattr(drop, "item_art_url", None)
+        self.badge = reward_is_badge(drop)
 
 
 class DropView:
@@ -115,6 +144,19 @@ class DropView:
         self.channel_logins = []
         self.creator_off = False
         self.repeating = any("(repeat " in str(d.name or "") for d in self.drops)
+        self.catalog_badge = False
+
+    @property
+    def is_badge(self):
+        """The campaign still has a chat badge to earn (not yet claimed)."""
+        return self.catalog_badge or any(d.badge for d in self.open_drops())
+
+    @property
+    def tier(self):
+        """0 = badge, 1 = normal, 2 = game account not connected (last)."""
+        if self.account_connected is False:
+            return TIER_LAST
+        return TIER_BADGE if self.is_badge else TIER_NORMAL
 
     @property
     def daily(self):
@@ -148,6 +190,16 @@ class DropView:
             max(0, d.minutes_required - d.current_minutes_watched) for d in open_drops
         )
 
+    def unreachable(self, now=None):
+        """True when even the nearest open drop cannot be finished before the end."""
+        if not self.end_at:
+            return False
+        left = self.remaining_minutes()
+        if left is None or left <= 0:
+            return False
+        now = now or utc_now()
+        return left > (self.end_at - now).total_seconds() / 60
+
     def has_progress(self):
         return any(d.current_minutes_watched > 0 for d in self.open_drops())
 
@@ -162,7 +214,10 @@ class DropView:
         return any(d.requires_subscription for d in self.open_drops())
 
 
+TIER_BADGE, TIER_NORMAL, TIER_LAST = 0, 1, 2
+
 DEFAULT_OPTIONS = {
+    "badges_first": True,
     "creator_quests": True,
     "auto_within_game": True,
     "linked_only": False,
@@ -171,6 +226,7 @@ DEFAULT_OPTIONS = {
 }
 DAILY_HOURS = 26
 CREATOR_OFF_STATUS = "Creator-Quest ausgeschaltet"
+UNREACHABLE_STATUS = "nicht mehr schaffbar (Restzeit kürzer als nötige Watchtime)"
 UNLINKED_OFF_STATUS = "aus: Spielkonto nicht verbunden"
 LINKS_SECONDS = 30 * 60
 
@@ -190,6 +246,7 @@ def read_options(data):
     raw = raw if isinstance(raw, dict) else {}
     always = raw.get("immer_sammeln")
     return {
+        "badges_first": as_bool(raw.get("abzeichen_zuerst"), True),
         "creator_quests": as_bool(raw.get("creator_quests"), True),
         "auto_within_game": as_bool(raw.get("innerhalb_spiel_automatisch"), True),
         "linked_only": as_bool(raw.get("nur_verbundene_konten"), False),
@@ -204,6 +261,7 @@ def read_options(data):
 
 def write_options(options):
     return {
+        "abzeichen_zuerst": bool(options.get("badges_first", True)),
         "creator_quests": bool(options.get("creator_quests", True)),
         "innerhalb_spiel_automatisch": bool(options.get("auto_within_game", True)),
         "nur_verbundene_konten": bool(options.get("linked_only", False)),
@@ -449,26 +507,41 @@ class DropFile:
     @staticmethod
     def arrange(order, info, settings):
         options = settings.get("options") or DEFAULT_OPTIONS
-        if not options.get("auto_within_game", True):
-            return list(order)
-        games = []
-        for cid in order:
-            game = info.get(cid, ("", False, None))[0]
-            if game not in games:
-                games.append(game)
-        position = {game: index for index, game in enumerate(games)}
-        manual = {cid: index for index, cid in enumerate(order)}
+        result = list(order)
+        if options.get("auto_within_game", True):
+            games = []
+            for cid in order:
+                game = info.get(cid, ("", False, None))[0]
+                if game not in games:
+                    games.append(game)
+            position = {game: index for index, game in enumerate(games)}
+            manual = {cid: index for index, cid in enumerate(order)}
 
-        def key(cid):
-            game, daily, remaining = info.get(cid, ("", False, None))
-            return (
-                position.get(game, len(games)),
-                0 if daily else 1,
-                remaining if remaining is not None else 10**9,
-                manual[cid],
+            def key(cid):
+                game, daily, remaining = info.get(cid, ("", False, None))[:3]
+                return (
+                    position.get(game, len(games)),
+                    0 if daily else 1,
+                    remaining if remaining is not None else 10**9,
+                    manual[cid],
+                )
+
+            result = sorted(order, key=key)
+        if options.get("badges_first", True):
+            # Stable: inside a group the order stays as it was (own order or
+            # the automatic one above).
+            def tier(cid):
+                entry = info.get(cid)
+                return entry[3] if entry and len(entry) > 3 else TIER_NORMAL
+
+            # The campaign that is running keeps its place at the front of its
+            # tier, so a restart or a new badge of the same tier does not pull
+            # the miner away from a drop that is half done.
+            sticky = settings.get("sticky")
+            result = sorted(
+                result, key=lambda cid: (tier(cid), 0 if cid == sticky else 1)
             )
-
-        return sorted(order, key=key)
+        return result
 
     @staticmethod
     def _auto_key(view):
@@ -522,7 +595,9 @@ class DropFile:
             )
             if cid in by_id
         ]
-        info = {v.id: (v.game_name, v.daily, v.remaining_minutes()) for v in views}
+        info = {
+            v.id: (v.game_name, v.daily, v.remaining_minutes(), v.tier) for v in views
+        }
         return [by_id[cid] for cid in cls.arrange(order, info, settings)]
 
     @classmethod
@@ -532,6 +607,7 @@ class DropFile:
             for v in cls.ordered(views, settings)
             if cls.is_active(v, settings)
             and v.is_earnable()
+            and not v.unreachable()
             and not selfcheck.is_blocked(v.id)
         ]
 
@@ -582,6 +658,7 @@ class DropFile:
                     entries[cid].get("spiel") or "Unbekannt",
                     live[cid].daily if cid in live else False,
                     live[cid].remaining_minutes() if cid in live else None,
+                    live[cid].tier if cid in live else self._entry_tier(entries[cid]),
                 )
                 for cid in order
             }
@@ -619,6 +696,12 @@ class DropFile:
             self.broken = False
             self._settings = self._from_data(data)
             return True
+
+    @staticmethod
+    def _entry_tier(entry):
+        if entry.get("konto_verbunden") == "nein":
+            return TIER_LAST
+        return TIER_BADGE if entry.get("abzeichen") is True else TIER_NORMAL
 
     @staticmethod
     def _game_entry(name, settings, entries):
@@ -703,6 +786,7 @@ class DropFile:
             "taeglich": view.daily,
             "creator_quest": view.quest_channel,
             "konto_verbunden": connected,
+            "abzeichen": view.is_badge,
             "art": "Quest" if view.quest else "Drop-Kampagne",
             "spiel_bild": view.game_image,
             "naechster_start": local_text(view.next_start) if view.next_start else None,
@@ -759,6 +843,8 @@ class State:
         self.quest_channels = set()
         self.quest_category_slugs = set()
         self.last_current = None
+        self.sticky = None
+        self.sticky_loaded = False
         self.links = None
         self.links_at = 0.0
         self.lock = threading.RLock()
@@ -929,6 +1015,77 @@ def quest_stream(streamer):
     return bool(name) and slugify(name) in STATE.quest_category_slugs
 
 
+def _names_match(name, game_name, other):
+    name, other = str(name or "").strip(), str(other or "").strip()
+    if not name or not other:
+        return False
+    return name.casefold() == other.casefold() or bool(
+        badge_match_reason(name, game_name, other)
+    )
+
+
+def _catalog_badge(view, rewards, owned):
+    """The badge list (drop_badge_catalog) names a still open reward of the view."""
+    names = {
+        str(value).strip()
+        for d in view.open_drops()
+        for value in (d.benefit, d.name)
+        if value and str(value).strip()
+    }
+    if not names:
+        return False
+    campaign = str(view.name or "").strip().casefold()
+    for reward in rewards or []:
+        if not isinstance(reward, dict) or reward.get("watch_eligible") is False:
+            continue
+        slug = slugify(reward.get("game_slug") or reward.get("game") or "")
+        same_game = bool(slug) and slug == view.game_slug
+        same_campaign = bool(campaign) and (
+            str(reward.get("campaign") or "").strip().casefold() == campaign
+        )
+        if not (same_game or same_campaign):
+            continue
+        badge_names = list(reward.get("badge_names") or [])
+        if reward.get("reward_name"):
+            badge_names.append(reward["reward_name"])
+        for badge in badge_names:
+            if not any(_names_match(n, view.game_name, badge) for n in names):
+                continue
+            if any(_names_match(badge, view.game_name, o) for o in owned or []):
+                continue
+            return True
+    return False
+
+
+def mark_badges(twitch, views):
+    """Flag campaigns whose reward is a chat badge.
+
+    Order of the sources: the reward type Twitch reports (DropInfo.badge), then
+    the badge list of the miner, last the word "badge" in a reward or campaign
+    name (TITLE_FALLBACK).
+    """
+    rewards = getattr(twitch, "drop_badge_rewards", None)
+    rewards = rewards if isinstance(rewards, list) else []
+    owned = getattr(twitch, "available_badge_names", None)
+    owned = list(owned) if isinstance(owned, (set, list, tuple, frozenset)) else []
+    for view in views:
+        try:
+            if view.is_badge or not view.open_drops():
+                continue
+            if _catalog_badge(view, rewards, owned):
+                view.catalog_badge = True
+            elif TITLE_FALLBACK and any(
+                BADGE_WORD.search(str(text or ""))
+                for text in [view.name]
+                + [d.benefit for d in view.open_drops()]
+                + [d.name for d in view.open_drops()]
+            ):
+                view.catalog_badge = True
+        except Exception:
+            logger.debug("Abzeichen-Erkennung fehlgeschlagen", exc_info=True)
+    return views
+
+
 def _build_views(twitch, campaigns):
     links = _link_states(twitch)
     views = []
@@ -947,6 +1104,7 @@ def _build_views(twitch, campaigns):
     known = {v.id for v in views}
     views.extend(DropView(extra) for extra in quests.extra_campaigns(known))
     views = quests.patch_views(views, STATE.settings.get("options") or DEFAULT_OPTIONS)
+    mark_badges(twitch, views)
     names = []
     for view in views:
         if view.game_name not in names:
@@ -972,6 +1130,8 @@ def _status(view, live, blocked, now_utc):
         return "pausiert (Selbstkontrolle: kein Fortschritt bei Twitch)"
     if view.end_at and now_utc > view.end_at:
         return "abgelaufen"
+    if view.is_earnable() and view.unreachable(now_utc):
+        return UNREACHABLE_STATUS
     if not view.is_earnable():
         if view.account_connected is False:
             return "Konto nicht verbunden"
@@ -1133,6 +1293,28 @@ def publish(twitch, campaigns, streamers, now=None):
         logger.debug("Drop-Liste konnte nicht aktualisiert werden", exc_info=True)
 
 
+def _update_sticky(views):
+    """Remember the running campaign, after a restart from the file's "jetzt"."""
+    by_id = {v.id: v for v in views}
+    if STATE.drop_pick is not None:
+        cid = STATE.drop_pick[1]
+        if cid in by_id and by_id[cid].has_progress():
+            STATE.sticky = cid
+        return
+    if STATE.sticky_loaded:
+        if STATE.sticky not in by_id:
+            STATE.sticky = None
+        return
+    STATE.sticky_loaded = True
+    data = _read_file() or {}
+    now = data.get("jetzt") if isinstance(data.get("jetzt"), dict) else {}
+    name = str(now.get("kampagne") or "")
+    for view in views:
+        if name and view.name == name and view.has_progress():
+            STATE.sticky = view.id
+            break
+
+
 def _current(views, streamers):
     if STATE.drop_pick is not None:
         login, cid = STATE.drop_pick
@@ -1172,6 +1354,8 @@ def _publish(twitch, campaigns, streamers, now):
             STATE.dirty = True
         settings = STATE.settings
         views = _build_views(twitch, list(campaigns or []))
+        _update_sticky(views)
+        settings["sticky"] = STATE.sticky
         finished = _finished(views, now_utc)
         ordered = DropFile.ordered(views, settings)
         ranked = DropFile.rank(views, settings)
@@ -1411,6 +1595,7 @@ def apply_editor(payload):
         options = read_options(data)
         incoming = payload.get("options") or {}
         for key in (
+            "badges_first",
             "creator_quests",
             "auto_within_game",
             "linked_only",

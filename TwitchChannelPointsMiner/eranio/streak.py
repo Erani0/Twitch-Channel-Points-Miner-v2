@@ -43,6 +43,7 @@ LOAN_MAX_SECONDS = 15 * 60
 LOAN_COOLDOWN_SECONDS = 10 * 60
 URGENT_EXPIRY_SECONDS = 12 * 3600
 WARNING_THROTTLE_SECONDS = 15 * 60
+GAVE_UP_CHECK_SECONDS = 15 * 60
 
 
 def parse_timestamp(value):
@@ -71,6 +72,7 @@ class MissedStream:
     ended_at: float | None
     state: str
     expires_at: float | None
+    broadcast_ids: tuple = ()
 
 
 @dataclass
@@ -121,6 +123,11 @@ def parse_reward_list(data):
                 ended_at=parse_timestamp(item.get("endedAt")),
                 state=str(item.get("state") or ""),
                 expires_at=parse_timestamp(item.get("expiresAt")),
+                broadcast_ids=tuple(
+                    str(entry.get("id"))
+                    for entry in (item.get("broadcastIdentifiers") or [])
+                    if isinstance(entry, dict) and entry.get("id")
+                ),
             )
         )
     return Milestone(
@@ -184,6 +191,10 @@ class Track:
     retry_at: float | None = None
     rounds: int = 1
     round_watch_baseline: int | None = None
+    slot_minutes_seen: float | None = None
+    last_gave_up_check: float = 0.0
+    stale_claim: bool = False
+    base_gave_up: bool = False
 
     def watched_minutes(self):
         return self.carried_minutes + self.last_stream_minutes
@@ -213,6 +224,7 @@ class StreakState:
         self.loan_cooldown_until = 0.0
         self.loan_exhausted = set()
         self.last_served = set()
+        self.startup_claims = set()
         self.last_apply_at = None
         self.lock = threading.RLock()
 
@@ -241,10 +253,26 @@ def configure(
             STATE.length_order = "asc"
             break
     STATE.cache = cache
+    STATE.startup_claims = claimed_logins(cache)
     STATE.known_length = dict(known_length or {})
     STATE.missed_path = missed_path
     load_missed()
     STATE.configured = True
+
+
+def claimed_logins(cache):
+    """Channels the cache holds a claim for at start.
+
+    Earlier versions also wrote a claim when the base gave up waiting, so such
+    a claim is not proof of a credit. It is checked against Twitch once.
+    """
+    if cache is None:
+        return set()
+    try:
+        with cache._lock:
+            return {s.streamer_login for s in cache._sessions.values() if s.claimed}
+    except Exception:
+        return set()
 
 
 def load_missed():
@@ -339,7 +367,12 @@ def new_track(streamer, now):
         login=streamer.username, logical_start=start if start is not None else now
     )
     track.last_seen = seen if seen is not None else now
-    if claimed:
+    if claimed and streamer.username in STATE.startup_claims:
+        # Not trusted after a start: one milestone check decides (an
+        # achievement of this stream confirms it, otherwise watching goes on).
+        STATE.startup_claims.discard(streamer.username)
+        track.stale_claim = True
+    elif claimed:
         track.done = True
         track.done_at = now
     return track
@@ -361,6 +394,7 @@ def update(streamer, now=None):
         and not is_synthetic_broadcast_id(track.current_broadcast_id)
         and now - track.last_seen >= STATE.min_gap_seconds
     ):
+        warn_unconfirmed(track)
         track = Track(login=login, logical_start=now)
         STATE.tracks[login] = track
     if broadcast_id is not None:
@@ -379,8 +413,59 @@ def update(streamer, now=None):
     track.last_stream_minutes = minutes
     track.last_seen = now
     if not track.done and getattr(stream, "watch_streak_missing", True) is False:
-        mark_done(streamer, track, now, "Ereignis")
+        if credited_in_cache(track):
+            mark_done(streamer, track, now, "Ereignis")
+        elif not track.base_gave_up:
+            # The base stopped waiting (watch_streak_max_minutes) without a
+            # credit: that is giving up, not a confirmation.
+            give_up(streamer, track, now)
+    elif (
+        not track.done
+        and track.gave_up
+        and STATE.cache is not None
+        and credited_in_cache(track)
+    ):
+        mark_done(streamer, track, now, "Gutschrift")
     return track
+
+
+def credited_in_cache(track):
+    cache = STATE.cache
+    if cache is None:
+        # Nothing to verify against: trust the flag.
+        return True
+    if not track.current_broadcast_id:
+        return False
+    try:
+        session = cache.get(track.login, track.current_broadcast_id)
+    except Exception:
+        return False
+    return bool(session is not None and session.claimed)
+
+
+def give_up(streamer, track, now):
+    track.base_gave_up = True
+    track.gave_up = True
+    track.retry_at = now + RETRY_PAUSE_SECONDS
+    track.last_gave_up_check = now
+    logger.info(
+        "Streak bei %s: Twitch hat nicht bestätigt, Platz wird freigegeben, "
+        "neuer Versuch in %d Minuten",
+        track.login,
+        RETRY_PAUSE_SECONDS // 60,
+    )
+
+
+def warn_unconfirmed(track):
+    if track.done:
+        return
+    logger.warning(
+        "Streak bei %s: Stream beendet ohne bestätigte Gutschrift "
+        "(Versuch %d, %.0f Minuten geschaut)",
+        track.login,
+        track.rounds,
+        track.watched_minutes(),
+    )
 
 
 def mark_done(streamer, track, now, source, value=None):
@@ -389,6 +474,7 @@ def mark_done(streamer, track, now, source, value=None):
     track.done = True
     track.done_at = now
     track.rescue = False
+    _clear_next_stream(track.login)
     try:
         streamer.stream.watch_streak_missing = False
     except AttributeError:
@@ -454,13 +540,24 @@ def run_check(streamer, track, now):
         streak_history.record(streamer, max(0, int(milestone.value)), now)
     if track.baseline_value is None:
         track.baseline_value = milestone.value or 0
+    was_rescue = track.rescue or _next_stream_rescue(track.login)
     report_missed(track, milestone, now)
     advanced = (
         milestone.achievement_at is not None
         and milestone.achievement_at >= track.logical_start
     ) or (milestone.value is not None and milestone.value > track.baseline_value)
+    if milestone.state == "ACTIVE":
+        # A suspended streak that is active again was rescued by this stream.
+        advanced = advanced or was_rescue
+        _clear_next_stream(track.login)
     if advanced:
         mark_done(streamer, track, now, "Twitch-Abfrage", milestone.value)
+
+
+def _clear_next_stream(login):
+    from TwitchChannelPointsMiner.eranio import streak_rescue
+
+    streak_rescue.clear_next_stream(login)
 
 
 def report_missed(track, milestone, now):
@@ -543,6 +640,10 @@ def end_round(track, now, reason, pause_seconds):
 def refresh(streamer, now):
     track = update(streamer, now)
     retry_if_due(track, now)
+    if track.gave_up and not track.done:
+        if now - track.last_gave_up_check >= GAVE_UP_CHECK_SECONDS:
+            track.last_gave_up_check = now
+            run_check(streamer, track, now)
     if track.done or track.gave_up:
         return track
     if track.round_watch_baseline is None:
@@ -589,10 +690,20 @@ def count_slot_time(snapshot, now):
     step = min(max(0.0, now - last), SLOT_STEP_MAX_SECONDS)
     if step <= 0:
         return
+    by_login = {getattr(s, "username", None): s for s in snapshot}
     for login in STATE.last_served:
         track = STATE.tracks.get(login)
-        if track is not None:
-            track.slot_seconds += step
+        if track is None:
+            continue
+        streamer = by_login.get(login)
+        minutes = getattr(getattr(streamer, "stream", None), "minute_watched", None)
+        if minutes is not None:
+            # Only time in which a minute-watched report was accepted counts;
+            # errors or a jam must not use up the round.
+            if track.slot_minutes_seen is not None and minutes == track.slot_minutes_seen:
+                continue
+            track.slot_minutes_seen = minutes
+        track.slot_seconds += step
 
 
 def wants_segments(streamer):
@@ -632,7 +743,7 @@ def ordering_key(snapshot, index, base_rank, now):
         length_key = (value in (None, 0), value or 0)
     else:
         length_key = (False, 0)
-    rescue = track is not None and track.rescue
+    rescue = (track is not None and track.rescue) or _next_stream_rescue(login)
     sticky = is_sticky(login, track)
     return (
         0 if sticky else 1,
@@ -641,6 +752,13 @@ def ordering_key(snapshot, index, base_rank, now):
         length_key,
         base_rank,
     )
+
+
+def _next_stream_rescue(login):
+    """A channel marked "rescue only in the next stream" (streak_rescue)."""
+    from TwitchChannelPointsMiner.eranio import streak_rescue
+
+    return streak_rescue.wants_next_stream(login)
 
 
 def pending_order(snapshot, candidate_indexes, now):
