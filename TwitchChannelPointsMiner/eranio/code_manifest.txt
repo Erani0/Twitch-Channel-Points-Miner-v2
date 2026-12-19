@@ -1,5 +1,3 @@
-TwitchChannelPointsMiner/AGENTS.md
-TwitchChannelPointsMiner/CLAUDE.md
 TwitchChannelPointsMiner/FinishedDropsState.py
 TwitchChannelPointsMiner/TwitchChannelPointsMiner.py
 TwitchChannelPointsMiner/WatchStreakCache.py
