@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 MAX_WORKERS = 8
 MIN_INTERVAL_SECONDS = 60
 LOG_INTERVAL_SECONDS = 60
+# Time per watcher cycle the minute watcher itself may spend refreshing
+# discovered channels; the rest of the stale ones go to the pool.
+SYNC_BUDGET_SECONDS = 3.0
 
 
 class _State:
@@ -99,3 +102,17 @@ def submit(twitch, streamer):
         )
         return False
     return True
+
+
+def refresh_in_background(streamer):
+    """Whether the minute watcher refreshes this stale streamer on the pool
+    instead of itself (#MINER-WATCHSTALL1): a channel that only drop discovery
+    found and nobody watches right now. Such channels get no viewcount
+    messages (pubsub_scope), so each is stale every 2 minutes; refreshing
+    hundreds of them one by one in the watcher loop (about 1 s each) kept it
+    from posting minute watched for ~10 minutes at a time. A watched or
+    followed channel keeps the direct refresh, its data must be current."""
+    from TwitchChannelPointsMiner.classes.entities.Streamer import is_drop_discovered
+    from TwitchChannelPointsMiner.eranio import pubsub_scope
+
+    return is_drop_discovered(streamer) and not pubsub_scope.wants_topics(streamer)

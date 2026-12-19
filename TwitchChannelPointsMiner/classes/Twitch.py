@@ -9252,6 +9252,8 @@ class Twitch(object):
         # reassigned in-place (self.streamers[:] = ...) from other threads
         # (config reload / category reconciliation), and indexing into a
         # list that shrinks mid-iteration raises IndexError.
+        from TwitchChannelPointsMiner.eranio import online_check
+
         streamers_snapshot = list(streamers)
         # A pending streak can be confirmed mid-broadcast without a
         # WATCH_STREAK event; clear it before choosing this cycle's
@@ -9273,6 +9275,7 @@ class Twitch(object):
         # Category streams use a tighter 2-minute gate matching the
         # underlying Stream.update_required() granularity, so a false
         # negative self-heals quickly instead of waiting up to 10 minutes.
+        discovered_budget_ends = None
         for i in range(0, len(streamers_snapshot)):
             if streamers_snapshot[i].is_online is not True:
                 continue
@@ -9288,7 +9291,24 @@ class Twitch(object):
                 # The last stream/eligibility update is older than the
                 # staleness window for this streamer's source - refresh it
                 # now instead of watching it drift further out of date.
-                self.check_streamer_online(streamers_snapshot[i])
+                if online_check.refresh_in_background(streamers_snapshot[i]):
+                    # A channel only drop discovery found, not watched now,
+                    # gets no viewcount messages (3.2.8): hundreds of them
+                    # refreshed one after the other here stalled the watcher
+                    # for ~10 minutes (#MINER-WATCHSTALL1). A few per cycle
+                    # (time budget) are still refreshed right here so a
+                    # flipped eligibility lands in the same cycle, the rest
+                    # goes to the bounded shared pool.
+                    if discovered_budget_ends is None:
+                        discovered_budget_ends = (
+                            time.monotonic() + online_check.SYNC_BUDGET_SECONDS
+                        )
+                    if time.monotonic() < discovered_budget_ends:
+                        self.check_streamer_online(streamers_snapshot[i])
+                    else:
+                        online_check.submit(self, streamers_snapshot[i])
+                else:
+                    self.check_streamer_online(streamers_snapshot[i])
 
         try:
             self.__refresh_channel_bans(streamers_snapshot, now)
