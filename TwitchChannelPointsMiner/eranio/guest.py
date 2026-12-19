@@ -19,6 +19,7 @@ Which routes a guest gets and what they show is decided in
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -54,6 +55,8 @@ class GuestState:
 
 
 STATE = GuestState()
+# Other sign-ins (the settings page) that also count as signed in.
+EXTRA_SESSIONS = []
 
 
 def configure(password):
@@ -126,7 +129,9 @@ def is_guest():
 
     if not STATE.enabled:
         return False
-    return not cookie_valid(request.cookies.get(COOKIE_NAME))
+    if cookie_valid(request.cookies.get(COOKIE_NAME)):
+        return False
+    return not any(check() for check in EXTRA_SESSIONS)
 
 
 def check_password(client, password, now=None):
@@ -159,34 +164,114 @@ def _json(payload, status=200):
     return response
 
 
+DEFAULT_PROXIES = (
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+)
+
+
+def trusted_networks():
+    """Private networks plus the entries of ``trusted_proxies`` (settings page
+    or ``ERANIO_TRUSTED_PROXIES``, comma or space separated addresses/networks)."""
+
+    from TwitchChannelPointsMiner.eranio import dashboard
+
+    extra = os.environ.get("ERANIO_TRUSTED_PROXIES") or dashboard.text_option("trusted_proxies")
+    entries = list(DEFAULT_PROXIES)
+    if isinstance(extra, str):
+        entries += [part for part in extra.replace(",", " ").split() if part]
+    networks = []
+    for entry in entries:
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            logger.warning("trusted_proxies: %r ist keine Adresse und wird ignoriert", entry)
+    return networks
+
+
+def _is_trusted(address, networks):
+    try:
+        parsed = ipaddress.ip_address(str(address).strip())
+    except ValueError:
+        return False
+    return any(parsed in network for network in networks)
+
+
+def from_trusted_proxy():
+    return _is_trusted(request.remote_addr or "", trusted_networks())
+
+
+def client_ip():
+    """The real client address: the proxy headers count only when the
+    request comes from a trusted proxy (otherwise anybody could fake them)."""
+
+    remote = request.remote_addr or "unbekannt"
+    networks = trusted_networks()
+    if not _is_trusted(remote, networks):
+        return remote
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+    for hop in reversed(hops):
+        if not _is_trusted(hop, networks):
+            try:
+                return str(ipaddress.ip_address(hop))
+            except ValueError:
+                return remote
+    real = request.headers.get("X-Real-IP", "").strip()
+    if real:
+        try:
+            return str(ipaddress.ip_address(real))
+        except ValueError:
+            pass
+    return remote
+
+
 def secure_request():
-    return request.is_secure or request.headers.get("X-Forwarded-Proto", "") == "https"
+    """True for https, also behind a trusted proxy that reports https."""
+
+    if request.is_secure:
+        return True
+    if not from_trusted_proxy():
+        return False
+    proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def set_session_cookie(response):
+    response.set_cookie(
+        COOKIE_NAME,
+        make_cookie(),
+        max_age=SESSION_SECONDS,
+        httponly=True,
+        samesite="Lax",
+        secure=secure_request(),
+        path="/",
+    )
+    return response
 
 
 def install(app):
     def login():
-        body = request.get_json(silent=True) or {}
-        client = request.remote_addr or "unbekannt"
-        ok, locked = check_password(client, body.get("password"))
+        wants_json = request.is_json
+        body = request.get_json(silent=True) if wants_json else request.form
+        body = body or {}
+        ok, locked = check_password(client_ip(), body.get("password"))
         if locked:
-            return _json(
-                {"error": f"Zu viele Fehlversuche. Bitte in {locked // 60 + 1} Minuten erneut versuchen."},
-                429,
-            )
+            message = f"Zu viele Fehlversuche. Bitte in {locked // 60 + 1} Minuten erneut versuchen."
+            return _json({"error": message}, 429)
         if not ok:
             logger.warning("Fehlgeschlagene Anmeldung am Dashboard.")
             return _json({"error": "Das Passwort ist falsch."}, 401)
-        response = _json({"ok": True})
-        response.set_cookie(
-            COOKIE_NAME,
-            make_cookie(),
-            max_age=SESSION_SECONDS,
-            httponly=True,
-            samesite="Lax",
-            secure=secure_request(),
-            path="/",
-        )
-        return response
+        if wants_json:
+            return set_session_cookie(_json({"ok": True}))
+        response = Response(status=303)
+        response.headers["Location"] = "/"
+        response.headers["Cache-Control"] = "no-store"
+        return set_session_cookie(response)
 
     def logout():
         response = _json({"ok": True})

@@ -150,7 +150,15 @@ ERANIO_KEYS = (
     "health_stale_hours",
     "hide_drops_for_guests",
     "hide_channels_for_guests",
+    "guest_channel_list",
+    "guest_channel_count",
+    "guest_channel_random",
+    "guest_range_value",
+    "guest_range_unit",
+    "guest_show_points",
+    "guest_show_streaks",
     "hide_unfollowed_after_days",
+    "trusted_proxies",
 )
 BLOCK_NAME = "ERANIO_CONFIG"
 NL = chr(10)

@@ -15,12 +15,12 @@ from TwitchChannelPointsMiner.eranio import (
     follows,
     guest,
     health,
-    health,
     quests,
     settings_page,
     startcheck,
     streak,
     streak_history,
+    thread_census,
 )
 from TwitchChannelPointsMiner.eranio.streak_cache import migrate_old_cache
 from TwitchChannelPointsMiner.eranio.git_config import dedupe_git_safe_directories
@@ -315,6 +315,7 @@ class TwitchChannelPointsMiner(BaseMiner):
         android.offer()
         export.STATE.follow_order = followers_order
         follows.start(self)
+        thread_census.start()
         health.start(self)
         streak_history.start(self)
         export.start(self)

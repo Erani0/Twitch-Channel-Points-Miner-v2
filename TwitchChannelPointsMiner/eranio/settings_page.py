@@ -134,7 +134,20 @@ def install(app, server, password, miner_info=None):
     info = miner_info if miner_info is not None else (lambda: {})
 
     def client():
-        return request.remote_addr or "unbekannt"
+        from TwitchChannelPointsMiner.eranio import guest
+
+        return guest.client_ip()
+
+    def settings_cookie_valid():
+        return auth.valid(request.cookies.get(COOKIE_NAME))
+
+    from TwitchChannelPointsMiner.eranio import guest as guest_module
+
+    guest_module.EXTRA_SESSIONS[:] = [
+        check for check in guest_module.EXTRA_SESSIONS if getattr(check, "_settings", False) is False
+    ]
+    settings_cookie_valid._settings = True
+    guest_module.EXTRA_SESSIONS.append(settings_cookie_valid)
 
     def authenticated():
         from TwitchChannelPointsMiner.eranio import guest
@@ -163,6 +176,7 @@ def install(app, server, password, miner_info=None):
                 template.read_text(encoding="utf-8"),
                 server_name=os.environ.get("SERVER_NAME", "Twitch Miner"),
                 asset_version=asset_version(),
+                insecure=not guest_module.secure_request(),
             ),
             mimetype="text/html",
         )
@@ -192,14 +206,18 @@ def install(app, server, password, miner_info=None):
             max_age=SESSION_IDLE_SECONDS,
             httponly=True,
             samesite="Strict",
+            secure=guest_module.secure_request(),
             path="/",
         )
+        if guest_module.STATE.enabled:
+            guest_module.set_session_cookie(response)
         return response
 
     def logout():
         auth.end(request.cookies.get(COOKIE_NAME))
         response = json_response({"ok": True})
         response.delete_cookie(COOKIE_NAME, path="/")
+        response.delete_cookie(guest_module.COOKIE_NAME, path="/")
         return response
 
     def state():

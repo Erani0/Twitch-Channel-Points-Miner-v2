@@ -65,8 +65,15 @@ ERANIO_SPEC = {
     "health_token": ("text", None),
     "health_stale_hours": ("int", 1, 72, 2),
     "hide_drops_for_guests": ("bool", True),
-    "hide_channels_for_guests": ("bool", True),
+    "guest_channel_list": ("choice", ("off", "selection", "full"), "full"),
+    "guest_channel_count": ("int", 1, 1000, 10),
+    "guest_channel_random": ("bool", True),
+    "guest_range_value": ("int", 1, 3650, 24),
+    "guest_range_unit": ("choice", ("hours", "days"), "hours"),
+    "guest_show_points": ("bool", False),
+    "guest_show_streaks": ("bool", False),
     "hide_unfollowed_after_days": ("int", 0, 3650, 14),
+    "trusted_proxies": ("text", None),
 }
 ERANIO_BLOCK = "ERANIO_CONFIG"
 BACKUP_SUFFIX = ".eranio.bak"

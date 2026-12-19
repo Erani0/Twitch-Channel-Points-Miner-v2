@@ -1,7 +1,9 @@
 import json
 import logging
 import os
+import random
 import re
+import secrets
 import threading
 import time
 from datetime import datetime, timezone
@@ -489,32 +491,56 @@ _OPTIONS_CACHE = {"stamp": None, "value": {}}
 _OPTION_ENV = {
     "show_logs": "ERANIO_SHOW_LOGS",
     "hide_drops_for_guests": "ERANIO_HIDE_DROPS_FOR_GUESTS",
-    "hide_channels_for_guests": "ERANIO_HIDE_CHANNELS_FOR_GUESTS",
 }
 
 
-def option(name, default):
-    """A dashboard switch of ``ERANIO_CONFIG`` (settings page), read again
-    when the file changes; the environment variable of the switch wins."""
+def _config_value(name):
+    """The raw entry of ``ERANIO_CONFIG``, read again when the file changes."""
 
-    env = os.environ.get(_OPTION_ENV.get(name, ""))
-    if env is not None and env != "":
-        return env.strip().lower() in ("1", "true", "yes", "on")
     from TwitchChannelPointsMiner.eranio import config_file
 
     try:
         path = config_file.config_path()
         stamp = (str(path), os.path.getmtime(path))
     except OSError:
-        return default
+        return None
     if _OPTIONS_CACHE["stamp"] != stamp:
         try:
             value = config_file.runtime_eranio_options()
         except Exception:
             value = {}
         _OPTIONS_CACHE.update(stamp=stamp, value=value)
-    found = _OPTIONS_CACHE["value"].get(name)
+    return _OPTIONS_CACHE["value"].get(name)
+
+
+def option(name, default):
+    """A dashboard switch of ``ERANIO_CONFIG`` (settings page); the
+    environment variable of the switch wins."""
+
+    env = os.environ.get(_OPTION_ENV.get(name, "ERANIO_" + name.upper()))
+    if env is not None and env != "":
+        return env.strip().lower() in ("1", "true", "yes", "on")
+    found = _config_value(name)
     return found if isinstance(found, bool) else default
+
+
+def text_option(name):
+    found = _config_value(name)
+    return found if isinstance(found, str) else None
+
+
+def choice_option(name, default, allowed):
+    env = os.environ.get("ERANIO_" + name.upper())
+    found = env if env else _config_value(name)
+    return found if found in allowed else default
+
+
+def int_option(name, default, low, high):
+    env = os.environ.get("ERANIO_" + name.upper())
+    found = int(env) if env and env.lstrip("-").isdigit() else _config_value(name)
+    if isinstance(found, bool) or not isinstance(found, int) or not low <= found <= high:
+        return default
+    return found
 
 
 def logs_enabled():
@@ -527,8 +553,126 @@ def hide_drops_for_guests():
     return option("hide_drops_for_guests", True)
 
 
+GUEST_COOKIE = "miner_guest"
+GUEST_SELECTION_SECONDS = 3600
+GUEST_SELECTION_MAX = 500
+GUEST_SELECTIONS = {}
+GUEST_LOCK = threading.Lock()
+
+
+def guest_view():
+    """What a guest may see (settings page, area Gastansicht).  Defaults:
+    whole channel list, no point numbers, last 24 hours, no streaks."""
+
+    legacy_off = os.environ.get("ERANIO_HIDE_CHANNELS_FOR_GUESTS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    listing = choice_option("guest_channel_list", "full", ("off", "selection", "full"))
+    unit = choice_option("guest_range_unit", "hours", ("hours", "days"))
+    amount = int_option("guest_range_value", 24, 1, 3650)
+    return {
+        "list": "off" if legacy_off else listing,
+        "count": int_option("guest_channel_count", 10, 1, 1000),
+        "random": option("guest_channel_random", True),
+        "points": option("guest_show_points", False),
+        "streaks": option("guest_show_streaks", False),
+        "range_ms": amount * (3600_000 if unit == "hours" else 86_400_000),
+    }
+
+
 def hide_channels_for_guests():
-    return option("hide_channels_for_guests", True)
+    return guest_view()["list"] == "off"
+
+
+def _login_of(name):
+    return str(name).removesuffix(".json").lower()
+
+
+def _guest_selection(rows, new=False):
+    """``(id, logins, created)`` of the guest's current selection; a new
+    visit of the page (``new``) or a missing/expired id draws a new one."""
+
+    now = time.time()
+    view = guest_view()
+    with GUEST_LOCK:
+        for key in [k for k, v in GUEST_SELECTIONS.items() if v[0] < now]:
+            del GUEST_SELECTIONS[key]
+        key = request.cookies.get(GUEST_COOKIE)
+        if not new and key in GUEST_SELECTIONS:
+            return key, GUEST_SELECTIONS[key][1], False
+        logins = sorted({_login_of(row["name"]) for row in rows})
+        if len(logins) > view["count"]:
+            if view["random"]:
+                logins = sorted(random.sample(logins, view["count"]))
+            else:
+                logins = logins[: view["count"]]
+        if len(GUEST_SELECTIONS) >= GUEST_SELECTION_MAX:
+            oldest = min(GUEST_SELECTIONS, key=lambda k: GUEST_SELECTIONS[k][0])
+            del GUEST_SELECTIONS[oldest]
+        key = secrets.token_urlsafe(12)
+        GUEST_SELECTIONS[key] = (now + GUEST_SELECTION_SECONDS, logins)
+        return key, logins, True
+
+
+def _set_guest_cookie(response, key):
+    response.set_cookie(
+        GUEST_COOKIE,
+        key,
+        max_age=GUEST_SELECTION_SECONDS,
+        httponly=True,
+        samesite="Lax",
+        secure=guest.secure_request(),
+        path="/",
+    )
+    return response
+
+
+def restrict_for_guest(data):
+    """Chart data for a guest: only the allowed time range, no annotations,
+    no streaks and no real point numbers unless the owner allows them."""
+
+    view = guest_view()
+    if not isinstance(data, dict):
+        return {"series": [], "streak": [], "annotations": []}
+    start = time.time() * 1000 - view["range_ms"]
+
+    def inside(entries):
+        return [
+            dict(entry)
+            for entry in entries or []
+            if isinstance(entry, dict)
+            and isinstance(entry.get("x"), (int, float))
+            and entry["x"] >= start
+        ]
+
+    series = inside(data.get("series"))
+    streak = inside(data.get("streak")) if view["streaks"] else []
+    if not view["points"]:
+        values = [e["y"] for e in series if isinstance(e.get("y"), (int, float))]
+        low, high = (min(values), max(values)) if values else (0, 0)
+        for entry in series:
+            y = entry.get("y")
+            if isinstance(y, (int, float)) and high > low:
+                entry["y"] = round((y - low) / (high - low) * 100, 1)
+            else:
+                entry["y"] = 0
+    return {"series": series, "streak": streak, "annotations": []}
+
+
+def restrict_rows_for_guest(rows):
+    view = guest_view()
+    out = []
+    for row in rows:
+        row = dict(row)
+        if not view["points"]:
+            row.pop("points", None)
+        if not view["streaks"]:
+            row.pop("watch_streak_days", None)
+        out.append(row)
+    return out
 
 
 def guest_policy(path, method):
@@ -538,9 +682,10 @@ def guest_policy(path, method):
     | route | guest |
     | /, static, /session, /login, /update_info, /import_status | allowed (the page hides the sections) |
     | /drops | 403 with hide_drops_for_guests |
-    | /watching, /now_watching | 403 with hide_channels_for_guests or hide_drops_for_guests |
-    | /streamers (list) | empty list with hide_channels_for_guests |
-    | /json/<name>, /json_all | 403 with hide_channels_for_guests |
+    | /watching, /now_watching | always 403 |
+    | /streamers (list) | per guest_channel_list (off: empty, selection, full), no former channels |
+    | /json/<name> | 403 with list off or a channel outside the guest's selection; range, points, streaks per guest view |
+    | /json_all | always 403 |
     | DELETE /streamers/<name> | always 403 |
     | /log | always 403 |
     | /config*, /settings* | their own login |
@@ -554,12 +699,22 @@ def guest_policy(path, method):
         return refused
     if path == "/drops" and hide_drops_for_guests():
         return refused
-    if path in ("/watching", "/now_watching") and (
-        hide_channels_for_guests() or hide_drops_for_guests()
-    ):
+    if path in ("/watching", "/now_watching", "/json_all"):
         return refused
-    if (path == "/json_all" or path.startswith("/json/")) and hide_channels_for_guests():
-        return refused
+    if path.startswith("/json/"):
+        mode = guest_view()["list"]
+        if mode == "off":
+            return refused
+        if mode == "selection":
+            key = request.cookies.get(GUEST_COOKIE)
+            with GUEST_LOCK:
+                entry = GUEST_SELECTIONS.get(key)
+            if (
+                entry is None
+                or entry[0] < time.time()
+                or _login_of(path[len("/json/") :]) not in entry[1]
+            ):
+                return refused
     return None
 
 
@@ -600,7 +755,12 @@ def install(app, server):
 
     def index(refresh=5, days_ago=7, log_poll_interval=5, miner_instance=None):
         source = template_path.read_text(encoding="utf-8")
-        return render_template_string(
+        view = guest_view()
+        is_guest = guest.is_guest()
+        selection = None
+        if is_guest and view["list"] == "selection":
+            selection = _guest_selection(json.loads(rows_payload(False)), new=True)[0]
+        page = render_template_string(
             source,
             refresh=refresh * 60 * 1000,
             daysAgo=days_ago,
@@ -613,44 +773,81 @@ def install(app, server):
             guest_mode=guest.STATE.enabled,
             guest=guest.is_guest(),
             hide_drops=guest.is_guest() and hide_drops_for_guests(),
-            hide_channels=guest.is_guest() and hide_channels_for_guests(),
+            hide_channels=is_guest and view["list"] == "off",
+            guest_view={
+                "guest": is_guest,
+                "points": (not is_guest) or view["points"],
+                "streaks": (not is_guest) or view["streaks"],
+                "hours": round(view["range_ms"] / 3600_000, 2),
+            },
         )
+        response = Response(page, mimetype="text/html")
+        if selection:
+            _set_guest_cookie(response, selection)
+        return response
+
+    def rows_payload(show_former):
+        cache_key = "streamers_eranio_former" if show_former else "streamers_eranio"
+        cached = base.response_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if analytics_store.reads_db():
+            payload = json.dumps(analytics_store.visible_rows(show_former))
+        else:
+            rows = []
+            for name in sorted(base.streamers_available()):
+                summary = base.get_streamer_summary(name)
+                rows.append(
+                    {
+                        "name": name,
+                        **summary,
+                        "watch_streak_days": last_streak_days(
+                            os.path.join(Settings.analytics_path, name)
+                        ),
+                    }
+                )
+            payload = json.dumps(rows)
+        base.response_cache.set(cache_key, payload)
+        return payload
 
     def streamers():
-        if guest.is_guest() and hide_channels_for_guests():
+        if not guest.is_guest():
+            return Response(
+                rows_payload(request.args.get("former") == "1"),
+                status=200,
+                mimetype="application/json",
+            )
+        mode = guest_view()["list"]
+        if mode == "off":
             return json_response([])
-        cached = base.response_cache.get(
-            "streamers_eranio_former" if request.args.get("former") == "1" else "streamers_eranio"
-        )
-        if cached is not None:
-            return Response(cached, status=200, mimetype="application/json")
-        if analytics_store.reads_db():
-            former = request.args.get("former") == "1"
-            payload = json.dumps(analytics_store.visible_rows(former))
-            base.response_cache.set(
-                "streamers_eranio_former" if former else "streamers_eranio", payload
-            )
-            return Response(payload, status=200, mimetype="application/json")
-        rows = []
-        for name in sorted(base.streamers_available()):
-            summary = base.get_streamer_summary(name)
-            rows.append(
-                {
-                    "name": name,
-                    **summary,
-                    "watch_streak_days": last_streak_days(
-                        os.path.join(Settings.analytics_path, name)
-                    ),
-                }
-            )
-        payload = json.dumps(rows)
-        base.response_cache.set("streamers_eranio", payload)
-        return Response(payload, status=200, mimetype="application/json")
+        rows = json.loads(rows_payload(False))
+        key = None
+        if mode == "selection":
+            key, logins, created = _guest_selection(rows)
+            rows = [row for row in rows if _login_of(row["name"]) in logins]
+            if not created:
+                key = None
+        response = json_response(restrict_rows_for_guest(rows))
+        return _set_guest_cookie(response, key) if key else response
 
     def channel_name(streamer):
         return str(streamer).removesuffix(".json").lower()
 
     def json_view(streamer):
+        if guest.is_guest():
+            if analytics_store.reads_db():
+                now = int(time.time() * 1000)
+                data = analytics_store.read_channel(
+                    channel_name(streamer), now - guest_view()["range_ms"], now + 86_400_000
+                )
+                if data is None:
+                    return json_response({"error": f"File '{streamer}' not found."}, 404)
+            else:
+                original = base.read_json(streamer)
+                if original.status_code != 200:
+                    return original
+                data = json.loads(original.get_data(as_text=True))
+            return json_response(restrict_for_guest(data))
         if not analytics_store.reads_db():
             return base.read_json(streamer)
         start_date = request.args.get("startDate", type=str)

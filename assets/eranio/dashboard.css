@@ -1119,3 +1119,76 @@ body {
         margin: 0 0.5rem 0.6rem;
     }
 }
+
+/* Anmeldung in der Kopfleiste, Fußzeile, Gastansicht */
+.auth-box {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.auth-input {
+    width: 9rem;
+    padding: 0.3rem 0.6rem;
+    font-family: var(--font-header);
+    font-size: 0.9rem;
+    letter-spacing: 0.5px;
+    color: var(--text-primary, inherit);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    outline: none;
+    transition: border-color 0.2s ease;
+}
+
+.auth-input:focus {
+    border-color: var(--accent);
+}
+
+.auth-input::placeholder {
+    color: var(--text-muted);
+    text-transform: uppercase;
+}
+
+.auth-error {
+    flex-basis: 100%;
+    font-size: 0.8rem;
+    color: #ff6b6b;
+}
+
+.auth-error:empty {
+    display: none;
+}
+
+.hud-layout.is-single {
+    grid-template-columns: 1fr;
+    min-height: 0;
+}
+
+.chart-login-hint {
+    padding: 1rem;
+    text-align: center;
+    font-family: var(--font-header);
+    letter-spacing: 0.5px;
+    color: var(--text-muted);
+}
+
+.version-footer {
+    margin: 1.5rem 0 0.5rem;
+    text-align: center;
+    font-size: 11px;
+    opacity: 0.6;
+}
+
+@media (max-width: 768px) {
+    .auth-box {
+        width: 100%;
+    }
+
+    .auth-input {
+        flex: 1 1 auto;
+        width: auto;
+        min-width: 0;
+    }
+}

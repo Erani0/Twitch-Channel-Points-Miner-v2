@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="de">
 
 <head>
     <meta charset="UTF-8">
@@ -54,18 +54,19 @@
 <body>
     <div class="update-banner" id="update-banner" style="display: none;">
         <span id="update-text"></span>
-        <button class="update-dismiss" id="update-dismiss" aria-label="Dismiss">&times;</button>
+        <button class="update-dismiss" id="update-dismiss" aria-label="Schließen">&times;</button>
     </div>
     <div class="container">
         
         <!-- Control Toolbar HUD -->
         <section class="hud-toolbar">
             <div class="toolbar-left">
+                {% if not hide_channels %}
                 <!-- Sorting Dropdown -->
                 <div class="dropdown">
                     <div class="dropdown-trigger">
                         <button class="button" aria-haspopup="true" aria-controls="dropdown-menu">
-                            <span id="sorting-by">Sort By</span>
+                            <span id="sorting-by">Sortieren nach</span>
                             <span class="icon is-small">
                                 <i class="fas fa-angle-down" aria-hidden="true"></i>
                             </span>
@@ -73,23 +74,27 @@
                     </div>
                     <div class="dropdown-menu" id="dropdown-menu" role="menu">
                         <div class="dropdown-content">
-                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Name ascending</a>
-                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Name descending</a>
-                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Points ascending</a>
-                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Points descending</a>
-                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Last activity ascending</a>
-                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Last activity descending</a>
-                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Streak ascending</a>
-                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Streak descending</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Name aufsteigend</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Name absteigend</a>
+                            {% if guest_view.points %}<a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Punkte aufsteigend</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Punkte absteigend</a>{% endif %}
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Letzte Aktivität aufsteigend</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Letzte Aktivität absteigend</a>
+                            {% if guest_view.streaks %}<a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Streak aufsteigend</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this); return false;">Streak absteigend</a>{% endif %}
                         </div>
                     </div>
                 </div>
+                {% endif %}
+                {% if not hide_drops %}
                 <div class="view-switch">
-                    <button class="button is-active" id="switch-charts">Charts</button>
+                    <button class="button is-active" id="switch-charts">Diagramme</button>
                     <button class="button" id="switch-drops">Drops</button>
                 </div>
+                {% endif %}
             </div>
 
+            {% if not guest %}
             <!-- Date Range Controls -->
             <div class="field is-horizontal" style="margin-bottom: 0;">
                 <div class="field-body">
@@ -105,6 +110,7 @@
                     </div>
                 </div>
             </div>
+            {% endif %}
 
             <!-- Switch Toggles -->
             <div class="toolbar-right">
@@ -117,68 +123,67 @@
                     <span>Logs</span>
                 </label>
                 {% endif %}
+                {% if not guest %}
                 <label class="hud-checkbox">
                     <input type="checkbox" checked id="annotations">
-                    <span>Annotations</span>
+                    <span>Anmerkungen</span>
                 </label>
+                {% endif %}
                 <label class="hud-checkbox">
                     <input type="checkbox" checked id="dark-mode">
-                    <span>Dark theme</span>
+                    <span>Dunkles Design</span>
                 </label>
-                <label class="hud-checkbox">
-                    <input type="checkbox" checked id="toggle-header">
-                    <span>Header</span>
-                </label>
+                {% if guest_mode %}
+                <div class="auth-box" id="auth-box">
+                    {% if guest %}
+                    <a class="button is-small" id="auth-login" href="/settings?zurueck=1"><span class="icon is-small"><i class="fas fa-sign-in-alt"></i></span><span>Anmelden</span></a>
+                    {% else %}
+                    <button class="button is-small" id="auth-logout" type="button">Abmelden</button>
+                    {% endif %}
+                </div>
+                {% endif %}
             </div>
         </section>
 
         <!-- Now watching -->
         {% if not hide_channels and not hide_drops %}
         <section class="box" id="watching-box">
-            <div class="watching-title">Now watching</div>
+            <div class="watching-title">Schaut gerade</div>
             <div id="watching-list" class="watching-list"></div>
             <div id="watching-note" class="watching-note" style="display: none;"></div>
         </section>
         {% endif %}
 
         <!-- Main HUD Layout Grid -->
-        <div class="hud-layout">
+        <div class="hud-layout{% if hide_channels %} is-single{% endif %}">
             <!-- Left Panel: Streamers List -->
+            {% if not hide_channels %}
             <aside class="streamers-sidebar" id="streamers-sidebar-panel">
                 <div class="tabs">
-                    {% if guest_mode %}
-                    <div id="auth-box" style="font-size:12px;margin:4px 0">
-                        {% if guest %}
-                        <input type="password" id="auth-password" placeholder="Passwort" style="width:60%">
-                        <button class="button is-small" id="auth-login" type="button">Anmelden</button>
-                        <div id="auth-error" style="color:#ff6b6b"></div>
-                        {% else %}
-                        <button class="button is-small" id="auth-logout" type="button">Abmelden</button>
-                        {% endif %}
-                    </div>
-                    {% endif %}
-                    <div id="version-label" style="font-size:11px;opacity:.7">{{version_label}}</div>
                     <div id="import-banner" style="display:none;font-size:12px;margin:4px 0"></div>
+                    {% if not guest %}
                     <label style="font-size:12px;display:block;margin:4px 0"><input type="checkbox" id="show-former"> Ehemals gefolgte anzeigen</label>
-                    {% if hide_channels %}<div style="font-size:12px;opacity:.8">Bitte anmelden, um die Kanäle zu sehen.</div>{% endif %}
+                    {% endif %}
                     <ul id="streamers-list"></ul>
                 </div>
             </aside>
+            {% endif %}
 
             <!-- Right Panel: Main Points Chart -->
             <main class="chart-container mobile-show" id="chart-panel">
                 <div class="box" id="chart" style="padding: 0.30rem;"></div>
+                {% if hide_channels %}<div class="chart-login-hint" id="chart-login-hint">Bitte anmelden, um die Kanäle zu sehen.</div>{% endif %}
                 <div class="chart-actions">
                     <button class="button is-small" id="delete-streamer" style="display: none;">
                         <span class="icon is-small"><i class="fas fa-trash"></i></span>
-                        <span>Delete data of <span id="delete-streamer-name"></span></span>
+                        <span>Daten löschen von <span id="delete-streamer-name"></span></span>
                     </button>
                 </div>
             </main>
         </div>
 
-        <!-- Drops -->
         {% if not hide_drops %}
+        <!-- Drops -->
         <section class="drops-section" id="drops-panel">
             <div id="drops-content"></div>
         </section>
@@ -203,16 +208,20 @@
         </section>
         {% endif %}
 
+        <footer class="version-footer" id="version-label">{{version_label}}</footer>
+
         <!-- Sticky Bottom Tab bar for Mobile Handys -->
         <nav class="mobile-nav-tabs">
             <button class="mobile-nav-btn is-active" id="btn-tab-chart" onclick="switchMobileTab('chart', this)">
                 <i class="fas fa-chart-area"></i>
-                <span>Chart</span>
+                <span>Diagramm</span>
             </button>
+            {% if not hide_channels %}
             <button class="mobile-nav-btn" id="btn-tab-streamers" onclick="switchMobileTab('streamers', this)">
                 <i class="fas fa-user-friends"></i>
-                <span>Streamers</span>
+                <span>Kanäle</span>
             </button>
+            {% endif %}
             {% if not hide_drops %}
             <button class="mobile-nav-btn" id="btn-tab-drops" onclick="switchMobileTab('drops', this)">
                 <i class="fas fa-gift"></i>
@@ -232,12 +241,12 @@
     <div class="hud-modal" id="delete-dialog">
         <div class="hud-modal-backdrop"></div>
         <div class="hud-modal-card box">
-            <div class="hud-modal-title">Delete analytics data</div>
-            <p>All stored chart data of <b id="delete-dialog-name"></b> (points, streak history, annotations) will be removed. This cannot be undone.</p>
+            <div class="hud-modal-title">Statistikdaten löschen</div>
+            <p>Alle gespeicherten Diagrammdaten von <b id="delete-dialog-name"></b> (Punkte, Streak-Verlauf, Anmerkungen) werden entfernt. Das kann nicht rückgängig gemacht werden.</p>
             <p class="hud-modal-error" id="delete-error"></p>
             <div class="hud-modal-buttons">
-                <button class="button" id="delete-cancel">Cancel</button>
-                <button class="button is-danger-hud" id="delete-confirm">Delete</button>
+                <button class="button" id="delete-cancel">Abbrechen</button>
+                <button class="button is-danger-hud" id="delete-confirm">Löschen</button>
             </div>
         </div>
     </div>
@@ -262,6 +271,8 @@
         var refresh = parseInt("{{ refresh }}");
         var daysAgo = parseInt("{{ daysAgo }}");
         var logPollInterval = parseInt("{{ logPollInterval }}");
+        var guestView = {{ guest_view|tojson }};
+        var guestHideChannels = {{ 'true' if hide_channels else 'false' }};
     </script>
     <script type="text/javascript" src="{{url_for('static', filename='dashboard.js')}}?v={{asset_version}}"></script>
 </body>

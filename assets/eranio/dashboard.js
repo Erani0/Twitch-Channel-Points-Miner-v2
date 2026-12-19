@@ -52,7 +52,7 @@ var options = {
         }
     },
     title: {
-        text: 'Channel points (dates are displayed in UTC)',
+        text: 'Kanalpunkte',
         align: 'left',
         margin: 25,
         offsetX: 15,
@@ -81,7 +81,7 @@ var options = {
     // Kept as an array so it stays the same shape as the updateOptions payload.
     yaxis: [{
         title: {
-            text: 'Channel points',
+            text: 'Kanalpunkte',
             style: {
                 color: '#7e839e'
             }
@@ -116,19 +116,21 @@ var options = {
         }) => {
             var seriesName = (w.globals.seriesNames || [])[seriesIndex] || '';
             var value = (series[seriesIndex] || [])[dataPointIndex];
+            var hidePoints = typeof guestView !== 'undefined' && !guestView.points && seriesName !== 'Watch Streak';
+            if (hidePoints) { value = 'Verlauf'; }
             var isStreak = seriesName === 'Watch Streak';
-            var label = isStreak ? 'Streak day' : 'Points';
+            var label = isStreak ? 'Streak-Tag' : 'Punkte';
             var extraRow = '';
             if (!isStreak) {
                 var reason = ((w.globals.seriesZ || [])[seriesIndex] || [])[dataPointIndex];
-                extraRow = `<br><span class="apexcharts-tooltip-text-label"><b>Reason</b>: <span style="color: #00f0ff;">${reason ? reason : 'Unknown'}</span></span>`;
+                extraRow = `<br><span class="apexcharts-tooltip-text-label"><b>Grund</b>: <span style="color: #00f0ff;">${reason ? reason : 'Unbekannt'}</span></span>`;
             }
             return (`<div class="apexcharts-active" style="padding: 10px; border-radius: 4px; border: 1px solid #222538;">
                 <div class="apexcharts-tooltip-title" style="font-weight: bold; color: #00ffaa; font-family: Rajdhani, sans-serif; margin-bottom: 5px;">${seriesName}</div>
                 <div class="apexcharts-tooltip-series-group apexcharts-active" style="order: 1; display: flex; padding-bottom: 0px !important;">
                     <div class="apexcharts-tooltip-text">
                         <div class="apexcharts-tooltip-y-group" style="font-family: Inter, sans-serif;">
-                            <span class="apexcharts-tooltip-text-label"><b>${label}</b>: <span style="color: #fff;">${value}</span></span>${extraRow}
+                            <span class="apexcharts-tooltip-text-label">${hidePoints ? '<b>Verlauf</b> (relativ)' : '<b>' + label + '</b>: <span style="color: #fff;">' + value + '</span>'}</span>${extraRow}
                         </div>
                     </div>
                 </div>
@@ -136,7 +138,7 @@ var options = {
         }
     },
     noData: {
-        text: 'Loading...',
+        text: (typeof guestHideChannels !== 'undefined' && guestHideChannels) ? 'Bitte anmelden' : 'Wird geladen ...',
         style: {
             color: '#7e839e',
             fontSize: '14px',
@@ -150,7 +152,7 @@ var currentStreamer = null;
 var annotations = [];
 
 var streamersList = [];
-var sortBy = "Name ascending";
+var sortBy = "Name aufsteigend";
 var sortField = 'name';
 
 var startDate = new Date();
@@ -198,7 +200,7 @@ function getLog() {
 
 function toggleLogPause() {
     logPaused = !logPaused;
-    $('.log-pause-label').text(logPaused ? 'Resume' : 'Pause');
+    $('.log-pause-label').text(logPaused ? 'Weiter' : 'Pause');
     $('.log-pause-icon').toggleClass('fa-pause', !logPaused).toggleClass('fa-play', logPaused);
     if (!logPaused) getLog();
 }
@@ -247,36 +249,11 @@ $(document).ready(function () {
     // Sync initial state of the global variable with the desktop checkbox
     isLogCheckboxChecked = $('#log').prop('checked');
 
-    // Retrieve the saved header visibility preference from localStorage
-    var headerVisibility = localStorage.getItem('headerVisibility');
-
-    // Set the initial header visibility based on the saved preference or default to 'visible'
-    if (headerVisibility === 'hidden') {
-        $('#toggle-header').prop('checked', false);
-        $('#header').hide();
-    } else {
-        $('#toggle-header').prop('checked', true);
-        $('#header').show();
-    }
-
-    // Handle the toggle header change event
-    $('#toggle-header').change(function () {
-        if (this.checked) {
-            $('#header').show();
-            // Save the header visibility preference as 'visible' in localStorage
-            localStorage.setItem('headerVisibility', 'visible');
-        } else {
-            $('#header').hide();
-            // Save the header visibility preference as 'hidden' in localStorage
-            localStorage.setItem('headerVisibility', 'hidden');
-        }
-    });
-
     chart.render();
 
     if (!localStorage.getItem("annotations")) localStorage.setItem("annotations", true);
     if (!localStorage.getItem("dark-mode")) localStorage.setItem("dark-mode", true);
-    if (!localStorage.getItem("sort-by")) localStorage.setItem("sort-by", "Name ascending");
+    if (!localStorage.getItem("sort-by")) localStorage.setItem("sort-by", "Name aufsteigend");
 
     // Restore settings from localStorage on page load
     $('#annotations').prop("checked", localStorage.getItem("annotations") === "true");
@@ -299,11 +276,9 @@ $(document).ready(function () {
     $('#startDate').val(formatDate(startDate));
     $('#endDate').val(formatDate(endDate));
 
-    sortBy = localStorage.getItem("sort-by");
-    if (sortBy.includes("Points")) sortField = 'points';
-    else if (sortBy.includes("Last activity")) sortField = 'last_activity';
-    else if (sortBy.includes("Streak")) sortField = 'watch_streak_days';
-    else sortField = 'name';
+    sortBy = normalizeSort(localStorage.getItem("sort-by") || 'Name aufsteigend');
+    if (typeof guestView !== 'undefined' && ((!guestView.points && sortBy.includes('Punkte')) || (!guestView.streaks && sortBy.includes('Streak')))) sortBy = 'Name aufsteigend';
+    sortField = sortFieldFor(sortBy);
     $('#sorting-by').text(sortBy);
     getStreamers();
 
@@ -387,17 +362,18 @@ function getStreamerData(streamer) {
                     : [{ name: displayName, data: response["series"] || [] }],
                 title: {
                     text: isStreakView
-                        ? `${displayName}'s watch streak`
-                        : `${displayName}'s channel points`
+                        ? `${displayName}'s Watch Streak`
+                        : `${displayName}'s Kanalpunkte`
                 },
                 yaxis: isStreakView
                     ? [{
                         min: 0,
                         forceNiceScale: true,
-                        title: { text: 'Watch streak (days)', style: { color: '#7e839e' } }
+                        title: { text: 'Watch Streak (Tage)', style: { color: '#7e839e' } }
                     }]
                     : [{
-                        title: { text: 'Channel points', style: { color: '#7e839e' } }
+                        title: { text: (typeof guestView !== 'undefined' && !guestView.points) ? 'Verlauf (relativ)' : 'Kanalpunkte', style: { color: '#7e839e' } },
+                        labels: { show: !(typeof guestView !== 'undefined' && !guestView.points) }
                     }],
                 colors: isStreakView ? ['#ff9d45'] : ['#00ffaa']
             });
@@ -435,9 +411,9 @@ function renderStreamers() {
     var promised = new Promise((resolve, reject) => {
         streamersList.forEach((streamer, index, array) => {
             displayname = streamer.name.replace(".json", "");
-            if (sortField == 'points') displayname = "<font size='-2' style='color:#00f0ff; font-family:monospace;'>" + streamer['points'] + "</font>&nbsp;" + displayname;
+            if (sortField == 'points' && streamer['points'] !== undefined) displayname = "<font size='-2' style='color:#00f0ff; font-family:monospace;'>" + streamer['points'] + "</font>&nbsp;" + displayname;
             else if (sortField == 'last_activity') displayname = "<font size='-2' style='color:#00f0ff;'>" + formatDate(streamer['last_activity']) + "</font>&nbsp;" + displayname;
-            else if (sortField == 'watch_streak_days') displayname = "<font size='-2' style='color:#ff9d45; font-family:monospace;'>" + (streamer['watch_streak_days'] ?? '-') + "</font>&nbsp;" + displayname;
+            else if (sortField == 'watch_streak_days' && streamer['watch_streak_days'] !== undefined) displayname = "<font size='-2' style='color:#ff9d45; font-family:monospace;'>" + (streamer['watch_streak_days'] ?? '-') + "</font>&nbsp;" + displayname;
             var isActive = currentStreamer === streamer.name;
             if (!isActive && localStorage.getItem("selectedStreamer") === streamer.name) {
                 isActive = true;
@@ -471,18 +447,37 @@ function renderStreamers() {
     });
 }
 
+var SORT_LABELS = {
+    'Name ascending': 'Name aufsteigend', 'Name descending': 'Name absteigend',
+    'Points ascending': 'Punkte aufsteigend', 'Points descending': 'Punkte absteigend',
+    'Last activity ascending': 'Letzte Aktivität aufsteigend', 'Last activity descending': 'Letzte Aktivität absteigend',
+    'Streak ascending': 'Streak aufsteigend', 'Streak descending': 'Streak absteigend', 'Sort By': 'Sortieren nach'
+};
+
+function normalizeSort(label) {
+    return SORT_LABELS[label] || label;
+}
+
+function sortFieldFor(label) {
+    if (label.includes('Punkte')) return 'points';
+    if (label.includes('Letzte Aktivität')) return 'last_activity';
+    if (label.includes('Streak')) return 'watch_streak_days';
+    return 'name';
+}
+
 function sortStreamers() {
+    var direction = sortBy.includes('aufsteigend') ? 1 : -1;
+    var empty = function (item) { return !item.points && !item.last_activity; };
     streamersList = streamersList.sort((a, b) => {
-        return (a[sortField] > b[sortField] ? 1 : -1) * (sortBy.includes("ascending") ? 1 : -1);
+        // Kanäle ohne Punkte-Verlauf stehen immer unten
+        if (empty(a) !== empty(b)) return empty(a) ? 1 : -1;
+        return (a[sortField] > b[sortField] ? 1 : -1) * direction;
     });
 }
 
 function changeSortBy(option) {
-    sortBy = option.innerText.trim();
-    if (sortBy.includes("Points")) sortField = 'points'
-    else if (sortBy.includes("Last activity")) sortField = 'last_activity'
-    else if (sortBy.includes("Streak")) sortField = 'watch_streak_days'
-    else sortField = 'name';
+    sortBy = normalizeSort(option.innerText.trim());
+    sortField = sortFieldFor(sortBy);
     sortStreamers();
     renderStreamers();
     $('#sorting-by').text(sortBy);
@@ -615,18 +610,18 @@ function progressBar(current, required) {
 
 var DROPS_PAGE = 25;
 var ACTIVE_FILTERS = [
-    ['all', 'All'],
-    ['running', 'Running'],
-    ['waiting', 'Waiting for live'],
-    ['action', 'Needs action'],
-    ['daily', 'Done today'],
-    ['creatoroff', 'Creator quests off']
+    ['all', 'Alle'],
+    ['running', 'Läuft'],
+    ['waiting', 'Wartet auf Live'],
+    ['action', 'Handlung nötig'],
+    ['daily', 'Heute erledigt'],
+    ['creatoroff', 'Creator-Quests aus']
 ];
 var HISTORY_FILTERS = [
-    ['all', 'All'],
-    ['claimed', 'Claimed'],
-    ['expired', 'Expired drops'],
-    ['ended', 'Ended campaigns']
+    ['all', 'Alle'],
+    ['claimed', 'Abgeholt'],
+    ['expired', 'Abgelaufene Drops'],
+    ['ended', 'Beendete Kampagnen']
 ];
 
 function storedValue(key, fallback) {
@@ -725,7 +720,7 @@ function buildDropsSkeleton(root) {
 
     var active = el('div', 'box drops-block');
     var activeHead = el('div', 'drops-block-head');
-    var activeTitle = el('div', 'drops-block-title', 'Active campaigns');
+    var activeTitle = el('div', 'drops-block-title', 'Aktive Kampagnen');
     activeTitle.appendChild(el('span', 'drops-block-count'));
     activeTitle.lastChild.id = 'drops-active-count';
     activeHead.appendChild(activeTitle);
@@ -734,7 +729,7 @@ function buildDropsSkeleton(root) {
     var activeChips = el('div', 'drops-chips-wrap');
     activeChips.id = 'drops-active-chips';
     activeTools.appendChild(activeChips);
-    activeTools.appendChild(searchField('Search game or campaign', dropsUi.search, function (value) {
+    activeTools.appendChild(searchField('Spiel oder Kampagne suchen', dropsUi.search, function (value) {
         dropsUi.search = value;
         dropsUi.activeLimit = DROPS_PAGE;
         fillActiveCampaigns();
@@ -750,7 +745,7 @@ function buildDropsSkeleton(root) {
     var toggle = el('button', 'drops-block-head is-toggle');
     toggle.type = 'button';
     toggle.id = 'drops-history-toggle';
-    var historyTitle = el('div', 'drops-block-title', 'History');
+    var historyTitle = el('div', 'drops-block-title', 'Verlauf');
     historyTitle.appendChild(el('span', 'drops-block-count'));
     historyTitle.lastChild.id = 'drops-history-count';
     toggle.appendChild(historyTitle);
@@ -767,7 +762,7 @@ function buildDropsSkeleton(root) {
     var historyChips = el('div', 'drops-chips-wrap');
     historyChips.id = 'drops-history-chips';
     historyTools.appendChild(historyChips);
-    historyTools.appendChild(searchField('Search reward, game or campaign', dropsUi.historySearch, function (value) {
+    historyTools.appendChild(searchField('Belohnung, Spiel oder Kampagne suchen', dropsUi.historySearch, function (value) {
         dropsUi.historySearch = value;
         dropsUi.historyLimit = DROPS_PAGE;
         fillHistory();
@@ -785,7 +780,7 @@ function renderDrops(data) {
     var root = document.getElementById('drops-content');
     dropsUi.data = data || {};
     if (root.dataset.ready !== '1') buildDropsSkeleton(root);
-    document.getElementById('drops-updated').textContent = dropsUi.data.aktualisiert ? 'Updated ' + dropsUi.data.aktualisiert : '';
+    document.getElementById('drops-updated').textContent = dropsUi.data.aktualisiert ? 'Aktualisiert ' + dropsUi.data.aktualisiert : '';
     fillActiveCampaigns();
     fillHistory();
 }
@@ -816,7 +811,7 @@ function fillActiveCampaigns() {
     list.textContent = '';
     if ((data.hinweise || []).length) {
         var warnBox = el('div', 'drops-selfcheck');
-        warnBox.appendChild(el('div', 'drops-selfcheck-title', 'Self-check'));
+        warnBox.appendChild(el('div', 'drops-selfcheck-title', 'Selbstprüfung'));
         data.hinweise.forEach(function (text) { warnBox.appendChild(el('div', 'drops-selfcheck-line', text)); });
         list.appendChild(warnBox);
     }
@@ -825,11 +820,11 @@ function fillActiveCampaigns() {
         return matchesSearch(campaign.spiel + ' ' + campaign.kampagne, dropsUi.search);
     });
     if (campaigns.length === 0) {
-        list.appendChild(el('div', 'drops-empty', 'No active drop campaigns right now. The list fills itself once the miner has checked your campaigns.'));
+        list.appendChild(el('div', 'drops-empty', 'Zurzeit keine aktiven Drop-Kampagnen. Die Liste füllt sich, sobald der Miner deine Kampagnen geprüft hat.'));
         return;
     }
     if (shown.length === 0) {
-        list.appendChild(el('div', 'drops-empty', 'No campaign matches this filter.'));
+        list.appendChild(el('div', 'drops-empty', 'Keine Kampagne passt zu diesem Filter.'));
         return;
     }
     var games = groupByGame(shown);
@@ -841,7 +836,7 @@ function fillActiveCampaigns() {
         }
     });
     if (games.length > dropsUi.activeLimit) {
-        var more = el('button', 'button drops-more', 'Show more (' + (games.length - dropsUi.activeLimit) + ' left)');
+        var more = el('button', 'button drops-more', 'Mehr anzeigen (' + (games.length - dropsUi.activeLimit) + ' left)');
         more.type = 'button';
         more.addEventListener('click', function () {
             dropsUi.activeLimit += DROPS_PAGE;
@@ -855,9 +850,9 @@ function groupByGame(campaigns) {
     var games = [];
     var byKey = {};
     campaigns.forEach(function (campaign) {
-        var key = (campaign.spiel || 'Unknown game').toLowerCase();
+        var key = (campaign.spiel || 'Unbekanntes Spiel').toLowerCase();
         if (!byKey[key]) {
-            byKey[key] = {key: key, name: campaign.spiel || 'Unknown game', image: campaign.spiel_bild, campaigns: []};
+            byKey[key] = {key: key, name: campaign.spiel || 'Unbekanntes Spiel', image: campaign.spiel_bild, campaigns: []};
             games.push(byKey[key]);
         }
         if (!byKey[key].image && campaign.spiel_bild) byKey[key].image = campaign.spiel_bild;
@@ -897,7 +892,7 @@ function gameRow(game, current) {
     var line = el('div', 'drops-row-line');
     line.appendChild(el('span', 'drops-row-game', game.name));
     line.appendChild(badge(game.campaigns.length + ' campaigns', 'is-cyan'));
-    if (hasCurrent) line.appendChild(badge('Watching', ''));
+    if (hasCurrent) line.appendChild(badge('Schaut', ''));
     main.appendChild(line);
     var parts = [];
     if (counts.running) parts.push(counts.running + ' running');
@@ -942,19 +937,19 @@ function campaignRow(campaign, isCurrent) {
     head.appendChild(imageOrIcon(campaign.spiel_bild, 'drops-row-image', 'fa-gamepad'));
     var main = el('div', 'drops-row-main');
     var line = el('div', 'drops-row-line');
-    line.appendChild(el('span', 'drops-row-game', campaign.spiel || 'Unknown game'));
+    line.appendChild(el('span', 'drops-row-game', campaign.spiel || 'Unbekanntes Spiel'));
     if (isCurrent) {
         var nowData = (dropsUi.data || {}).jetzt || {};
-        line.appendChild(badge(nowData.kanal ? 'Collecting now on ' + nowData.kanal : 'Collecting now', 'is-now'));
+        line.appendChild(badge(nowData.kanal ? 'Sammelt gerade bei ' + nowData.kanal : 'Sammelt gerade', 'is-now'));
     }
     if (campaign.art === 'Quest') line.appendChild(badge('Quest', 'is-cyan'));
     if (campaign.abo_hinweis) line.appendChild(badge(campaign.abo_hinweis, 'is-warn'));
     else if (campaign.abo_noetig) line.appendChild(badge('Sub nötig', 'is-warn'));
-    if (campaign.konto_verbunden === 'nein') line.appendChild(badge('Link account', 'is-warn'));
-    if (campaign.tages_drop) line.appendChild(badge('Daily', 'is-cyan'));
-    else if (campaign.taeglich) line.appendChild(badge('Daily drop', 'is-cyan'));
-    if (campaign.creator_quest) line.appendChild(badge('Creator quest', 'is-cyan'));
-    if (!campaign.aktiv) line.appendChild(badge('Off', 'is-muted'));
+    if (campaign.konto_verbunden === 'nein') line.appendChild(badge('Konto verknüpfen', 'is-warn'));
+    if (campaign.tages_drop) line.appendChild(badge('Täglich', 'is-cyan'));
+    else if (campaign.taeglich) line.appendChild(badge('Täglicher Drop', 'is-cyan'));
+    if (campaign.creator_quest) line.appendChild(badge('Creator-Quest', 'is-cyan'));
+    if (!campaign.aktiv) line.appendChild(badge('Aus', 'is-muted'));
     main.appendChild(line);
     main.appendChild(el('div', 'drops-row-campaign', campaign.kampagne));
     var progress = campaignProgress(campaign);
@@ -982,8 +977,8 @@ function campaignRow(campaign, isCurrent) {
 
 function campaignDetails(campaign) {
     var details = el('div', 'drops-row-details');
-    if (campaign.endet) details.appendChild(el('div', 'drop-end', 'Ends ' + campaign.endet + (campaign.offen ? ' · ' + campaign.offen : '')));
-    if (campaign.naechster_drop) details.appendChild(el('div', 'drop-end', 'Next drop: ' + campaign.naechster_drop));
+    if (campaign.endet) details.appendChild(el('div', 'drop-end', 'Endet ' + campaign.endet + (campaign.offen ? ' · ' + campaign.offen : '')));
+    if (campaign.naechster_drop) details.appendChild(el('div', 'drop-end', 'Nächster Drop: ' + campaign.naechster_drop));
     if (campaign.kanaele && campaign.kanaele.indexOf('nur ') === 0) details.appendChild(el('div', 'drop-end', 'Kanal: ' + campaign.kanaele.slice(4)));
     var list = el('div', 'drop-items');
     (campaign.drops || []).forEach(function (drop) {
@@ -993,7 +988,7 @@ function campaignDetails(campaign) {
         body.appendChild(el('div', 'drop-item-name', drop.belohnung || drop.name || 'Drop'));
         var meta = el('div', 'drop-item-meta');
         if (drop.abgeholt) {
-            meta.appendChild(badge('Claimed', ''));
+            meta.appendChild(badge('Abgeholt', ''));
         } else {
             meta.appendChild(el('span', '', drop.minuten_aktuell + ' of ' + drop.minuten_noetig + ' min'));
             if (drop.abo_noetig) meta.appendChild(badge(drop.abos && drop.abos > 1 ? drop.abos + ' Subs nötig, auch verschenkt' : 'Sub nötig', 'is-warn'));
@@ -1003,7 +998,7 @@ function campaignDetails(campaign) {
         item.appendChild(body);
         list.appendChild(item);
     });
-    if (!(campaign.drops || []).length) list.appendChild(el('div', 'drops-empty', 'No drop details known yet.'));
+    if (!(campaign.drops || []).length) list.appendChild(el('div', 'drops-empty', 'Noch keine Drop-Details bekannt.'));
     details.appendChild(list);
     return details;
 }
@@ -1029,7 +1024,7 @@ function historyRows(history) {
     return rows;
 }
 
-var HISTORY_LABELS = {claimed: ['Claimed', ''], expired: ['Expired', 'is-warn'], ended: ['Ended', 'is-muted']};
+var HISTORY_LABELS = {claimed: ['Abgeholt', ''], expired: ['Abgelaufen', 'is-warn'], ended: ['Beendet', 'is-muted']};
 
 function fillHistory() {
     var box = document.getElementById('drops-history');
@@ -1055,11 +1050,11 @@ function fillHistory() {
     var table = document.getElementById('drops-history-table');
     table.textContent = '';
     if (shown.length === 0) {
-        table.appendChild(el('div', 'drops-empty', rows.length ? 'Nothing matches this filter.' : 'Nothing here yet.'));
+        table.appendChild(el('div', 'drops-empty', rows.length ? 'Nichts passt zu diesem Filter.' : 'Hier ist noch nichts.'));
         return;
     }
     var header = el('div', 'drops-table-row is-header');
-    ['', 'Reward / campaign', 'Game', 'Campaign / result', 'Type', 'Date'].forEach(function (text) {
+    ['', 'Belohnung / Kampagne', 'Spiel', 'Kampagne / Ergebnis', 'Art', 'Datum'].forEach(function (text) {
         header.appendChild(el('div', 'drops-cell', text));
     });
     table.appendChild(header);
@@ -1073,13 +1068,13 @@ function fillHistory() {
         line.appendChild(el('div', 'drops-cell is-campaign', row.campaign || ''));
         var type = el('div', 'drops-cell is-type');
         var label = HISTORY_LABELS[row.kind];
-        type.appendChild(badge(row.kind === 'ended' && row.completed ? 'Completed' : label[0], row.kind === 'ended' && row.completed ? 'is-cyan' : label[1]));
+        type.appendChild(badge(row.kind === 'ended' && row.completed ? 'Abgeschlossen' : label[0], row.kind === 'ended' && row.completed ? 'is-cyan' : label[1]));
         line.appendChild(type);
         line.appendChild(el('div', 'drops-cell is-date', row.date || ''));
         table.appendChild(line);
     });
     if (shown.length > dropsUi.historyLimit) {
-        var more = el('button', 'button drops-more', 'Show more (' + (shown.length - dropsUi.historyLimit) + ' left)');
+        var more = el('button', 'button drops-more', 'Mehr anzeigen (' + (shown.length - dropsUi.historyLimit) + ' left)');
         more.type = 'button';
         more.addEventListener('click', function () {
             dropsUi.historyLimit += DROPS_PAGE;
@@ -1098,7 +1093,7 @@ function renderWatching(data) {
     root.textContent = '';
     var channels = data.channels || [];
     if (channels.length === 0) {
-        root.appendChild(el('span', 'watching-empty', 'Nothing is being watched right now.'));
+        root.appendChild(el('span', 'watching-empty', 'Zurzeit wird nichts geschaut.'));
     }
     channels.forEach(function (channel) {
         var chip = el('div', 'watching-chip');
@@ -1115,7 +1110,7 @@ function renderWatching(data) {
     var loan = data.streak_loan || {};
     var note = document.getElementById('watching-note');
     if (loan.active && loan.login) {
-        note.textContent = 'The drop slot is lent to ' + loan.login + ' for a streak for a short time.';
+        note.textContent = 'Der Drop-Platz ist kurz verliehen an ' + loan.login + ' für einen Streak.';
         note.style.display = 'block';
     } else {
         note.style.display = 'none';
@@ -1165,7 +1160,7 @@ function confirmDelete() {
         chart.updateOptions({ series: [] });
         getStreamers();
     }).fail(function () {
-        $('#delete-error').text('The data could not be deleted.');
+        $('#delete-error').text('Die Daten konnten nicht gelöscht werden.');
     });
 }
 
@@ -1173,7 +1168,7 @@ function checkUpdate() {
     $.getJSON('/update_info', function (info) {
         if (!info.available || !info.latest) return;
         if (localStorage.getItem('updateDismissed') === info.latest) return;
-        $('#update-text').text('Version ' + info.latest + ' is available. Restart the miner to install it.');
+        $('#update-text').text('Version ' + info.latest + ' ist verfügbar. Zum Installieren den Miner neu starten.');
         $('#update-banner').show().data('version', info.latest);
     });
 }
@@ -1190,7 +1185,7 @@ $(document).ready(function () {
         localStorage.setItem('updateDismissed', String($('#update-banner').data('version')));
         $('#update-banner').hide();
     });
-    showView(localStorage.getItem('dashboardTab') === 'drops' ? 'drops' : 'charts');
+    showView(localStorage.getItem('dashboardTab') === 'drops' && $('#switch-drops').length ? 'drops' : 'charts');
     loadWatching();
     checkUpdate();
     setInterval(function () {
@@ -1223,19 +1218,6 @@ $(document).on('change', '#show-former', function () { getStreamers(); });
     $(function () { apply(); });
 })();
 
-$(document).on('click', '#auth-login', function () {
-    $.ajax({
-        url: '/login', method: 'POST', contentType: 'application/json',
-        data: JSON.stringify({password: $('#auth-password').val()})
-    }).done(function () { location.reload(); })
-      .fail(function (xhr) {
-        var message = (xhr.responseJSON && xhr.responseJSON.error) || 'Anmeldung fehlgeschlagen.';
-        $('#auth-error').text(message);
-    });
-});
-$(document).on('keydown', '#auth-password', function (event) {
-    if (event.key === 'Enter') { $('#auth-login').click(); }
-});
 $(document).on('click', '#auth-logout', function () {
     $.post('/logout').always(function () { location.reload(); });
 });

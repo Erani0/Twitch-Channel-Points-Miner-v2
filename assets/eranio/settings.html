@@ -27,7 +27,7 @@
         <section class="box settings-login" id="login-box" style="display: none;">
             <div class="settings-title">Einstellungen</div>
             <p class="settings-note">Bitte das Passwort eingeben, das im Panel als Variable CONFIG_PASSWORD gesetzt ist.</p>
-            <p class="settings-warning"><i class="fas fa-exclamation-triangle"></i> Diese Verbindung ist unverschlüsselt (http). Das Passwort wird im Klartext übertragen. Nur in vertrauenswürdigen Netzen verwenden.</p>
+            {% if insecure %}<p class="settings-warning"><i class="fas fa-exclamation-triangle"></i> Diese Verbindung ist unverschlüsselt (http). Das Passwort wird im Klartext übertragen. Nur in vertrauenswürdigen Netzen verwenden.</p>{% endif %}
             <form id="login-form" class="settings-inline">
                 <input class="input" type="password" id="login-password" autocomplete="current-password" placeholder="Passwort" required>
                 <button class="button is-primary-hud" type="submit">Anmelden</button>

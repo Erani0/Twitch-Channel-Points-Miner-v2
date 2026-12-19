@@ -15,7 +15,14 @@
         health_stale_hours: 'Keine Punkte seit (Stunden) gilt als veraltet',
         show_logs: 'Logs im Dashboard anzeigen (nur angemeldet)',
         hide_drops_for_guests: 'Drops für Gäste ausblenden',
-        hide_channels_for_guests: 'Aktuell geschaute Kanäle für Gäste ausblenden',
+        guest_channel_list: 'Kanalliste für Gäste',
+        guest_channel_count: 'Anzahl Kanäle in der Auswahl',
+        guest_channel_random: 'Auswahl zufällig (bei jedem Seitenaufruf neu)',
+        guest_range_value: 'Zeitraum im Diagramm für Gäste',
+        guest_range_unit: 'Einheit des Zeitraums',
+        guest_show_points: 'Echte Punktzahlen für Gäste sichtbar',
+        guest_show_streaks: 'Watch Streaks für Gäste sichtbar',
+        trusted_proxies: 'Weitere vertrauenswürdige Proxys (Adressen, Komma getrennt; private Netze sind schon dabei)',
         storage: 'Statistik speichern (sqlite, json, both)',
         hide_unfollowed_after_days: 'Entfolgte Kanäle ausblenden nach (Tagen)',
         priority: 'Reihenfolge der Auswahl',
@@ -35,6 +42,7 @@
         badge_drop_streamer_limit: 'Abzeichen-Streamer', wildcard_category_limit: 'Wildcard-Kategorien',
         wildcard_category_streamer_limit: 'Streamer je Wildcard-Kategorie', wildcard_category_pin_active: 'Aktive Kategorie anheften'
     };
+    var GUEST_KEYS = ['guest_channel_list', 'guest_channel_count', 'guest_channel_random', 'guest_range_value', 'guest_range_unit', 'guest_show_points', 'guest_show_streaks'];
     var CHAT = { ALWAYS: 'Immer', NEVER: 'Nie', ONLINE: 'Wenn online', OFFLINE: 'Wenn offline' };
     var SORTS = {
         ORDER: 'Reihenfolge', VIEWERS_DESC: 'Zuschauer absteigend', VIEWERS_ASC: 'Zuschauer aufsteigend',
@@ -62,6 +70,8 @@
         FROM_START: 'Sekunden nach dem Start', FROM_END: 'Sekunden vor dem Ende',
         ALWAYS: 'Immer', NEVER: 'Nie', ONLINE: 'Wenn online', OFFLINE: 'Wenn offline'
     };
+    ENUM_LABELS.off = 'Aus (keine Liste)'; ENUM_LABELS.selection = 'Auswahl'; ENUM_LABELS.full = 'Vollständig';
+    ENUM_LABELS.hours = 'Stunden'; ENUM_LABELS.days = 'Tage';
     var PRIORITY_LABELS = {
         STREAK: 'Watch Streaks', DROPS: 'Drops', ORDER: 'Reihenfolge der Liste', FAVORITE: 'Favoriten',
         SUBSCRIBED: 'Abonnierte Kanäle', POINTS_ASCENDING: 'Wenigste Punkte zuerst', POINTS_DESCENDING: 'Meiste Punkte zuerst',
@@ -208,7 +218,7 @@
             if (definition.type === 'bool') { values[name] = input.checked; }
             else if (definition.type === 'int' || definition.type === 'float') {
                 if (input.value !== '') { values[name] = Number(input.value); }
-            } else if (definition.type === 'choice') { values[name] = Number(input.value); }
+            } else if (definition.type === 'choice') { values[name] = isNaN(Number(input.value)) ? input.value : Number(input.value); }
             else { values[name] = input.value; }
         });
         return values;
@@ -812,12 +822,19 @@
         window.scrollTo(0, 0);
     }
 
+    function guestSection(spec, settings) {
+        var guestSpec = {};
+        GUEST_KEYS.forEach(function (name) { guestSpec[name] = spec.update_eranio[name]; });
+        return groupSection('Gastansicht', 'live', 'update_eranio', guestSpec, settings.extras.eranio, null, null,
+            'Was Besucher ohne Anmeldung sehen. Ohne eigene Angabe: vollständige Kanalliste, keine Punktzahlen, nur die letzten 24 Stunden, keine Streaks. Drops, Anmerkungen und Logs sehen Gäste nie. Angemeldet (hier über die Einstellungsseite) ist alles vollständig. Bei Auswahl bekommt jeder Besucher bei jedem Seitenaufruf eine neue Auswahl.');
+    }
+
     function tabContent(name, settings, spec) {
         if (name === 'overview') { return overviewSection(settings); }
         if (name === 'streamers') { return [streamerSection(settings, spec)]; }
         if (name === 'watching') {
             var priority = priorityEditor(spec.update_eranio, settings.extras.eranio.priority);
-            var eranioSection = groupSection('Auswahl und Streaks', 'restart', 'update_eranio', spec.update_eranio, settings.extras.eranio, ['priority'], [el('div', { class: 'settings-subtitle', text: LABELS.priority }), priority], 'Welche Kanäle der Miner bevorzugt und wie Streaks geprüft werden.');
+            var eranioSection = groupSection('Auswahl und Streaks', 'restart', 'update_eranio', spec.update_eranio, settings.extras.eranio, ['priority', 'hide_channels_for_guests'].concat(GUEST_KEYS), [el('div', { class: 'settings-subtitle', text: LABELS.priority }), priority], 'Welche Kanäle der Miner bevorzugt und wie Streaks geprüft werden.');
             eranioSection.querySelector('.settings-actions button').onclick = function () {
                 var values = collect(eranioSection.querySelector('.settings-grid'), spec.update_eranio);
                 values.priority = priority.getOrder();
@@ -826,6 +843,7 @@
             return [
                 groupSection('Miner', 'restart', 'update_miner', spec.update_miner, settings.extras.miner, null, null, null),
                 eranioSection,
+                guestSection(spec, settings),
                 groupSection('Standard für alle Streamer', 'restart', 'update_defaults', spec.update_defaults, settings.extras.defaults, ['make_predictions'], null, 'Gilt für jeden Streamer ohne eigene Angabe. Wetten stellst du im Reiter Wetten ein.')
             ];
         }
@@ -877,6 +895,7 @@
         errorBox.textContent = '';
         api('POST', '/settings/api/login', { password: field.value }).then(function () {
             field.value = '';
+            if (/[?&]zurueck=1/.test(location.search)) { location.href = '/'; return; }
             showSettings();
         }).catch(function (error) { errorBox.textContent = error.message; });
     });
