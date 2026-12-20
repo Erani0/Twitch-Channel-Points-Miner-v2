@@ -184,7 +184,7 @@ class MinuteWatchedSelector:
           (``log_category_drop_pick``), which need the arbitration's
           intermediate results.
         """
-        # Eranio docking points.
+        # Extension hook points.
         from TwitchChannelPointsMiner.eranio import drops as eranio_drops
         from TwitchChannelPointsMiner.eranio import points as eranio_points
         from TwitchChannelPointsMiner.eranio import streak as eranio_streak

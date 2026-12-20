@@ -1,8 +1,7 @@
 """Flask blueprint for the optional History dashboard tab.
 
 All endpoints are JSON behind the analytics server's existing
-authentication.  They only read, except ``DELETE /history/streamer/<name>``
-and ``POST /history/import``.  They
+authentication.  They only read: nothing here deletes or imports.  They
 return ``503`` until History has initialized its database, which also keeps
 the endpoints safe in tests or when History failed to start.
 """
@@ -16,11 +15,9 @@ from TwitchChannelPointsMiner.history import (
     HistoryRefusedError,
     HistoryUnavailableError,
     can_import,
-    delete_streamer_history,
     get_store,
     import_status,
     is_recording,
-    request_import,
     unavailable_reason,
 )
 
@@ -129,15 +126,6 @@ def streamer_detail(streamer):
     if not name or len(name) > 100:
         raise HistoryApiError("Invalid streamer name")
     return jsonify(_store().streamer_detail(name, days=days))
-
-
-@bp.route("/streamer/<string:streamer>", methods=["DELETE"])
-def delete_streamer(streamer):
-    name = str(streamer or "").strip().lower()
-    if not name or len(name) > 100:
-        raise HistoryApiError("Invalid streamer name")
-    deleted = delete_streamer_history(name, store=_store())
-    return jsonify({"streamer": name, "deleted": deleted})
 
 
 @bp.route("/daily", methods=["GET"])
@@ -250,12 +238,6 @@ def analytics_import():
     if status is None:
         raise HistoryApiError("History cannot import analytics data.", status=503)
     return jsonify(status)
-
-
-@bp.route("/import", methods=["POST"])
-def start_analytics_import():
-    _import_available()
-    return jsonify(request_import())
 
 
 def register_history(app):

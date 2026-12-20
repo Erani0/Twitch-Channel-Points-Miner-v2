@@ -9,7 +9,9 @@
     --accent-cyan-glow: rgba(0, 240, 255, 0.15);
     --accent-orange: #ff9d45;
     --text-primary: #f1f3f9;
-    --text-muted: #7e839e;
+    --text-muted: #a3a9c4;
+    --danger: #ff8097;
+    --bar-track: #6a7090;
     --border-color: #222538;
     --border-active: #00ffaa;
     --font-header: 'Rajdhani', 'Inter', sans-serif;

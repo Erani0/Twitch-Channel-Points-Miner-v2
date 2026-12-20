@@ -1,4 +1,4 @@
-"""The one layer all statistics readers and writers go through (#MINER-SQLITE1).
+"""The one layer all statistics readers and writers go through.
 
 ``storage`` (``ERANIO_CONFIG``, environment ``ERANIO_STORAGE``):
 

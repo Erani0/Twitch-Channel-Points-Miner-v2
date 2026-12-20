@@ -471,17 +471,26 @@ def fetch_latest_version():
 
 
 def update_info(now=None):
+    """The newest published version.  The lock is held only to decide and to
+    store: the request itself runs outside, so other visitors get the last
+    known answer instead of waiting for GitHub."""
+
     now = time.time() if now is None else now
     with UPDATE.lock:
         ttl = UPDATE_FAILURE_TTL_SECONDS if UPDATE.failed else UPDATE_TTL_SECONDS
-        if UPDATE.checked_at is None or now - UPDATE.checked_at >= ttl:
+        due = UPDATE.checked_at is None or now - UPDATE.checked_at >= ttl
+        if due:
+            # Marked now, so a second visitor does not ask again meanwhile.
             UPDATE.checked_at = now
-            try:
-                UPDATE.latest = fetch_latest_version()
-                UPDATE.failed = UPDATE.latest is None
-            except Exception:
-                UPDATE.latest = None
-                UPDATE.failed = True
+    if due:
+        try:
+            fetched = fetch_latest_version()
+        except Exception:
+            fetched = None
+        with UPDATE.lock:
+            UPDATE.latest = fetched
+            UPDATE.failed = fetched is None
+    with UPDATE.lock:
         latest = UPDATE.latest
     available = latest is not None and is_newer_version(latest, __version__)
     return {"available": available, "latest": latest if available else None}
@@ -718,33 +727,63 @@ def restrict_rows_for_guest(rows):
     return out
 
 
+# Everything a visitor without a session may reach.  Anything not listed here
+# (also every route added later) is refused for a guest.
+GUEST_GET_PATHS = frozenset(
+    {
+        "/",
+        "/session",
+        "/import_status",
+        "/streamers",
+        "/drops",
+        "/settings",
+        "/settings/api/session",
+    }
+)
+# The only writing routes: the two sign-ins (their own password checks).
+GUEST_POST_PATHS = frozenset({"/login", "/settings/api/login", "/settings/api/logout"})
+GUEST_STATIC_PREFIXES = ("/static/", "/assets/")
+GUEST_HEALTH_PATH = "/health"
+GUEST_JSON_PREFIX = "/json/"
+
+
 def guest_policy(path, method):
     """What a visitor without a session may get.  Returns a 403 response, or
     None when the request may pass (the views filter their data themselves).
 
+    Allow list: with a password set, a visitor without a valid session gets
+    only the routes named below.  Everything else is refused, also routes
+    that are added later.  Writing methods are refused except the sign-ins.
+
     | route | guest |
-    | /, static, /session, /login, /update_info, /import_status | allowed (the page hides the sections) |
+    | GET /, static files, /session, /import_status, /settings (login page), /settings/api/session | allowed (the page hides the sections) |
+    | POST /login, POST /settings/api/login | allowed (password check) |
+    | /logout | allowed for a guest, too (clears the cookie only) |
     | /drops | 403 with hide_drops_for_guests |
-    | /watching, /now_watching, /daily_summary | always 403 |
     | /streamers (list) | per guest_channel_list (off: empty, selection, full), no former channels |
     | /json/<name> | 403 with list off or a channel outside the guest's selection; range, points, streaks per guest view |
-    | /json_all | always 403 |
-    | DELETE /streamers/<name> | 404 for everybody (archiving is done by the miner itself) |
-    | /log | always 403 |
-    | /config*, /settings* | their own login |
+    | everything else (history, /json_all, /log, /watching, /now_watching, /daily_summary, /update_info, /drops_by_category, /miner-instance, /dashboard_prefs, /config*, the rest of /settings) | 403 |
     """
 
     if not guest.is_guest():
         return None
     path = path.rstrip("/") or "/"
+    method = (method or "GET").upper()
     refused = json_response({"error": "Please sign in."}, 403)
-    if method == "DELETE" and path.startswith("/streamers/"):
+    if method not in ("GET", "HEAD"):
+        if method == "POST" and (path in GUEST_POST_PATHS or path == "/logout"):
+            return None
         return refused
-    if path == "/drops" and hide_drops_for_guests():
-        return refused
-    if path in ("/watching", "/now_watching", "/json_all", "/daily_summary"):
-        return refused
-    if path.startswith("/json/"):
+    if path in GUEST_GET_PATHS:
+        if path == "/drops" and hide_drops_for_guests():
+            return refused
+        return None
+    if path.startswith(GUEST_STATIC_PREFIXES):
+        return None
+    if path == GUEST_HEALTH_PATH or path.startswith(GUEST_HEALTH_PATH + "/"):
+        # The health endpoint checks its own token and answers 404 otherwise.
+        return None
+    if path.startswith(GUEST_JSON_PREFIX):
         mode = guest_view()["list"]
         if mode == "off":
             return refused
@@ -755,10 +794,11 @@ def guest_policy(path, method):
             if (
                 entry is None
                 or entry[0] < time.time()
-                or _login_of(path[len("/json/") :]) not in entry[1]
+                or _login_of(path[len(GUEST_JSON_PREFIX) :]) not in entry[1]
             ):
                 return refused
-    return None
+        return None
+    return refused
 
 
 def window_ms(start_date, end_date):

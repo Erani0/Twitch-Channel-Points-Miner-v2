@@ -110,6 +110,12 @@ def run(
             flush=True,
         )
         return 1
+    try:
+        from TwitchChannelPointsMiner.eranio import transport_default
+
+        transport_default.migrate(config_dir / "config.py")
+    except Exception as error:
+        logger.debug("transport default: %s", error)
     arguments = ["--config-dir", str(config_dir)]
     if legacy_run_py is not None:
         arguments += ["--legacy-runner", str(legacy_run_py)]

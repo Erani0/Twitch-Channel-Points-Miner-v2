@@ -1,4 +1,4 @@
-"""Health check for an external monitoring (#MINER-SQLITE1).
+"""Health check for an external monitoring.
 
 A separate module, off by default.  To remove it: delete this file, the line
 ``health.install(...)`` in ``compat.analytics``, ``health.start(self)`` in

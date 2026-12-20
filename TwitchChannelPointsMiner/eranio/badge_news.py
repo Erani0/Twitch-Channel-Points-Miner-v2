@@ -1,4 +1,4 @@
-"""Message "new badge available" (#MINER-BADGE2).
+"""Message "new badge available".
 
 Looks, once a minute from the watchdog thread, at the campaign views the drop
 module already holds (``drops.STATE.views``: drop campaigns and quests) and
@@ -288,14 +288,28 @@ def check(views=None):
     if not views:
         return []
     items = candidates(views)
+    reporting = notify.configured() and notify.switch_on(KIND)
     with STATE.lock:
         if STATE.known is None:
             STATE.known = {item["key"] for item in items}
             fresh = []
         else:
             fresh = [item for item in items if item["key"] not in STATE.known]
-            STATE.known |= {item["key"] for item in items}
+            if not reporting:
+                # Nothing can be sent (off or no Gotify): the stock is
+                # remembered anyway, otherwise switching it on later would
+                # report every old badge at once.
+                STATE.known |= {item["key"] for item in items}
+    handled = []
+    if reporting:
+        for item in fresh[:MAX_PER_PASS]:
+            sent = notify_item(item)
+            if sent or notify.was_sent(f"badge_new|{item['key']}"):
+                handled.append(item)
+        with STATE.lock:
+            # Only what was really reported (or was reported before) counts
+            # as known; the rest is tried again in the next pass.
+            STATE.known |= {item["key"] for item in handled}
+        fresh = handled
     _save()
-    for item in fresh[:MAX_PER_PASS]:
-        notify_item(item)
     return fresh

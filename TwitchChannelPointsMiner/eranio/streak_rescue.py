@@ -1,4 +1,4 @@
-"""Rescue of broken watch streaks (#MINER-STREAKRESCUE1).
+"""Rescue of broken watch streaks.
 
 Twitch keeps a broken watch streak open for 24 hours. In that time it counts
 a clip (a few seconds of playback) or a VOD (five minutes of playback) of the
@@ -130,8 +130,9 @@ class RescueState:
         self.lock = threading.RLock()
         self.round_lock = threading.Lock()
         self.next_stream = {}
-        self.tried = set()
-        self.reported = set()
+        self.tried = {}
+        self.reported = {}
+        self.errors = {}
         self.path = None
         self.thread = None
         self.stop = threading.Event()
@@ -158,8 +159,9 @@ def enabled():
 
 def configure(path=None):
     STATE.next_stream = {}
-    STATE.tried = set()
-    STATE.reported = set()
+    STATE.tried = {}
+    STATE.reported = {}
+    STATE.errors = {}
     STATE.path = path
     _load()
 
@@ -183,8 +185,35 @@ def _load():
                     "expires_at": entry.get("expires_at"),
                 }
     tried = data.get("tried")
-    if isinstance(tried, list):
-        STATE.tried = {str(item) for item in tried}
+    now = time.time()
+    if isinstance(tried, dict):
+        STATE.tried = {
+            str(key): float(value) if isinstance(value, (int, float)) else now
+            for key, value in tried.items()
+        }
+    elif isinstance(tried, list):
+        # Older state file: a plain list without times.
+        STATE.tried = {str(item): now for item in tried}
+
+
+TRIED_LIMIT = 300
+REPORTED_LIMIT = 500
+MAX_ATTEMPT_ERRORS = 2
+
+
+def _newest(entries, limit):
+    """The ``limit`` entries (key -> time) with the latest times."""
+    ordered = sorted(entries.items(), key=lambda item: item[1])
+    return dict(ordered[-limit:])
+
+
+def _remember(entries, key, limit):
+    """Stores a key with the current time and drops the oldest ones."""
+    entries[key] = time.time()
+    if len(entries) > limit * 2:
+        kept = _newest(entries, limit)
+        entries.clear()
+        entries.update(kept)
 
 
 def _save():
@@ -195,7 +224,7 @@ def _save():
         tmp = f"{STATE.path}.tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(
-                {"next": STATE.next_stream, "tried": sorted(STATE.tried)[-300:]},
+                {"next": STATE.next_stream, "tried": _newest(STATE.tried, TRIED_LIMIT)},
                 handle,
             )
         os.replace(tmp, STATE.path)
@@ -763,7 +792,7 @@ def _run_round(twitch, now):
         if job.expires_at is not None and job.expires_at <= time.time():
             continue
         if job.key not in STATE.reported:
-            STATE.reported.add(job.key)
+            _remember(STATE.reported, job.key, REPORTED_LIMIT)
             logger.warning(
                 "Watch-Streak bei %s abgebrochen (Wert %s), prüfe Rettung bis %s",
                 job.login,
@@ -778,7 +807,23 @@ def _run_round(twitch, now):
                 f"Rettung möglich bis {_berlin(job.expires_at)} "
                 "(Europe/Berlin). Der Miner prüft die Rettung.",
             )
-        outcome = rescue_job(client, job, contents.get(job.login, Content()), deadline)
+        try:
+            outcome = rescue_job(client, job, contents.get(job.login, Content()), deadline)
+        except Exception as error:
+            count = STATE.errors.get(job.key, 0) + 1
+            STATE.errors[job.key] = count
+            logger.warning(
+                "Streak-Rettung bei %s: Fehler beim Versuch %s von %s: %s",
+                job.login,
+                count,
+                MAX_ATTEMPT_ERRORS,
+                error,
+            )
+            logger.debug("Streak-Rettung: Fehler im Einzelnen", exc_info=True)
+            if count < MAX_ATTEMPT_ERRORS:
+                continue
+            STATE.errors.pop(job.key, None)
+            outcome = "failed"
         if outcome == "later":
             continue
         if outcome == "nothing":
@@ -797,7 +842,7 @@ def _run_round(twitch, now):
                 )
             continue
         with STATE.lock:
-            STATE.tried.add(job.key)
+            _remember(STATE.tried, job.key, TRIED_LIMIT)
             _save()
         if outcome == "failed":
             _tell(

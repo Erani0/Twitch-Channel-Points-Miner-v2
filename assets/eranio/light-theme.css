@@ -3,15 +3,17 @@
     --bg-primary: #f2f4f8;
     --bg-secondary: #ffffff;
     --bg-card: #eef1f6;
-    --accent: #00875a; /* Mint */
-    --accent-glow: rgba(0, 135, 90, 0.15);
-    --accent-cyan: #0077a8; /* Cyan */
+    --accent: #006a45; /* Mint */
+    --accent-glow: rgba(0, 106, 69, 0.15);
+    --accent-cyan: #00668f; /* Cyan */
     --accent-cyan-glow: rgba(0, 240, 255, 0.15);
-    --accent-orange: #c2610c;
+    --accent-orange: #9a4a00;
     --text-primary: #1d2233;
-    --text-muted: #5b6178;
+    --text-muted: #4b5168;
+    --danger: #b3261e;
+    --bar-track: #7f869e;
     --border-color: #d3d8e4;
-    --border-active: #00875a;
+    --border-active: #006a45;
     --font-header: 'Rajdhani', 'Inter', sans-serif;
     --font-body: 'Inter', sans-serif;
 }
@@ -41,8 +43,8 @@ a:hover {
 }
 
 .box:hover {
-    border-color: rgba(0, 135, 90, 0.4);
-    box-shadow: 0 2px 14px rgba(0, 135, 90, 0.1);
+    border-color: rgba(0, 106, 69, 0.4);
+    box-shadow: 0 2px 14px rgba(0, 106, 69, 0.1);
 }
 
 /* Tabs list custom HUD style */
@@ -68,7 +70,7 @@ a:hover {
 
 .tabs li.is-active a {
     color: var(--accent);
-    background-color: rgba(0, 135, 90, 0.07);
+    background-color: rgba(0, 106, 69, 0.07);
     border-left: 2px solid var(--accent);
     border-bottom-style: none;
 }
@@ -154,13 +156,4 @@ a:hover {
 
 .apexcharts-tooltip {
     box-shadow: 0 4px 16px rgba(30, 40, 70, 0.2) !important;
-}
-
-.chart-heading-title {
-    color: var(--text-primary);
-}
-
-.auth-error,
-.settings-error {
-    color: #c62828;
 }

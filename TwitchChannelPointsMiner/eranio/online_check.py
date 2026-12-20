@@ -1,4 +1,4 @@
-"""Bounded online checks triggered by websocket viewcount messages (#MINER-LEAK1).
+"""Bounded online checks triggered by websocket viewcount messages.
 
 The base started a new thread for every viewcount message. With hundreds of
 streamers (one message about every 30 s each) and a slow Twitch request or a
@@ -106,7 +106,7 @@ def submit(twitch, streamer):
 
 def refresh_in_background(streamer):
     """Whether the minute watcher refreshes this stale streamer on the pool
-    instead of itself (#MINER-WATCHSTALL1): a channel that only drop discovery
+    instead of itself: a channel that only drop discovery
     found and nobody watches right now. Such channels get no viewcount
     messages (pubsub_scope), so each is stale every 2 minutes; refreshing
     hundreds of them one by one in the watcher loop (about 1 s each) kept it

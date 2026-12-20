@@ -1,4 +1,4 @@
-"""Schema adaptation of the shared database (#MINER-SQLITE1).
+"""Schema adaptation of the shared database.
 
 The tables of the History tab come from the base code.  When the base changes
 them (new table, new column, other type, higher ``user_version``) its own

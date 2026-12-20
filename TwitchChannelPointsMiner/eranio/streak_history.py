@@ -38,7 +38,7 @@ def current_days(login):
 
 def wants_history(streamer):
     """Streak history only for channels the account follows or has in the
-    config (#MINER-SQLITE1); drop-only channels get none."""
+    config; drop-only channels get none."""
 
     return follows.wants(streamer)
 

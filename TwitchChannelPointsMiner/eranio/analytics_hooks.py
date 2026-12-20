@@ -1,5 +1,4 @@
-"""Docking of the statistics database without touching base files
-(#MINER-SQLITE1).
+"""Docking of the statistics database without touching base files.
 
 - ``Streamer._Streamer__save_json`` (the one writer of the channel files) is
   wrapped: with the database active the entry goes there, otherwise the

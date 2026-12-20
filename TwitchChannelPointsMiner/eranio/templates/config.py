@@ -151,7 +151,7 @@ MINE_CONFIG = {
     'categories_enabled': True,
     'watch_streak_max_minutes': 20,
     'wildcard_quests': False,
-    'watch_event_transport': 'spade',
+    'watch_event_transport': 'gql',
 }
 
 ANALYTICS_CONFIG = {

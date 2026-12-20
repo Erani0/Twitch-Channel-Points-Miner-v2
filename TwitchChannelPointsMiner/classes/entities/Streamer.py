@@ -193,7 +193,7 @@ def run_under_state_lock(username, action, name):
         Thread(target=deferred, name=f"{name}-{username}", daemon=True).start()
     except RuntimeError:
         # No thread could be had (process limit): log instead of raising
-        # into the websocket handler on every message (#MINER-LEAK1).
+        # into the websocket handler on every message.
         logger.error(f"Could not start a thread for {name} of {username}")
 
 

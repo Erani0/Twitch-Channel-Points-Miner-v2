@@ -162,6 +162,8 @@ ERANIO_KEYS = (
     "streak_rescue",
     "trusted_proxies",
     "design",
+    "analytics_backup",
+    "disk_warn_gb",
 ) + notify.CONFIG_KEYS
 BLOCK_NAME = "ERANIO_CONFIG"
 NL = chr(10)

@@ -199,6 +199,7 @@ class Track:
     stale_claim: bool = False
     base_gave_up: bool = False
     flag_unverified: bool = False
+    check_running: bool = False
 
     def watched_minutes(self):
         return self.carried_minutes + self.last_stream_minutes
@@ -230,6 +231,7 @@ class StreakState:
         self.last_served = set()
         self.startup_claims = set()
         self.last_apply_at = None
+        self.background = False
         self.lock = threading.RLock()
 
 
@@ -531,29 +533,84 @@ def check_due(track, now):
     return track.watched_minutes() >= FIRST_CHECK_WATCHED_MINUTES
 
 
+CHECK_WORKERS = 2
+_SLOTS = threading.BoundedSemaphore(CHECK_WORKERS)
+
+
 def run_check(streamer, track, now):
+    """Asks Twitch about the streak of a channel.  With ``STATE.background``
+    (the miner) the requests run on a small pool of their own and only the
+    result is taken over under the lock, so neither the minute watcher nor
+    ``STATE.lock`` wait for the network; without it (tests, tools) the check
+    runs right here."""
+
     client = STATE.client
     channel_id = getattr(streamer, "channel_id", None)
     if client is None or channel_id in (None, ""):
         return
+    if track.check_running:
+        return
+    if STATE.background and not _SLOTS.acquire(blocking=False):
+        # Both check slots are busy: the next round asks again.
+        return
     track.last_check_at = now
     track.checks += 1
     broadcast_id = track.current_broadcast_id
-    if broadcast_id and track.created_checked_for != broadcast_id:
+    ask_created = bool(broadcast_id and track.created_checked_for != broadcast_id)
+    if ask_created:
         track.created_checked_for = broadcast_id
+    if not STATE.background:
+        _check_job(streamer, track, now, client, channel_id, ask_created)
+        return
+    track.check_running = True
+
+    def work():
         try:
-            created = client.stream_created_at(channel_id)
-        except Exception as error:
-            logger.debug("Streamstart von %s nicht abrufbar: %s", track.login, error)
-            created = None
-        if created is not None and created < track.logical_start:
-            track.logical_start = created
+            _check_job(streamer, track, now, client, channel_id, ask_created)
+        finally:
+            _SLOTS.release()
+
     try:
-        milestone = client.reward_list(channel_id)
-    except Exception as error:
-        warn_throttled(
-            track, now, "Streak-Abfrage bei %s fehlgeschlagen: %s", track.login, error
-        )
+        threading.Thread(target=work, name="Streak check", daemon=True).start()
+    except Exception:
+        track.check_running = False
+        _SLOTS.release()
+        logger.debug("Streak-Abfrage nicht gestartet", exc_info=True)
+
+
+def _check_job(streamer, track, now, client, channel_id, ask_created):
+    """The requests (no lock) and then the evaluation (under the lock)."""
+
+    created = None
+    milestone = None
+    failure = None
+    try:
+        if ask_created:
+            try:
+                created = client.stream_created_at(channel_id)
+            except Exception as error:
+                logger.debug("Streamstart von %s nicht abrufbar: %s", track.login, error)
+        try:
+            milestone = client.reward_list(channel_id)
+        except Exception as error:
+            failure = error
+    finally:
+        with STATE.lock:
+            track.check_running = False
+            try:
+                _take_over(streamer, track, now, created, milestone, failure)
+            except Exception:
+                logger.debug("Streak-Abfrage: Auswertung fehlgeschlagen", exc_info=True)
+
+
+def _take_over(streamer, track, now, created, milestone, failure):
+    if created is not None and created < track.logical_start:
+        track.logical_start = created
+    if milestone is None:
+        if failure is not None:
+            warn_throttled(
+                track, now, "Streak-Abfrage bei %s fehlgeschlagen: %s", track.login, failure
+            )
         return
     track.value = milestone.value
     track.expires_at = milestone.expires_at

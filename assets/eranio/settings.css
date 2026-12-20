@@ -17,9 +17,9 @@
 .settings-title { font-family: var(--font-header, 'Rajdhani', sans-serif); font-size: 1.4rem; font-weight: 700; margin-bottom: 0.5rem; }
 .settings-section-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; font-family: var(--font-header, 'Rajdhani', sans-serif); font-size: 1.15rem; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; color: var(--text-primary, #f1f3f9); margin-bottom: 0.75rem; }
 .settings-subtitle { font-family: var(--font-header, 'Rajdhani', sans-serif); font-weight: 700; font-size: 0.95rem; letter-spacing: 0.4px; text-transform: uppercase; color: var(--text-muted, #7e839e); margin: 0.75rem 0 0.4rem; }
-.settings-note { color: var(--text-muted, #6b7280); margin-bottom: 0.75rem; font-size: 0.9rem; }
+.settings-note { color: var(--text-muted); margin-bottom: 0.75rem; font-size: 0.9rem; }
 .settings-warning { color: var(--accent-orange, #b45309); margin-bottom: 0.75rem; font-size: 0.9rem; }
-.settings-error { color: #ff5c7a; min-height: 1.2rem; margin-top: 0.5rem; }
+.settings-error { color: var(--danger); min-height: 1.2rem; margin-top: 0.5rem; }
 .settings-hint { display: block; color: var(--text-muted, #7e839e); font-size: 0.78rem; font-weight: 400; line-height: 1.3; }
 
 .settings-inline { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.75rem; }
@@ -44,7 +44,7 @@
 .settings-field.is-check input[type="checkbox"]:checked::after { transform: translateX(16px); background: var(--accent, #00ffaa); }
 .settings-field.is-check input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent, #00ffaa); outline-offset: 2px; }
 
-.settings-badge { display: inline-block; padding: 0.05rem 0.5rem; border: 1px solid var(--border-color, #c4c4c4); border-radius: 3px; color: var(--text-muted, #6b7280); font-family: var(--font-header, 'Rajdhani', sans-serif); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.5px; text-transform: uppercase; white-space: nowrap; }
+.settings-badge { display: inline-block; padding: 0.05rem 0.5rem; border: 1px solid var(--border-color, #c4c4c4); border-radius: 3px; color: var(--text-muted); font-family: var(--font-header, 'Rajdhani', sans-serif); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.5px; text-transform: uppercase; white-space: nowrap; }
 .settings-badge.is-live { border-color: var(--accent, #00ffaa); color: var(--accent, #00a86b); }
 .settings-badge.is-restart { border-color: var(--accent-orange, #ff9d45); color: var(--accent-orange, #b45309); }
 .settings-badge.is-source { border-color: var(--accent-cyan, #00f0ff); color: var(--accent-cyan, #0369a1); text-transform: none; }
@@ -63,7 +63,7 @@
 .settings-bet-status.is-on { border-color: var(--accent-orange, #b45309); color: var(--accent-orange, #b45309); background: rgba(255, 157, 69, 0.1); }
 .settings-bet-master { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .box.is-dimmed .settings-grid,
-.box.is-dimmed .settings-actions { opacity: 0.4 !important; filter: grayscale(1); }
+.box.is-dimmed .settings-actions { opacity: 0.5 !important; filter: grayscale(1); }
 
 .settings-search.input { max-width: 360px; margin-bottom: 0.75rem; }
 .settings-streamer-list { border-top: 1px solid var(--border-color, rgba(128, 128, 128, 0.25)); }
@@ -94,7 +94,7 @@
 
 .settings-toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); max-width: 90vw; padding: 0.6rem 1rem; border: 1px solid var(--accent, #00ffaa); border-radius: 6px; background: var(--bg-card, #111827); color: var(--text-primary, #f9fafb); opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 50; }
 .settings-toast.is-visible { opacity: 1; }
-.settings-toast.is-error { border-color: #ff5c7a; color: #ff5c7a; }
+.settings-toast.is-error { border-color: var(--danger); color: var(--danger); }
 
 @media (max-width: 860px) {
     .settings-page { padding: 0.75rem; }
@@ -108,7 +108,7 @@
     .settings-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .settings-priority-name { color: var(--text-primary, #363636); }
-.settings-page .button[disabled] { background: transparent; border-color: var(--border-color, #dbdbdb); opacity: 0.3; }
+.settings-page .button[disabled] { background: transparent; border-color: var(--border-color, #dbdbdb); opacity: 0.5; }
 .settings-priority .button.is-small { min-width: 2rem; }
 
 .drop-order-games, .drop-order-campaigns { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; }

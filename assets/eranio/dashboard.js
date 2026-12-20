@@ -1,4 +1,12 @@
 // https://apexcharts.com/javascript-chart-demos/line-charts/zoomable-timeseries/
+// Farben kommen aus den Variablen des gewählten Designs (dark-theme.css / light-theme.css),
+// damit Diagramme dieselben, auf Kontrast geprüften Werte wie die Seite verwenden.
+function cssVar(name, fallback) {
+    var value = '';
+    try { value = getComputedStyle(document.documentElement).getPropertyValue(name); } catch (error) { }
+    value = (value || '').trim();
+    return value || fallback;
+}
 var options = {
     series: [],
     theme: { mode: designDark ? 'dark' : 'light' },
@@ -24,7 +32,7 @@ var options = {
                 reset: true
             }
         },
-        foreColor: designDark ? '#7e839e' : '#5b6178'
+        foreColor: cssVar('--text-muted', designDark ? '#a3a9c4' : '#4b5168')
     },
     grid: {
         borderColor: designDark ? '#1a1c2b' : '#d3d8e4',
@@ -58,7 +66,7 @@ var options = {
         text: undefined
     },
     // Overridden per-view in getStreamerData() to match whichever single series is shown.
-    colors: [designDark ? "#00ffaa" : "#00875a"],
+    colors: [designDark ? "#00ffaa" : "#006a45"],
     fill: {
         type: 'gradient',
         gradient: {
@@ -76,7 +84,7 @@ var options = {
         title: {
             text: 'Kanalpunkte',
             style: {
-                color: '#7e839e'
+                color: cssVar('--text-muted', '#a3a9c4')
             }
         },
     }],
@@ -116,10 +124,10 @@ var options = {
             var extraRow = '';
             if (!isStreak) {
                 var reason = ((w.globals.seriesZ || [])[seriesIndex] || [])[dataPointIndex];
-                extraRow = `<br><span class="apexcharts-tooltip-text-label"><b>Grund</b>: <span style="color: ${designDark ? '#00f0ff' : '#0077a8'};">${reason ? reason : 'Unbekannt'}</span></span>`;
+                extraRow = `<br><span class="apexcharts-tooltip-text-label"><b>Grund</b>: <span style="color: ${cssVar('--accent-cyan', designDark ? '#00f0ff' : '#00668f')};">${reason ? reason : 'Unbekannt'}</span></span>`;
             }
             return (`<div class="apexcharts-active" style="padding: 10px; border-radius: 4px; border: 1px solid ${designDark ? '#222538' : '#d3d8e4'};">
-                <div class="apexcharts-tooltip-title" style="font-weight: bold; color: ${designDark ? '#00ffaa' : '#00875a'}; font-family: Rajdhani, sans-serif; margin-bottom: 5px;">${seriesName}</div>
+                <div class="apexcharts-tooltip-title" style="font-weight: bold; color: ${cssVar('--accent', designDark ? '#00ffaa' : '#006a45')}; font-family: Rajdhani, sans-serif; margin-bottom: 5px;">${seriesName}</div>
                 <div class="apexcharts-tooltip-series-group apexcharts-active" style="order: 1; display: flex; padding-bottom: 0px !important;">
                     <div class="apexcharts-tooltip-text">
                         <div class="apexcharts-tooltip-y-group" style="font-family: Inter, sans-serif;">
@@ -133,7 +141,7 @@ var options = {
     noData: {
         text: (typeof guestHideChannels !== 'undefined' && guestHideChannels) ? 'Bitte anmelden' : 'Wird geladen ...',
         style: {
-            color: '#7e839e',
+            color: cssVar('--text-muted', '#a3a9c4'),
             fontSize: '14px',
             fontFamily: 'Inter, sans-serif'
         }
@@ -216,12 +224,29 @@ function setAnchor(name) {
     } catch (error) { }
 }
 
+// Bereich bestimmen: zuerst der Anker, ohne Anker der zuletzt gemerkte Bereich.
+// has(name) sagt, ob es den Bereich fuer diesen Besucher gibt (Gast, Logs aus).
+function pickArea(anchor, stored, has) {
+    var area = '';
+    Object.keys(MOBILE_ANCHORS).forEach(function (key) {
+        if (anchor && MOBILE_ANCHORS[key] === anchor) area = key;
+    });
+    if (!area && !anchor && stored && MOBILE_ANCHORS[stored] !== undefined) area = stored;
+    if (!area || (area !== 'chart' && !has(area))) area = 'chart';
+    return area;
+}
+
+function rememberArea(name) {
+    try { localStorage.setItem('dashboardArea', name); } catch (error) { }
+}
+
 function isMobileLayout() {
     return !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
 }
 
 function switchMobileTab(tabName, btn, fromAnchor) {
     if (!fromAnchor) setAnchor(MOBILE_ANCHORS[tabName] || '');
+    rememberArea(tabName);
     $('.mobile-nav-btn').removeClass('is-active');
     $(btn).addClass('is-active');
 
@@ -331,7 +356,7 @@ function formatDate(date) {
     return [year, month, day].join('-');
 }
 
-function changeStreamer(streamer, index) {
+function changeStreamer(streamer, index, auto) {
     $("li").removeClass("is-active")
     $("li").eq(index - 1).addClass('is-active');
     currentStreamer = streamer;
@@ -345,7 +370,8 @@ function changeStreamer(streamer, index) {
     getStreamerData(streamer);
 
     // Dynamic Mobile UX: Automatically switch back to Chart tab when a streamer is selected
-    if ($(window).width() <= 768) {
+    // (nicht beim automatischen Wiederherstellen nach dem Neuladen, sonst geht der gemerkte Bereich verloren)
+    if (!auto && $(window).width() <= 768) {
         switchMobileTab('chart', document.getElementById('btn-tab-chart'));
     }
 }
@@ -401,13 +427,13 @@ function getStreamerData(streamer) {
                     ? [{
                         min: 0,
                         forceNiceScale: true,
-                        title: { text: 'Watch Streak (Tage)', style: { color: '#7e839e' } }
+                        title: { text: 'Watch Streak (Tage)', style: { color: cssVar('--text-muted', '#a3a9c4') } }
                     }]
                     : [{
-                        title: { text: (typeof guestView !== 'undefined' && !guestView.points) ? 'Verlauf (relativ)' : 'Kanalpunkte', style: { color: '#7e839e' } },
+                        title: { text: (typeof guestView !== 'undefined' && !guestView.points) ? 'Verlauf (relativ)' : 'Kanalpunkte', style: { color: cssVar('--text-muted', '#a3a9c4') } },
                         labels: { show: !(typeof guestView !== 'undefined' && !guestView.points) }
                     }],
-                colors: isStreakView ? ['#ff9d45'] : [designDark ? '#00ffaa' : '#00875a']
+                colors: isStreakView ? [cssVar('--accent-orange', '#ff9d45')] : [designDark ? '#00ffaa' : '#006a45']
             });
             clearAnnotations();
             annotations = response["annotations"] || [];
@@ -455,9 +481,9 @@ function renderStreamers() {
     var promised = new Promise((resolve, reject) => {
         streamersList.forEach((streamer, index, array) => {
             displayname = streamer.name.replace(".json", "");
-            if (sortField == 'points' && streamer['points'] !== undefined) displayname = "<font size='-2' style='color:#00f0ff; font-family:monospace;'>" + streamer['points'] + "</font>&nbsp;" + displayname;
-            else if (sortField == 'last_activity') displayname = "<font size='-2' style='color:#00f0ff;'>" + formatDate(streamer['last_activity']) + "</font>&nbsp;" + displayname;
-            else if (sortField == 'watch_streak_days' && streamer['watch_streak_days'] !== undefined) displayname = "<font size='-2' style='color:#ff9d45; font-family:monospace;'>" + (streamer['watch_streak_days'] ?? '-') + "</font>&nbsp;" + displayname;
+            if (sortField == 'points' && streamer['points'] !== undefined) displayname = "<font size='-2' style='color:var(--accent-cyan); font-family:monospace;'>" + streamer['points'] + "</font>&nbsp;" + displayname;
+            else if (sortField == 'last_activity') displayname = "<font size='-2' style='color:var(--accent-cyan);'>" + formatDate(streamer['last_activity']) + "</font>&nbsp;" + displayname;
+            else if (sortField == 'watch_streak_days' && streamer['watch_streak_days'] !== undefined) displayname = "<font size='-2' style='color:var(--accent-orange); font-family:monospace;'>" + (streamer['watch_streak_days'] ?? '-') + "</font>&nbsp;" + displayname;
             var isActive = currentStreamer === streamer.name;
             if (!isActive && localStorage.getItem("selectedStreamer") === streamer.name) {
                 isActive = true;
@@ -486,7 +512,7 @@ function renderStreamers() {
         }
         var activeIndex = streamersList.findIndex(streamer => streamer.name === currentStreamer);
         if (activeIndex >= 0) {
-            changeStreamer(currentStreamer, activeIndex + 1);
+            changeStreamer(currentStreamer, activeIndex + 1, true);
         }
     });
 }
@@ -1165,6 +1191,7 @@ function loadWatching() {
 }
 
 var overviewPeriod = 'day';
+try { if (localStorage.getItem('overviewPeriod') === 'week') overviewPeriod = 'week'; } catch (error) { }
 
 function overviewNumber(value) {
     return Number(value || 0).toLocaleString('de-DE');
@@ -1256,13 +1283,13 @@ function overviewCourse(course, labels, week) {
         if (overviewChart) { try { overviewChart.destroy(); } catch (error) { } }
         if (typeof ApexCharts === 'undefined') { return; }
         overviewChart = new ApexCharts(holder, {
-            chart: { height: 280, type: 'line', toolbar: { show: false }, background: 'transparent', foreColor: dark ? '#7e839e' : '#4a5068' },
+            chart: { height: 280, type: 'line', toolbar: { show: false }, background: 'transparent', foreColor: cssVar('--text-muted', dark ? '#a3a9c4' : '#4b5168') },
             theme: { mode: dark ? 'dark' : 'light' },
             series: [
                 { name: 'Heute', type: 'column', data: buckets.map(function (b) { return b.total; }) },
                 { name: 'Schnitt', type: 'line', data: buckets.map(function (b) { return b.average === null ? null : b.average; }) }
             ],
-            colors: [dark ? '#00ffaa' : '#00875a', dark ? '#ff9d45' : '#c86a10'],
+            colors: [dark ? '#00ffaa' : '#006a45', cssVar('--accent-orange', dark ? '#ff9d45' : '#9a4a00')],
             stroke: { width: [0, 3], curve: 'smooth' },
             xaxis: { categories: buckets.map(function (b) { return week ? b.label : b.label; }), title: { text: week ? '' : 'Uhr' } },
             yaxis: { labels: { formatter: function (value) { return overviewNumber(Math.round(value)); } } },
@@ -1324,6 +1351,7 @@ function loadOverview() {
 
 function setOverviewPeriod(period) {
     overviewPeriod = period;
+    try { localStorage.setItem('overviewPeriod', period); } catch (error) { }
     $('#overview-day').toggleClass('is-active', period === 'day');
     $('#overview-week').toggleClass('is-active', period === 'week');
     loadOverview();
@@ -1336,6 +1364,7 @@ function showView(name, fromAnchor) {
     $('.view-switch .button').removeClass('is-active');
     $('#switch-' + name).addClass('is-active');
     localStorage.setItem('dashboardTab', name);
+    rememberArea(name === 'charts' ? 'chart' : name);
     if (name === 'drops') loadDrops();
     if (name === 'overview') loadOverview();
 }
@@ -1353,26 +1382,23 @@ function checkUpdate() {
 // Uebersicht, Logs aus), faellt auf die Hauptansicht zurueck.
 function applyAnchor(initial) {
     var anchor = currentAnchor();
-    if (isMobileLayout()) {
-        var tab = 'chart';
-        Object.keys(MOBILE_ANCHORS).forEach(function (key) {
-            if (anchor && MOBILE_ANCHORS[key] === anchor) tab = key;
-        });
-        var button = document.getElementById('btn-tab-' + tab);
-        if (!button) { tab = 'chart'; button = document.getElementById('btn-tab-chart'); }
-        if (tab !== 'chart' || !initial) switchMobileTab(tab, button, true);
+    var stored = '';
+    try { stored = initial ? (localStorage.getItem('dashboardArea') || '') : ''; } catch (error) { }
+    var mobile = isMobileLayout();
+    var area = pickArea(anchor, stored, function (name) {
+        if (mobile) return !!document.getElementById('btn-tab-' + name);
+        if (name === 'streamers') return false;
+        if (name === 'logs') return !!$('#log-panel').length;
+        return !!$('#switch-' + name).length;
+    });
+    if (mobile) {
+        var button = document.getElementById('btn-tab-' + area) || document.getElementById('btn-tab-chart');
+        if (area !== 'chart' || !initial) switchMobileTab(area, button, true);
         return;
     }
-    var view = 'charts';
-    if (anchor === 'drops' && $('#switch-drops').length) view = 'drops';
-    else if (anchor === 'uebersicht' && $('#switch-overview').length) view = 'overview';
-    else if (initial && !anchor) {
-        var stored = localStorage.getItem('dashboardTab');
-        if (stored === 'drops' && $('#switch-drops').length) view = 'drops';
-        else if (stored === 'overview' && $('#switch-overview').length) view = 'overview';
-    }
+    var view = area === 'drops' || area === 'overview' ? area : 'charts';
     showView(view, true);
-    if (anchor === 'logs' && $('#log-panel').length) {
+    if (area === 'logs') {
         // Am PC stehen die Logs unter der Ansicht: einschalten und hinscrollen.
         if (!$('#log').prop('checked')) $('#log').prop('checked', true).trigger('change');
         document.getElementById('log-panel').scrollIntoView();

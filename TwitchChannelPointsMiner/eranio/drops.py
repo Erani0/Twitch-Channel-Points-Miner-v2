@@ -1643,6 +1643,14 @@ def reserve(
         STATE.drop_pick = None
         return watching
     best_rank, best = min(candidates)
+    try:
+        from TwitchChannelPointsMiner.eranio import drops_claimed
+
+        drops_claimed.note_pick(
+            STATE.views, STATE.rank_ids[best_rank] if 0 <= best_rank < len(STATE.rank_ids) else None
+        )
+    except Exception:
+        pass
     if 0 <= best_rank < len(STATE.rank_ids):
         STATE.drop_pick = (snapshot[best].username, STATE.rank_ids[best_rank])
     if best in watching:

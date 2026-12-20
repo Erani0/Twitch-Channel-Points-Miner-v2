@@ -1,4 +1,4 @@
-"""Aufräumen beim Start (#MINER-CLEAN1).
+"""Aufräumen beim Start.
 
 Läuft einmal beim Start, nach den Startprüfungen und vor dem Miner, für alle
 Installationen (auch ältere nach dem Update). Es tut zwei Dinge und bricht den

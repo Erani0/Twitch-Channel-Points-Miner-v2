@@ -21,6 +21,9 @@
         gotify_drop: 'Meldung: Drops gutgeschrieben (höchstens alle 30 Minuten)',
         gotify_daily: 'Meldung: Tagesübersicht',
         gotify_weekly: 'Meldung: Wochenübersicht (montags)',
+        gotify_streak_danger: 'Meldung: Watch-Streak in Gefahr (Serie ab 10, über 2 Stunden live)',
+        gotify_badge_gone: 'Meldung: Abzeichen nicht mehr schaffbar oder endet in 24 Stunden',
+        gotify_disk: 'Meldung: Speicherplatz knapp (einmal am Tag)',
         gotify_priority_login: 'Priorität: Anmeldung ungültig',
         gotify_priority_watchdog: 'Priorität: Wächter-Alarm',
         gotify_priority_watchdog_clear: 'Priorität: Wächter-Entwarnung',
@@ -33,6 +36,11 @@
         gotify_priority_drop: 'Priorität: Drops',
         gotify_priority_daily: 'Priorität: Tagesübersicht',
         gotify_priority_weekly: 'Priorität: Wochenübersicht',
+        gotify_priority_streak_danger: 'Priorität: Streak in Gefahr',
+        gotify_priority_badge_gone: 'Priorität: Abzeichen nicht schaffbar',
+        gotify_priority_disk: 'Priorität: Speicherplatz',
+        analytics_backup: 'Statistik-Datenbank wöchentlich sichern (sonntags nachts, letzte 4)',
+        disk_warn_gb: 'Speicherplatz-Warnung ab (GB für Logs und Datenbank zusammen)',
         watchdog: 'Punkte-Wächter einschalten',
         watchdog_restart: 'Bei Alarm den Miner selbst neu starten (höchstens alle 6 Stunden)',
         health_check: 'Gesundheitsprüfung für externe Überwachung',
@@ -48,7 +56,7 @@
         guest_range_unit: 'Einheit des Zeitraums',
         guest_show_points: 'Echte Punktzahlen für Gäste sichtbar',
         guest_show_streaks: 'Watch Streaks für Gäste sichtbar',
-        trusted_proxies: 'Weitere vertrauenswürdige Proxys (Adressen, Komma getrennt; private Netze sind schon dabei)',
+        trusted_proxies: 'Weitere vertrauenswürdige Proxys (Adressen, Komma getrennt; nur der eigene Rechner ist schon dabei, ein Proxy im privaten Netz oder in Docker muss hier stehen)',
         storage: 'Statistik speichern (sqlite, json, both)',
         streak_rescue: 'Abgebrochene Watch Streaks selbst retten (Clip oder VOD)',
         hide_unfollowed_after_days: 'Entfolgte Kanäle ausblenden nach (Tagen)',
@@ -71,7 +79,7 @@
         wildcard_category_streamer_limit: 'Streamer je Wildcard-Kategorie', wildcard_category_pin_active: 'Aktive Kategorie anheften'
     };
     var GUEST_KEYS = ['design', 'guest_channel_list', 'guest_channel_count', 'guest_channel_random', 'guest_range_value', 'guest_range_unit', 'guest_show_points', 'guest_show_streaks'];
-    var CHAT = { ALWAYS: 'Immer', NEVER: 'Nie', ONLINE: 'Wenn online', OFFLINE: 'Wenn offline' };
+    var CHAT = { gql: 'GQL (Standard)', spade: 'Spade (alter Modus)', ALWAYS: 'Immer', NEVER: 'Nie', ONLINE: 'Wenn online', OFFLINE: 'Wenn offline' };
     var SORTS = {
         ORDER: 'Reihenfolge', VIEWERS_DESC: 'Zuschauer absteigend', VIEWERS_ASC: 'Zuschauer aufsteigend',
         STARTED_AT_DESC: 'Neueste zuerst', STARTED_AT_ASC: 'Älteste zuerst', RANDOM: 'Zufall'
@@ -125,6 +133,9 @@
         gotify_priority_drop: PRIORITY_HINT,
         gotify_priority_daily: PRIORITY_HINT,
         gotify_priority_weekly: PRIORITY_HINT,
+        gotify_priority_streak_danger: PRIORITY_HINT,
+        gotify_priority_badge_gone: PRIORITY_HINT,
+        gotify_priority_disk: PRIORITY_HINT,
         streams_watched: 'Kanäle für Punkte und Streaks. Der Drop-Platz kommt immer noch dazu.',
         auto_discover_drops: 'Sucht selbst Kanäle mit laufenden Drop-Kampagnen.',
         watch_streak_max_parallel: 'Wie viele Streaks gleichzeitig geprüft werden.',
@@ -137,7 +148,7 @@
         stealth_mode: 'Setzt nie mehr als der größte andere Einsatz.',
         drop_pick_stickiness_minutes: 'So lange bleibt der Miner beim gewählten Drop-Kanal.',
         drop_progress_stall_minutes: 'Kommt so lange kein Fortschritt, wird gewechselt.',
-        watch_event_transport: 'Wie die Zuschauzeit an Twitch gemeldet wird. GQL sendet wie die Twitch-Webseite, Spade ist der bisherige Weg. Gilt nach dem nächsten Neustart. Erscheint die Warnung Watch-Zeit nicht gutgeschrieben, auf den anderen Weg wechseln.'
+        watch_event_transport: 'Wie die Zuschauzeit an Twitch gemeldet wird. GQL (Standard) sendet wie die Twitch-Webseite, Spade ist der alte Modus. Gilt nach dem nächsten Neustart. Erscheint die Warnung Watch-Zeit nicht gutgeschrieben, bewusst auf den alten Modus wechseln; diese Wahl bleibt dann bestehen.'
     };
     var TABS = [
         ['overview', 'Übersicht', 'fa-home'],
@@ -152,7 +163,7 @@
         ['logging', 'Protokolle', 'fa-file-alt'],
         ['system', 'System', 'fa-server']
     ];
-    var SYSTEM_KEYS = ['health_check', 'health_token', 'health_stale_hours', 'storage', 'trusted_proxies'];
+    var SYSTEM_KEYS = ['health_check', 'health_token', 'health_stale_hours', 'storage', 'trusted_proxies', 'analytics_backup', 'disk_warn_gb'];
     var WATCHDOG_KEYS = ['watchdog', 'watchdog_restart'];
     var activeTab = 'overview';
     var streamerFilter = '';

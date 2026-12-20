@@ -80,6 +80,8 @@ ERANIO_SPEC = {
     "streak_rescue": ("bool", True),
     "trusted_proxies": ("text", None),
     "design": ("choice", ("dark", "light"), "dark"),
+    "analytics_backup": ("bool", True),
+    "disk_warn_gb": ("int", 1, 1000, 5),
 }
 NOTIFY_SPEC = {
     "gotify_url": ("url", None),
@@ -133,7 +135,7 @@ MINE_SPEC = {
     "wildcard_category_limit": ("int", 1, 100, 10),
     "wildcard_category_streamer_limit": ("int", 1, 50, 1),
     "wildcard_category_pin_active": ("bool", True),
-    "watch_event_transport": ("choice", ("spade", "gql"), "spade"),
+    "watch_event_transport": ("choice", ("gql", "spade"), "gql"),
 }
 STREAMER_EXTRA_SPEC = {"watch_streak": ("bool", True)}
 

@@ -1,4 +1,4 @@
-"""Push messages to a Gotify server (#MINER-NOTIFY1).
+"""Push messages to a Gotify server.
 
 Only important things are sent, no success flood.  Settings (``ERANIO_CONFIG``,
 settings page "Meldungen"; the environment ``ERANIO_GOTIFY_URL`` and
@@ -36,6 +36,8 @@ DROP_INTERVAL_SECONDS = 30 * 60
 DEDUPE_SECONDS = 15 * 60
 TEST_PRIORITY = 8
 SENT_KEEP_SECONDS = 30 * 86400
+# Waiting times before the 2nd, 3rd and 4th try of a message Gotify did not take.
+RETRY_DELAYS = (60, 300, 900)
 
 # kind: (switch, priority key, default priority, default title)
 KINDS = {
@@ -51,6 +53,9 @@ KINDS = {
     "drop": ("gotify_drop", "gotify_priority_drop", 5, "Drops gutgeschrieben"),
     "daily": ("gotify_daily", "gotify_priority_daily", 5, "Tagesübersicht"),
     "weekly": ("gotify_weekly", "gotify_priority_weekly", 5, "Wochenübersicht"),
+    "streak_danger": ("gotify_streak_danger", "gotify_priority_streak_danger", 8, "Watch-Streak in Gefahr"),
+    "badge_gone": ("gotify_badge_gone", "gotify_priority_badge_gone", 8, "Abzeichen bald nicht mehr schaffbar"),
+    "disk": ("gotify_disk", "gotify_priority_disk", 8, "Speicherplatz knapp"),
 }
 SWITCHES = sorted({value[0] for value in KINDS.values()})
 PRIORITY_KEYS = [value[1] for value in KINDS.values()]
@@ -85,6 +90,7 @@ class NotifyState:
         self.failures = 0
         self.sent_keys = {}
         self.pruned_at = 0.0
+        self.probe = False
 
 
 STATE = NotifyState()
@@ -110,7 +116,7 @@ def claim(key, kind, wall=None):
     with STATE.lock:
         if key in STATE.sent_keys:
             return False
-        db = _database()
+        db = None if STATE.probe else _database()
         if db is not None:
             try:
                 if wall - STATE.pruned_at > 3600:
@@ -125,6 +131,27 @@ def claim(key, kind, wall=None):
         for old in [k for k, stamp in STATE.sent_keys.items() if wall - stamp > SENT_KEEP_SECONDS]:
             del STATE.sent_keys[old]
         return True
+
+
+def was_sent(key):
+    """True when the key is reserved or delivered (memory of this run)."""
+
+    with STATE.lock:
+        return key in STATE.sent_keys
+
+
+def release(key):
+    """Takes a key back that was reserved but never delivered, so the same
+    message can be reported again later."""
+
+    with STATE.lock:
+        STATE.sent_keys.pop(key, None)
+        db = None if STATE.probe else _database()
+        if db is not None:
+            try:
+                db.notify_release(key)
+            except Exception:
+                logger.debug("Gotify: Schlüssel nicht freigegeben", exc_info=True)
 
 
 def derived_key(kind, title, message):
@@ -187,7 +214,8 @@ def priority_of(kind):
 
 def title_text(title):
     account = STATE.account or "Miner"
-    return f"Twitch-Miner {account}: {title}"
+    prefix = "[Probelauf] " if STATE.probe else ""
+    return f"{prefix}Twitch-Miner {account}: {title}"
 
 
 def _clean(text):
@@ -206,8 +234,34 @@ def _post(address, key, payload):
     return Gotify.post_message(address, key, payload)
 
 
+def _retry_later(job, attempt):
+    """Puts the job into the queue again after the waiting time of the next
+    try.  False when there is no further try (or the queue is full)."""
+
+    if attempt >= len(RETRY_DELAYS):
+        return False
+    address, key, payload, claim_key = job[:4]
+
+    def again():
+        queued = STATE.queue
+        if queued is None:
+            return
+        try:
+            queued.put_nowait((address, key, payload, claim_key, attempt + 1))
+        except queue.Full:
+            if claim_key:
+                release(claim_key)
+
+    timer = threading.Timer(RETRY_DELAYS[attempt], again)
+    timer.daemon = True
+    timer.start()
+    return True
+
+
 def _deliver(job):
-    address, key, payload = job
+    address, key, payload = job[:3]
+    claim_key = job[3] if len(job) > 3 else None
+    attempt = job[4] if len(job) > 4 else 0
     try:
         response = _post(address, key, payload)
         status = getattr(response, "status_code", 200)
@@ -216,7 +270,17 @@ def _deliver(job):
         STATE.failures = 0
     except Exception as error:
         STATE.failures += 1
+        if claim_key and _retry_later(job, attempt):
+            logger.warning(
+                "Gotify: Nachricht nicht gesendet (%s), neuer Versuch in %s Minuten",
+                _clean(error),
+                RETRY_DELAYS[attempt] // 60,
+            )
+            return
         logger.warning("Gotify: Nachricht nicht gesendet (%s)", _clean(error))
+        if claim_key:
+            logger.warning("Gotify: Nachricht endgültig aufgegeben, sie kann später erneut gemeldet werden")
+            release(claim_key)
 
 
 def _work(jobs):
@@ -270,7 +334,7 @@ def drop_line(text):
     return line
 
 
-def _enqueue(title, message, priority, image=None):
+def _enqueue(title, message, priority, image=None, claim_key=None):
     address, key = url(), token()
     if address is None or key is None:
         return False
@@ -286,9 +350,11 @@ def _enqueue(title, message, priority, image=None):
             "client::notification": {"bigImageUrl": image},
         }
     try:
-        _queue().put_nowait((address, key, payload))
+        _queue().put_nowait((address, key, payload, claim_key, 0))
     except queue.Full:
         logger.warning("Gotify: Warteschlange voll, Nachricht verworfen")
+        if claim_key:
+            release(claim_key)
         return False
     return True
 
@@ -320,7 +386,7 @@ def emit(kind, message, title=None, dedupe=None, now=None, image=None, key=None)
             if len(STATE.sent_at) > 500:
                 for old in sorted(STATE.sent_at, key=STATE.sent_at.get)[:250]:
                     del STATE.sent_at[old]
-    return _enqueue(title or KINDS[kind][3], message, priority_of(kind), image)
+    return _enqueue(title or KINDS[kind][3], message, priority_of(kind), image, claim_key=key)
 
 
 def send_test():
@@ -401,6 +467,12 @@ def start(miner):
     STATE.account = getattr(miner, "username", None)
     STATE.original = getattr(getattr(miner, "logger_settings", None), "gotify", None)
     install_handler()
+    try:
+        from TwitchChannelPointsMiner.eranio import drops_claimed
+
+        drops_claimed.install(miner)
+    except Exception:
+        logger.debug("Drop-Gutschriften nicht eingerichtet", exc_info=True)
 
 
 # -- examples ---------------------------------------------------------------------
@@ -512,6 +584,22 @@ def examples(now=None):
             "Beispiel-Mütze (Beispiel-Spiel)\nBeispiel-Umhang (Beispiel-Spiel)",
         ),
         (
+            "streak_danger",
+            "Watch-Streak in Gefahr",
+            "beispielkanal ist seit 2.5 Stunden live, die Watch-Streak (Serie: 87 Streams) ist für diesen "
+            "Stream noch nicht gutgeschrieben.",
+        ),
+        (
+            "badge_gone",
+            "Abzeichen bald nicht mehr schaffbar",
+            "Abzeichen Beispiel-Abzeichen (Beispiel-Kampagne): endet in weniger als 24 Stunden.",
+        ),
+        (
+            "disk",
+            "Speicherplatz knapp",
+            "Im Miner-Ordner sind nur noch 1.4 GB frei.",
+        ),
+        (
             "daily",
             f"Tagesübersicht {daily_summary.german_date(yesterday)}",
             daily_summary.message_text(block),
@@ -579,7 +667,9 @@ def main(argv=None):
         prog="python -m TwitchChannelPointsMiner.eranio.notify",
         description="Schickt je Meldungsart eine Beispielmeldung an Gotify.",
     )
-    parser.add_argument("--beispiele", action="store_true", required=True)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--beispiele", action="store_true")
+    group.add_argument("--probelauf", action="store_true", help="echte Code-Pfade mit vorgetäuschten Zuständen")
     parser.add_argument("--user", required=True, help="Konto des Miners (für den Titel)")
     parser.add_argument("--folder", default=".", help="Ordner des Miners (enthält config/config.py)")
     args = parser.parse_args(argv)
@@ -588,7 +678,12 @@ def main(argv=None):
     folder = os.path.abspath(args.folder)
     config_file.STATE.config_dir = os.path.join(folder, "config")
     STATE.account = args.user
-    ok, text = send_examples()
+    if args.probelauf:
+        from TwitchChannelPointsMiner.eranio import probelauf
+
+        ok, text = probelauf.run()
+    else:
+        ok, text = send_examples()
     if ok:
         deadline = time.time() + 30
         while STATE.queue is not None and not STATE.queue.empty() and time.time() < deadline:

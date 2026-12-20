@@ -1,4 +1,4 @@
-"""The channels the account follows, loaded from Twitch (#MINER-SQLITE1).
+"""The channels the account follows, loaded from Twitch.
 
 Loaded at the start and then every 6 hours in its own thread; a failed
 request keeps the old list.  Channels fixed in the config count like followed

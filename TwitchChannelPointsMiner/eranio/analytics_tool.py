@@ -1,4 +1,4 @@
-"""Command line for the statistics database (#MINER-SQLITE1).
+"""Command line for the statistics database.
 
     python -m TwitchChannelPointsMiner.eranio.analytics_tool status  <analytics folder>
     python -m TwitchChannelPointsMiner.eranio.analytics_tool import  <analytics folder>

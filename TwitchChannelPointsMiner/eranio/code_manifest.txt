@@ -76,6 +76,7 @@ TwitchChannelPointsMiner/eranio/analytics_hooks.py
 TwitchChannelPointsMiner/eranio/analytics_import.py
 TwitchChannelPointsMiner/eranio/analytics_schema.py
 TwitchChannelPointsMiner/eranio/analytics_store.py
+TwitchChannelPointsMiner/eranio/alerts.py
 TwitchChannelPointsMiner/eranio/analytics_tool.py
 TwitchChannelPointsMiner/eranio/android.py
 TwitchChannelPointsMiner/eranio/awards.py
@@ -87,8 +88,10 @@ TwitchChannelPointsMiner/eranio/compat.py
 TwitchChannelPointsMiner/eranio/config_file.py
 TwitchChannelPointsMiner/eranio/daily_reports.py
 TwitchChannelPointsMiner/eranio/daily_summary.py
+TwitchChannelPointsMiner/eranio/db_backup.py
 TwitchChannelPointsMiner/eranio/dashboard.py
 TwitchChannelPointsMiner/eranio/drops.py
+TwitchChannelPointsMiner/eranio/drops_claimed.py
 TwitchChannelPointsMiner/eranio/export.py
 TwitchChannelPointsMiner/eranio/follows.py
 TwitchChannelPointsMiner/eranio/git_config.py
@@ -98,6 +101,7 @@ TwitchChannelPointsMiner/eranio/launcher.py
 TwitchChannelPointsMiner/eranio/notify.py
 TwitchChannelPointsMiner/eranio/online_check.py
 TwitchChannelPointsMiner/eranio/points.py
+TwitchChannelPointsMiner/eranio/probelauf.py
 TwitchChannelPointsMiner/eranio/pubsub_scope.py
 TwitchChannelPointsMiner/eranio/quests.py
 TwitchChannelPointsMiner/eranio/quiet.py
@@ -114,6 +118,7 @@ TwitchChannelPointsMiner/eranio/streak_rescue.py
 TwitchChannelPointsMiner/eranio/templates/config.py
 TwitchChannelPointsMiner/eranio/templates/run.py
 TwitchChannelPointsMiner/eranio/thread_census.py
+TwitchChannelPointsMiner/eranio/transport_default.py
 TwitchChannelPointsMiner/eranio/upgrade.py
 TwitchChannelPointsMiner/eranio/watchdog.py
 TwitchChannelPointsMiner/history/__init__.py

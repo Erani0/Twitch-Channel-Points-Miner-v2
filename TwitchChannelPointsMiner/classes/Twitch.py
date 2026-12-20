@@ -9388,7 +9388,7 @@ class Twitch(object):
                     # A channel only drop discovery found, not watched now,
                     # gets no viewcount messages (3.2.8): hundreds of them
                     # refreshed one after the other here stalled the watcher
-                    # for ~10 minutes (#MINER-WATCHSTALL1). A few per cycle
+                    # for ~10 minutes. A few per cycle
                     # (time budget) are still refreshed right here so a
                     # flipped eligibility lands in the same cycle, the rest
                     # goes to the bounded shared pool.

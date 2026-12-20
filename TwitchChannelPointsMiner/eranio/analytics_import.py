@@ -1,6 +1,6 @@
 """One-time import of the old per-channel JSON files into the database.
 
-Rules (#MINER-SQLITE1):
+Rules:
 
 - Every format is read: files without ``version`` (v2 to 2.6.4, "version 0"),
   version 1, with or without ``streak``.  ``<name>.json.v0.bak`` is read only

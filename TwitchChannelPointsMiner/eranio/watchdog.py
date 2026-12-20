@@ -1,4 +1,4 @@
-"""Points watchdog and the periodic housekeeping thread (#MINER-NOTIFY1).
+"""Points watchdog and the periodic housekeeping thread.
 
 Checks whether WATCH credits arrive in proportion to what the miner is
 watching.  The credits come from ``Streamer.update_history`` (wrapped here),
@@ -271,6 +271,11 @@ def check_badges(now=None):
     if not isinstance(names, (set, frozenset, list, tuple)):
         return []
     current = {str(name) for name in names}
+    if not current:
+        # An empty answer (not loaded yet, failed request) says nothing: it
+        # is neither remembered as the stock nor does it change it, so the
+        # full list that follows is not mistaken for new badges.
+        return []
     if STATE.known_badges is None:
         STATE.known_badges = current
         return []
@@ -349,6 +354,13 @@ def tick(now=None):
             badge_news.check()
         except Exception:
             logger.debug("Wächter: Abzeichen-Neuigkeiten fehlgeschlagen", exc_info=True)
+    try:
+        from TwitchChannelPointsMiner.eranio import alerts, db_backup
+
+        alerts.check(now)
+        db_backup.check(now)
+    except Exception:
+        logger.debug("Wächter: Warnungen oder Sicherung fehlgeschlagen", exc_info=True)
     try:
         notify.flush_drops()
         daily_summary.send_daily(now)

@@ -350,7 +350,7 @@ class WebSocketsPool:
 
     def __compact(self):
         """Under topic_lock: retire the last socket while the free slots of the
-        earlier ones can take its topics (#MINER-WS1). Without this only empty
+        earlier ones can take its topics. Without this only empty
         trailing sockets were retired, so holes left by removed channels kept
         their threads and connections for good. Returns (retired sockets,
         [(socket, topic)] that must be listened to now)."""

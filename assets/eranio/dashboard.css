@@ -15,6 +15,48 @@ body {
     padding: 1.5rem;
 }
 
+/* Kontrast-Grundlage: Bulma 0.6.1 faerbt Boxen, Titel, Beschriftungen und Tabellen
+   fest in #363636 / #4a4a4a. Auf dunklem Grund waere das kaum lesbar. Alle Texte
+   erben deshalb ihre Farbe aus den Variablen des gewaehlten Designs
+   (dark-theme.css / light-theme.css, per tests/test_eranio_contrast.py geprueft). */
+.box,
+.content,
+.title,
+.subtitle,
+.label,
+strong,
+.table,
+.table th,
+.table td,
+.checkbox,
+.radio {
+    color: var(--text-primary);
+}
+
+.table {
+    background-color: var(--bg-secondary);
+}
+
+.help,
+.menu-label {
+    color: var(--text-muted);
+}
+
+.input::placeholder,
+.textarea::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+}
+
+.select select,
+.textarea {
+    background-color: var(--bg-secondary);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+/* Aus- oder abgeblendete Zeilen bleiben lesbar (kein Text unter 4,5:1) */
+
 /* Custom Scrollbars */
 ::-webkit-scrollbar {
     width: 6px;
@@ -422,7 +464,7 @@ body {
 }
 
 .drop-card.is-off {
-    opacity: 0.55;
+    opacity: 0.8;
 }
 
 .drop-head {
@@ -524,7 +566,7 @@ body {
 }
 
 .drop-item.is-done {
-    opacity: 0.6;
+    opacity: 0.8;
 }
 
 .drop-item-body {
@@ -687,7 +729,6 @@ body {
 
 .drops-chip-count {
     font-variant-numeric: tabular-nums;
-    opacity: 0.8;
 }
 
 .drops-search.input::placeholder {
@@ -718,7 +759,7 @@ body {
 }
 
 .drops-row.is-off {
-    opacity: 0.55;
+    opacity: 0.8;
 }
 
 .drops-row.is-current {
@@ -739,7 +780,7 @@ body {
 .drops-selfcheck {
     margin: 0.5rem 1rem;
     padding: 0.6rem 0.8rem;
-    border: 1px solid var(--accent-orange, #ff9d45);
+    border: 1px solid var(--accent-orange);
     border-radius: 6px;
     background: rgba(255, 157, 69, 0.08);
 }
@@ -748,7 +789,7 @@ body {
     font-family: var(--font-header, 'Rajdhani', sans-serif);
     font-weight: 700;
     text-transform: uppercase;
-    color: var(--accent-orange, #ff9d45);
+    color: var(--accent-orange);
     margin-bottom: 0.25rem;
 }
 
@@ -1154,7 +1195,7 @@ body {
 .auth-error {
     flex-basis: 100%;
     font-size: 0.8rem;
-    color: #ff6b6b;
+    color: var(--danger);
 }
 
 .auth-error:empty {
@@ -1178,7 +1219,7 @@ body {
     margin: 1.5rem 0 0.5rem;
     text-align: center;
     font-size: 11px;
-    opacity: 0.6;
+    color: var(--text-muted);
 }
 
 @media (max-width: 768px) {
@@ -1266,10 +1307,6 @@ body {
     display: flex;
     gap: 0.5rem;
     margin-bottom: 1rem;
-}
-
-.overview-tools .button.is-active {
-    border-color: var(--accent-cyan, currentColor);
 }
 
 .overview-content {
@@ -1370,9 +1407,9 @@ body {
 
 .overview-kind-bar {
     grid-column: 1 / -1;
-    height: 4px;
-    border-radius: 2px;
-    background: var(--border-color);
+    height: 6px;
+    border-radius: 3px;
+    background: var(--bar-track);
     overflow: hidden;
 }
 
@@ -1439,34 +1476,10 @@ body {
     }
 }
 
-/* Übersicht: gut lesbare Kontraste (Handy) */
-.overview-section,
-.overview-card,
-.overview-card-title,
-.overview-total,
-.overview-kind,
-.overview-kind-value,
-.overview-tile-value {
-    color: var(--text-primary);
-}
-.overview-compare,
-.overview-tile-label,
-.overview-badges,
-.overview-card-range,
-.overview-total-unit {
-    color: var(--text-primary);
-    opacity: 0.78;
-}
-.overview-tools .button {
-    color: var(--text-primary);
-}
+/* Übersicht: Schriftgrößen für das Handy (Farben kommen aus den Variablen oben) */
 .overview-tools .button.is-active {
-    color: var(--accent-cyan, var(--accent));
-    border-color: var(--accent-cyan, var(--accent));
-}
-.overview-kind-bar {
-    height: 6px;
-    background: rgba(127, 131, 158, 0.35);
+    color: var(--accent-cyan);
+    border-color: var(--accent-cyan);
 }
 @media (max-width: 768px) {
     .overview-total { font-size: 2rem; }

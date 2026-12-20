@@ -1,4 +1,4 @@
-"""Day figures for the daily overview (#MINER-NOTIFY1).
+"""Day figures for the daily overview.
 
 Points are counted where the miner books them (``Streamer.update_history``,
 wrapped in ``watchdog.install``), per day and kind.  The numbers live in the
@@ -368,28 +368,52 @@ def week_window(now_dt, weeks_back=0):
     return monday, same
 
 
-def series_points(db, first, end):
-    """Points per kind credited in ``[first, end)`` (aware datetimes), computed
-    from the balance differences.  Falls (spending, lost bets) do not count."""
+# One credit is the difference to the previous balance of the channel.  The
+# credited amount itself is not stored, so a difference is checked before it
+# counts: it must be positive and at most the cap of its kind (a balance that
+# jumped by a bonus or a gap in the rows is not one credit).  A credit without
+# a usable difference (first row of a channel, or an implausible jump) counts
+# with the usual value of its reason, the same as the base credits it: watch
+# 10 to 20, claim 50, raid 250, watch streak 300 to 450.
+CREDIT_CAP = {"watch": 600, "claim": 600, "streak": 5000, "raid": 5000, "other": 5000}
+CREDIT_DEFAULT = {"watch": 12, "claim": 50, "streak": 350, "raid": 250}
 
-    first_ms, end_ms = _ms(first), _ms(end)
-    rows = db.reader().execute(
-        "SELECT z, SUM(d), COUNT(*) FROM ("
+
+def credit_value(kind, diff):
+    """Points of one credit from the balance difference ``diff`` (None for a
+    row without predecessor); 0 when nothing sensible can be said."""
+
+    if isinstance(diff, (int, float)) and diff > 0:
+        if diff <= CREDIT_CAP.get(kind, 5000):
+            return int(round(diff))
+    elif isinstance(diff, (int, float)):
+        # A fall is spending or a lost bet, never a credit.
+        return 0
+    return CREDIT_DEFAULT.get(kind, 0)
+
+
+def _credit_query(db, first_ms, end_ms):
+    return db.reader().execute(
+        "SELECT x, z, d FROM ("
         " SELECT x, z, y - LAG(y) OVER (PARTITION BY login ORDER BY x, id) AS d"
         " FROM eranio_series WHERE x >= ? AND x < ?)"
-        " WHERE x >= ? AND d > 0 GROUP BY z",
+        " WHERE x >= ? AND (d IS NULL OR d > 0) ORDER BY x",
         (first_ms - LOOKBACK_MS, end_ms, first_ms),
     ).fetchall()
+
+
+def series_points(db, first, end):
+    """Points per kind credited in ``[first, end)`` (aware datetimes), from
+    the balance differences (see ``credit_value``)."""
+
     result = {kind: 0 for kind in KINDS}
     result.update(watch_count=0, streak_count=0)
-    for reason, total, count in rows:
-        key = str(reason or "").strip().upper().replace(" ", "_")
-        kind = SERIES_REASON.get(key, "other")
-        result[kind] += int(round(total or 0))
+    for _, kind, points in credit_rows(db, first, end):
+        result[kind] += points
         if kind == "watch":
-            result["watch_count"] += count
+            result["watch_count"] += 1
         elif kind == "streak":
-            result["streak_count"] += count
+            result["streak_count"] += 1
     return result
 
 
@@ -414,6 +438,23 @@ def notify_counts(db, first, end):
     return counts, badges
 
 
+def claimed_drops(db, first, end):
+    """Drops (without badges) and badge names credited in ``[first, end)``."""
+
+    drops, badges = 0, []
+    try:
+        rows = db.drops_claimed_between(first.timestamp(), end.timestamp())
+    except Exception:
+        rows = []
+    for name, _game, is_badge in rows:
+        if is_badge:
+            if name and name not in badges:
+                badges.append(str(name))
+        else:
+            drops += 1
+    return {"drops": drops, "badges": badges}
+
+
 def db_block(db, first, end, weekly=False, label=None, partial=False):
     """The figures of ``[first, end)`` completely from the database."""
 
@@ -425,8 +466,16 @@ def db_block(db, first, end, weekly=False, label=None, partial=False):
     memory = block(first_day, last_day)
     for name in EVENT_KEYS:
         result[f"event_{name}"] = counts[name] or int(memory.get(f"event_{name}", 0) or 0)
-    result["badges"] = badges or list(memory.get("badges") or [])
-    result["drops"] = int(memory.get("drops", 0) or 0)
+    claimed = claimed_drops(db, first, end)
+    result["badges"] = list(badges)
+    for name in claimed["badges"]:
+        if name not in result["badges"]:
+            result["badges"].append(name)
+    if not result["badges"]:
+        result["badges"] = list(memory.get("badges") or [])
+    # Gutgeschriebene Drops stehen dauerhaft in eranio_drops_claimed; der Zaehler im Speicher
+    # gilt nur, solange dort noch nichts steht (Bestand vor 3.3.15).
+    result["drops"] = claimed["drops"] or int(memory.get("drops", 0) or 0)
     result.update(day=first_day, last_day=last_day, weekly=bool(weekly), partial=bool(partial))
     result["total"] = total_of(result)
     if label:
@@ -475,18 +524,13 @@ def _shift(moment, weeks):
 def credit_rows(db, first, end):
     """``(x ms, kind, points)`` of every credit in ``[first, end)``."""
 
-    first_ms, end_ms = _ms(first), _ms(end)
-    rows = db.reader().execute(
-        "SELECT x, z, d FROM ("
-        " SELECT x, z, y - LAG(y) OVER (PARTITION BY login ORDER BY x, id) AS d"
-        " FROM eranio_series WHERE x >= ? AND x < ?)"
-        " WHERE x >= ? AND d > 0 ORDER BY x",
-        (first_ms - LOOKBACK_MS, end_ms, first_ms),
-    ).fetchall()
     result = []
-    for x, reason, diff in rows:
+    for x, reason, diff in _credit_query(db, _ms(first), _ms(end)):
         key = str(reason or "").strip().upper().replace(" ", "_")
-        result.append((x, SERIES_REASON.get(key, "other"), int(round(diff))))
+        kind = SERIES_REASON.get(key, "other")
+        points = credit_value(kind, diff)
+        if points > 0:
+            result.append((x, kind, points))
     return result
 
 

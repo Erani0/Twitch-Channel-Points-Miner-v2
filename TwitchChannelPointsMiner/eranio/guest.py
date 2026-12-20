@@ -1,4 +1,4 @@
-"""Guest mode of the dashboard with a server side login (#MINER-SQLITE1).
+"""Guest mode of the dashboard with a server side login.
 
 Active only when a dashboard password is set (``CONFIG_PASSWORD``, the same
 one the settings page uses).  Without it everything is visible as before, as
@@ -134,6 +134,22 @@ def is_guest():
     return not any(check() for check in EXTRA_SESSIONS)
 
 
+MAX_FAILURE_ENTRIES = 1000
+
+
+def trim_failures(failures, now, limit=MAX_FAILURE_ENTRIES):
+    """Keeps a failure memory (address -> {count, until}) small: expired
+    locks go first, then the oldest entries.  Call with the lock held."""
+
+    if len(failures) <= limit:
+        return
+    for client in [c for c, e in failures.items() if e.get("until") and e["until"] <= now]:
+        del failures[client]
+    while len(failures) > limit:
+        # Entries keep their insertion order: the first one is the oldest.
+        del failures[next(iter(failures))]
+
+
 def check_password(client, password, now=None):
     """``(ok, seconds locked)``."""
 
@@ -155,6 +171,7 @@ def check_password(client, password, now=None):
         if entry["count"] >= MAX_FAILURES:
             entry["until"] = now + LOCKOUT_SECONDS
             entry["count"] = 0
+        trim_failures(STATE.failures, now)
     return False, 0
 
 
@@ -164,18 +181,16 @@ def _json(payload, status=200):
     return response
 
 
+# Only the machine itself is trusted by default; a proxy in a private network
+# (Docker, home network) has to be listed in ``trusted_proxies``.
 DEFAULT_PROXIES = (
     "127.0.0.0/8",
     "::1/128",
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "fc00::/7",
 )
 
 
 def trusted_networks():
-    """Private networks plus the entries of ``trusted_proxies`` (settings page
+    """Loopback plus the entries of ``trusted_proxies`` (settings page
     or ``ERANIO_TRUSTED_PROXIES``, comma or space separated addresses/networks)."""
 
     from TwitchChannelPointsMiner.eranio import dashboard

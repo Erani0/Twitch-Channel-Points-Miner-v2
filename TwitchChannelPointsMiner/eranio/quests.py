@@ -140,6 +140,7 @@ class State:
         self.claim_tries = {}
         self.added = set()
         self.adding = False
+        self.adding_lock = threading.Lock()
 
 
 STATE = State()
@@ -403,13 +404,18 @@ def wanted_logins(ranked_views):
 
 def ensure_streamers(logins):
     miner = STATE.miner
-    if miner is None or STATE.adding:
+    if miner is None:
         return
-    tracked = {getattr(s, "username", "") for s in getattr(miner, "streamers", [])}
-    missing = [l for l in logins if l not in tracked and l not in STATE.added]
-    if not missing:
-        return
-    STATE.adding = True
+    # Checking and marking "adding" is one step: two callers (channel watch
+    # and the drop sync) cannot both start an add run for the same channels.
+    with STATE.adding_lock:
+        if STATE.adding:
+            return
+        tracked = {getattr(s, "username", "") for s in getattr(miner, "streamers", [])}
+        missing = [l for l in logins if l not in tracked and l not in STATE.added]
+        if not missing:
+            return
+        STATE.adding = True
 
     def run():
         try:
@@ -421,7 +427,8 @@ def ensure_streamers(logins):
         except Exception:
             logger.warning("Quests: Kanäle nicht aufgenommen", exc_info=True)
         finally:
-            STATE.adding = False
+            with STATE.adding_lock:
+                STATE.adding = False
 
     threading.Thread(target=run, name="eranio-quest-channels", daemon=True).start()
 

@@ -1,4 +1,4 @@
-"""PubSub topics only for channels that need them (#MINER-WS1).
+"""PubSub topics only for channels that need them.
 
 Cause of the growing socket count: the base subscribes every channel it ever
 tracks to up to five topics (video-playback, raid, predictions, moments,

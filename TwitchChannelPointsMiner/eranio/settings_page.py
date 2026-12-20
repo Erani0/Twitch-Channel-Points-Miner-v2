@@ -69,6 +69,9 @@ class Auth:
             if entry["count"] >= MAX_FAILURES:
                 entry["until"] = now + LOCKOUT_SECONDS
                 entry["count"] = 0
+            from TwitchChannelPointsMiner.eranio import guest
+
+            guest.trim_failures(self.failures, now)
         return None, 0
 
     def valid(self, token, now=None):

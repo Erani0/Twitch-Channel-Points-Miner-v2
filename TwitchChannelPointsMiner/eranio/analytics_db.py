@@ -1,4 +1,4 @@
-"""SQLite storage for the channel statistics (#MINER-SQLITE1).
+"""SQLite storage for the channel statistics.
 
 Replaces the per-channel JSON files (``analytics/<account>/<channel>.json``).
 The database is one file, ``analytics.sqlite3``.  The tables of the History
@@ -157,6 +157,20 @@ SCHEMA = (
         art TEXT NOT NULL,
         gesendet_am REAL NOT NULL
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS eranio_drops_claimed (
+        kampagne_id TEXT NOT NULL,
+        drop_id TEXT NOT NULL,
+        name TEXT,
+        spiel TEXT,
+        ist_abzeichen INTEGER NOT NULL DEFAULT 0,
+        zeit REAL NOT NULL,
+        PRIMARY KEY (kampagne_id, drop_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS eranio_drops_claimed_zeit ON eranio_drops_claimed (zeit)
     """,
     """
     CREATE TABLE IF NOT EXISTS eranio_daily_report (
@@ -693,6 +707,38 @@ class AnalyticsDB:
                 (key, kind, time.time() if now is None else now),
             )
             return cursor.rowcount > 0
+
+    def notify_release(self, key):
+        """Forgets a key whose message was never delivered, so it may be sent again."""
+
+        with self.transaction() as conn:
+            return conn.execute(
+                "DELETE FROM eranio_notify_sent WHERE schluessel = ?", (key,)
+            ).rowcount > 0
+
+    # -- credited drops ----------------------------------------------------
+    def drop_claimed(self, campaign_id, drop_id, name, game, is_badge, when):
+        """True when the drop of this campaign was new (kept for good)."""
+
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO eranio_drops_claimed "
+                "(kampagne_id, drop_id, name, spiel, ist_abzeichen, zeit) VALUES (?, ?, ?, ?, ?, ?)",
+                (str(campaign_id or ""), str(drop_id), name, game, 1 if is_badge else 0, float(when)),
+            )
+            return cursor.rowcount > 0
+
+    def drops_claimed_between(self, low, high):
+        """Rows ``(name, spiel, ist_abzeichen)`` credited in ``[low, high)`` (epoch seconds)."""
+
+        return [
+            (row[0], row[1], bool(row[2]))
+            for row in self.reader().execute(
+                "SELECT name, spiel, ist_abzeichen FROM eranio_drops_claimed "
+                "WHERE zeit >= ? AND zeit < ? ORDER BY zeit",
+                (low, high),
+            ).fetchall()
+        ]
 
     def notify_prune(self, keep_seconds, now=None):
         cutoff = (time.time() if now is None else now) - keep_seconds

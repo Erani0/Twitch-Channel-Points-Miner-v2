@@ -1,4 +1,4 @@
-"""Tagesberichte in der Datenbank (#MINER-REPORTDB1).
+"""Tagesberichte in der Datenbank.
 
 Früher entstand jeden Tag eine Datei ``logs/report_<Datum>_<Konto>.xlsx``. Jetzt
 steht der laufende Tag in der Tabelle ``eranio_daily_report`` (eine Zeile je

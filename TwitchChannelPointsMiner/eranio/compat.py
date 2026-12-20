@@ -197,6 +197,7 @@ class TwitchChannelPointsMiner(BaseMiner):
             ),
             known_length=known_length,
         )
+        streak.STATE.background = True
         streak_rescue.configure(
             os.path.join(
                 state_dir,
@@ -312,6 +313,8 @@ class TwitchChannelPointsMiner(BaseMiner):
         stop_watch_when_drops_completed: bool = None,
         **kwargs,
     ):
+        # "gql" is the default of this release; the base default stays for the base class.
+        kwargs.setdefault("watch_event_transport", "gql")
         if self.auto_discover_drops:
             if args:
                 shared = list(args[0] or [])
