@@ -1438,3 +1438,40 @@ body {
         grid-template-columns: minmax(0, 1fr);
     }
 }
+
+/* Übersicht: gut lesbare Kontraste (Handy) */
+.overview-section,
+.overview-card,
+.overview-card-title,
+.overview-total,
+.overview-kind,
+.overview-kind-value,
+.overview-tile-value {
+    color: var(--text-primary);
+}
+.overview-compare,
+.overview-tile-label,
+.overview-badges,
+.overview-card-range,
+.overview-total-unit {
+    color: var(--text-primary);
+    opacity: 0.78;
+}
+.overview-tools .button {
+    color: var(--text-primary);
+}
+.overview-tools .button.is-active {
+    color: var(--accent-cyan, var(--accent));
+    border-color: var(--accent-cyan, var(--accent));
+}
+.overview-kind-bar {
+    height: 6px;
+    background: rgba(127, 131, 158, 0.35);
+}
+@media (max-width: 768px) {
+    .overview-total { font-size: 2rem; }
+    .overview-kind { font-size: 1rem; }
+    .overview-tile-value { font-size: 1.4rem; }
+    .overview-tile-label { font-size: 0.85rem; }
+    .overview-compare, .overview-badges { font-size: 0.95rem; }
+}
