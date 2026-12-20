@@ -82,6 +82,7 @@ ERANIO_SPEC = {
     "design": ("choice", ("dark", "light"), "dark"),
     "analytics_backup": ("bool", True),
     "disk_warn_gb": ("int", 1, 1000, 5),
+    "transport_auto": ("bool", True),
 }
 NOTIFY_SPEC = {
     "gotify_url": ("url", None),

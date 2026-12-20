@@ -56,6 +56,8 @@ KINDS = {
     "streak_danger": ("gotify_streak_danger", "gotify_priority_streak_danger", 8, "Watch-Streak in Gefahr"),
     "badge_gone": ("gotify_badge_gone", "gotify_priority_badge_gone", 8, "Abzeichen bald nicht mehr schaffbar"),
     "disk": ("gotify_disk", "gotify_priority_disk", 8, "Speicherplatz knapp"),
+    "transport_switch": ("gotify_transport", "gotify_priority_transport", 8, "Versandweg gewechselt"),
+    "transport_back": ("gotify_transport", "gotify_priority_transport_back", 8, "Versandweg zurück"),
 }
 SWITCHES = sorted({value[0] for value in KINDS.values()})
 PRIORITY_KEYS = [value[1] for value in KINDS.values()]
@@ -593,6 +595,18 @@ def examples(now=None):
             "badge_gone",
             "Abzeichen bald nicht mehr schaffbar",
             "Abzeichen Beispiel-Abzeichen (Beispiel-Kampagne): endet in weniger als 24 Stunden.",
+        ),
+        (
+            "transport_switch",
+            "Versandweg gewechselt",
+            "Versandweg gewechselt: gql -> spade (Grund: 3 Kanäle ohne Gutschrift nach 15 Minuten, "
+            "1 statt etwa 12 Gutschriften in der letzten Stunde). Der Miner meldet die Zuschauzeit ab jetzt "
+            "über spade, ohne Neustart.",
+        ),
+        (
+            "transport_back",
+            "Versandweg zurück",
+            "Versandweg zurück auf gql. Der Probebetrieb war erfolgreich, die Gutschriften kommen wieder an.",
         ),
         (
             "disk",

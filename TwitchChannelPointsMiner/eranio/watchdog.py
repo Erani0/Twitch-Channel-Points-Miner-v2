@@ -103,10 +103,10 @@ def _trim(now):
 
 
 # -- judgement --------------------------------------------------------------------
-def measure(now):
+def measure(now, window=WINDOW_SECONDS):
     """``(active seconds, channel minutes, credits)`` of the window."""
 
-    start = now - WINDOW_SECONDS
+    start = now - window
     active = 0.0
     channel_minutes = 0.0
     with STATE.lock:
@@ -354,6 +354,12 @@ def tick(now=None):
             badge_news.check()
         except Exception:
             logger.debug("Wächter: Abzeichen-Neuigkeiten fehlgeschlagen", exc_info=True)
+    try:
+        from TwitchChannelPointsMiner.eranio import transport_switch
+
+        transport_switch.tick(now)
+    except Exception:
+        logger.debug("Wächter: Versandweg-Prüfung fehlgeschlagen", exc_info=True)
     try:
         from TwitchChannelPointsMiner.eranio import alerts, db_backup
 

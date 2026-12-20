@@ -1,6 +1,6 @@
 # Twitch Channel Points Miner v2
 
-Version 3.3.15
+Version 3.3.16
 
 Ein Skript, das Streams für dich "ansieht" und dabei Kanalpunkte sammelt. Es wartet, bis ein Streamer live geht, holt den Bonus-Kasten ab, nimmt Raids mit, hält Watch-Streaks, sammelt Drops und kann auf Vorhersagen wetten. Alles lässt sich in einem Dashboard im Browser verfolgen und einstellen.
 

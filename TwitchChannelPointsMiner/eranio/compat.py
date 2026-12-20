@@ -25,6 +25,7 @@ from TwitchChannelPointsMiner.eranio import (
     streak_history,
     streak_rescue,
     thread_census,
+    transport_switch,
     watchdog,
 )
 from TwitchChannelPointsMiner.eranio.streak_cache import migrate_old_cache
@@ -210,6 +211,13 @@ class TwitchChannelPointsMiner(BaseMiner):
                 state_dir,
                 ".state",
                 f"eranio_badges_seen.{self.username.lower()}.json",
+            )
+        )
+        transport_switch.configure(
+            os.path.join(
+                state_dir,
+                ".state",
+                f"eranio_transport.{self.username.lower()}.json",
             )
         )
 

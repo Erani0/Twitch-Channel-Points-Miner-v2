@@ -164,6 +164,7 @@ ERANIO_KEYS = (
     "design",
     "analytics_backup",
     "disk_warn_gb",
+    "transport_auto",
 ) + notify.CONFIG_KEYS
 BLOCK_NAME = "ERANIO_CONFIG"
 NL = chr(10)

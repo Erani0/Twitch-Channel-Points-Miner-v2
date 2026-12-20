@@ -2680,8 +2680,12 @@ class Twitch(object):
         settings script aren't fetched for it: those requests run on the
         refreshing thread (the minute watcher's included) and log an error
         whenever the URL can't be found."""
+        from TwitchChannelPointsMiner.eranio import transport_switch
+
         return (
-            getattr(self, "watch_event_transport", WATCH_EVENT_TRANSPORT_DEFAULT)
+            transport_switch.effective(
+                getattr(self, "watch_event_transport", WATCH_EVENT_TRANSPORT_DEFAULT)
+            )
             != "gql"
         )
 
@@ -9493,6 +9497,12 @@ class Twitch(object):
 
     def __warn_watch_not_credited(self, streamer, transport):
         other = "gql" if transport == "spade" else "spade"
+        try:
+            from TwitchChannelPointsMiner.eranio import transport_switch
+
+            transport_switch.note_not_credited(streamer.username, transport)
+        except Exception:
+            logger.debug("Versandweg: Ereignis nicht notiert", exc_info=True)
         logger.warning(
             f"{streamer}: {WATCH_CREDIT_CHECK_MINUTES} minutes of accepted "
             f"minute-watched posts ({transport}) but no WATCH points from "
@@ -9523,8 +9533,12 @@ class Twitch(object):
         to the next cycle. The selection's side effects stay in
         ``_select_minute_watched_streamers`` (see its docstring).
         """
-        watch_event_transport = getattr(
-            state, "watch_event_transport", WATCH_EVENT_TRANSPORT_DEFAULT
+        from TwitchChannelPointsMiner.eranio import transport_switch
+
+        # The configured way is the preferred one; the active way may differ
+        # (changed at run time without a restart, read again every cycle).
+        watch_event_transport = transport_switch.effective(
+            getattr(state, "watch_event_transport", WATCH_EVENT_TRANSPORT_DEFAULT)
         )
         streamers_snapshot = selection.streamers_snapshot
         streamers_watching = selection.streamers_watching
