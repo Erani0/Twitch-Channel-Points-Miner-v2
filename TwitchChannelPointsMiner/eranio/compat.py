@@ -9,6 +9,7 @@ from TwitchChannelPointsMiner.eranio import (
     analytics_hooks,
     analytics_store,
     android,
+    badge_news,
     cleanup,
     config_file,
     drops,
@@ -201,6 +202,13 @@ class TwitchChannelPointsMiner(BaseMiner):
                 state_dir,
                 ".state",
                 f"eranio_rescue.{self.username.lower()}.json",
+            )
+        )
+        badge_news.configure(
+            os.path.join(
+                state_dir,
+                ".state",
+                f"eranio_badges_seen.{self.username.lower()}.json",
             )
         )
 

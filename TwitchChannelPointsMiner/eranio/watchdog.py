@@ -30,7 +30,7 @@ import threading
 import time
 from collections import deque
 
-from TwitchChannelPointsMiner.eranio import daily_summary, notify
+from TwitchChannelPointsMiner.eranio import badge_news, daily_summary, notify
 
 logger = logging.getLogger(__name__)
 
@@ -332,6 +332,10 @@ def tick(now=None):
             check_badges(now)
         except Exception:
             logger.debug("Wächter: Abzeichen-Prüfung fehlgeschlagen", exc_info=True)
+        try:
+            badge_news.check()
+        except Exception:
+            logger.debug("Wächter: Abzeichen-Neuigkeiten fehlgeschlagen", exc_info=True)
     try:
         notify.flush_drops()
         daily_summary.send_daily(now)

@@ -44,7 +44,8 @@ KINDS = {
     "streak_failed": ("gotify_streak", "gotify_priority_streak_failed", 10, "Rettung nicht möglich"),
     "streak_lost": ("gotify_streak", "gotify_priority_streak_lost", 10, "Watch-Streak verloren"),
     "streak_rescued": ("gotify_streak", "gotify_priority_streak_rescued", 8, "Watch-Streak gerettet"),
-    "badge": ("gotify_badge", "gotify_priority_badge", 8, "Neues Abzeichen"),
+    "badge_new": ("gotify_badge_new", "gotify_priority_badge_new", 8, "Neues Abzeichen verfügbar"),
+    "badge": ("gotify_badge", "gotify_priority_badge", 8, "Abzeichen gutgeschrieben"),
     "drop": ("gotify_drop", "gotify_priority_drop", 5, "Drops gutgeschrieben"),
     "daily": ("gotify_daily", "gotify_priority_daily", 5, "Tagesübersicht"),
     "weekly": ("gotify_weekly", "gotify_priority_weekly", 5, "Wochenübersicht"),
@@ -347,7 +348,7 @@ def examples(now=None):
     """One realistic example per kind: ``[(kind, title, message)]``.  All
     names and numbers are made up."""
 
-    from TwitchChannelPointsMiner.eranio import daily_summary
+    from TwitchChannelPointsMiner.eranio import badge_news, daily_summary
 
     now = time.time() if now is None else now
     since = _local(now - 62 * 60)
@@ -412,8 +413,18 @@ def examples(now=None):
             f"Endgültig verloren: die Frist ist am {expired} abgelaufen.",
         ),
         (
+            "badge_new",
+            "Neues Abzeichen verfügbar",
+            badge_news.message_text(_example_badge(False), markdown=True),
+        ),
+        (
+            "badge_new",
+            "Neues Abzeichen verfügbar",
+            badge_news.message_text(_example_badge(True), markdown=True),
+        ),
+        (
             "badge",
-            "Neues Abzeichen",
+            "Abzeichen gutgeschrieben",
             badge_text("Beispiel-Abzeichen"),
         ),
         (
@@ -443,6 +454,23 @@ def examples(now=None):
     ]
 
 
+def _example_badge(channel):
+    """Made up badge for the examples: global (game, 30 minutes) or channel."""
+
+    from datetime import datetime, timedelta, timezone
+
+    return {
+        "key": "example",
+        "name": "Beispiel-Abzeichen",
+        "image": EXAMPLE_BADGE_IMAGE,
+        "channel": channel,
+        "channels": ["beispielkanal"] if channel else [],
+        "condition": "Abo nötig" if channel else "30 Min. zuschauen",
+        "target": None if channel else "Beispiel-Spiel",
+        "until": datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=3),
+    }
+
+
 def badge_text(name):
     return f"Neues Abzeichen gutgeschrieben: {md_escape(name)}"
 
@@ -455,7 +483,7 @@ def send_examples(now=None):
         return False, "Adresse und Token fehlen."
     sent = 0
     for kind, title, message in examples(now):
-        image = EXAMPLE_BADGE_IMAGE if kind == "badge" else None
+        image = EXAMPLE_BADGE_IMAGE if kind in ("badge", "badge_new") else None
         if _enqueue(f"[Beispiel] {title}", message, priority_of(kind), image):
             sent += 1
     return sent > 0, f"{sent} Beispielmeldungen gesendet."
