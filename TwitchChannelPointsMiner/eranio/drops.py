@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from TwitchChannelPointsMiner.classes.DropBadgeCatalog import badge_match_reason
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
 from TwitchChannelPointsMiner.classes.entities.Streamer import is_drop_discovered
-from TwitchChannelPointsMiner.eranio import quests, selfcheck
+from TwitchChannelPointsMiner.eranio import channel_watch, quests, selfcheck
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,8 @@ HINT = [
     "Diese Datei pflegt der Miner selbst. Er trägt die Drop-Kampagnen ein, die er bei deinen Kanälen, in deinem Inventar und bei den Spielen findet, die er kennt (neue unter die letzte Kampagne desselben Spiels, sonst ans Ende).",
     "status zeigt den Stand: läuft, gerade kein Live-Kanal, heute erledigt (nächster Drop ab ...), pausiert (kein Fortschritt beim Zuschauen), nur mit Abo, Konto nicht verbunden, alles abgeholt oder abgelaufen. Abgelaufene und fertige Einträge löscht der Miner 14 Tage nach Kampagnenende von selbst.",
     "Die Reihenfolge in 'kampagnen' ist die Arbeitsreihenfolge: was oben steht, wird zuerst abgearbeitet. Zum Umsortieren einen Eintrag einfach nach oben oder unten verschieben.",
-    "abzeichen_zuerst (unter 'einstellungen', Standard true): Kampagnen, deren Belohnung ein Twitch-Chat-Abzeichen ist, stehen vor allen anderen, Kampagnen mit nicht verbundenem Spielkonto ganz hinten. Innerhalb dieser drei Gruppen gilt deine Reihenfolge. Auf false = nur deine Reihenfolge.",
+    "abzeichen_zuerst (unter 'einstellungen', Standard true): Reihenfolge der Gruppen: 1. Abzeichen eines Spiels, 2. normale Drops, 3. Quests (auch mit Abzeichen als Belohnung), 4. Spielkonto nicht verbunden. Innerhalb dieser Gruppen gilt deine Reihenfolge. Auf false = nur deine Reihenfolge.",
+    "dringlichkeit_zuerst (unter 'einstellungen', Standard true): In den Gruppen 2 und 3 kommt zuerst, was knapp wird (kleiner Puffer zwischen Restzeit bis zum Ende und nötigen Minuten); Kampagnen mit mehr als 240 Restminuten gehen hinter kürzere und geben ihren Platz alle 30 Minuten frei, wenn kürzere warten. Wirkt nur mit abzeichen_zuerst und innerhalb_spiel_automatisch.",
     "aktiv: false = wird ausgelassen, bei einer Kampagne oder unter 'spiele' für ein ganzes Spiel. Ein Spiel unter 'spiele' mit 'slug' (der Teil der Twitch-Adresse, z. B. grand-theft-auto-vi) wird bei jedem Durchlauf gezielt nach Drop-Kanälen durchsucht.",
     "Die Datei wird jede Minute gelesen, Änderungen gelten ohne Neustart. Speicherst du sie fehlerhaft ab, repariert der Miner sie selbst und legt die fehlerhafte Fassung als drop_campaigns.fehlerhaft.json daneben.",
 ]
@@ -153,9 +154,14 @@ class DropView:
 
     @property
     def tier(self):
-        """0 = badge, 1 = normal, 2 = game account not connected (last)."""
+        """0 = global badge, 1 = normal, 2 = quest, 3 = game account not connected.
+
+        A quest stays in its own group even when its reward is a badge.
+        """
         if self.account_connected is False:
             return TIER_LAST
+        if self.quest:
+            return TIER_QUEST
         return TIER_BADGE if self.is_badge else TIER_NORMAL
 
     @property
@@ -200,6 +206,21 @@ class DropView:
         now = now or utc_now()
         return left > (self.end_at - now).total_seconds() / 60
 
+    def buffer_minutes(self, now=None):
+        """Minutes left until the end minus the minutes still to watch.
+
+        None without an end or without a watchable drop, or when the campaign
+        can no longer be finished (see unreachable).
+        """
+        if not self.end_at:
+            return None
+        left = self.remaining_minutes()
+        if left is None:
+            return None
+        now = now or utc_now()
+        buffer = (self.end_at - now).total_seconds() / 60 - left
+        return buffer if buffer >= 0 else None
+
     def has_progress(self):
         return any(d.current_minutes_watched > 0 for d in self.open_drops())
 
@@ -214,10 +235,19 @@ class DropView:
         return any(d.requires_subscription for d in self.open_drops())
 
 
-TIER_BADGE, TIER_NORMAL, TIER_LAST = 0, 1, 2
+TIER_BADGE, TIER_NORMAL, TIER_QUEST, TIER_LAST = 0, 1, 2, 3
+# Urgency inside the normal and quest groups: a campaign whose time buffer is
+# below URGENT_BUFFER_MINUTES goes first (smallest buffer first); one that still
+# needs more than LONG_MINUTES goes behind the shorter ones.
+URGENT_BUFFER_MINUTES = 240
+LONG_MINUTES = 240
+# How often a running long campaign is compared with shorter waiting ones.
+RECHECK_SECONDS = 30 * 60
+URGENCY_TIERS = (TIER_NORMAL, TIER_QUEST)
 
 DEFAULT_OPTIONS = {
     "badges_first": True,
+    "urgency_first": True,
     "creator_quests": True,
     "auto_within_game": True,
     "linked_only": False,
@@ -229,6 +259,7 @@ CREATOR_OFF_STATUS = "Creator-Quest ausgeschaltet"
 UNREACHABLE_STATUS = "nicht mehr schaffbar (Restzeit kürzer als nötige Watchtime)"
 UNLINKED_OFF_STATUS = "aus: Spielkonto nicht verbunden"
 LINKS_SECONDS = 30 * 60
+CHANNEL_NAMES_SHOWN = 8
 
 
 def empty_settings():
@@ -247,6 +278,7 @@ def read_options(data):
     always = raw.get("immer_sammeln")
     return {
         "badges_first": as_bool(raw.get("abzeichen_zuerst"), True),
+        "urgency_first": as_bool(raw.get("dringlichkeit_zuerst"), True),
         "creator_quests": as_bool(raw.get("creator_quests"), True),
         "auto_within_game": as_bool(raw.get("innerhalb_spiel_automatisch"), True),
         "linked_only": as_bool(raw.get("nur_verbundene_konten"), False),
@@ -262,6 +294,7 @@ def read_options(data):
 def write_options(options):
     return {
         "abzeichen_zuerst": bool(options.get("badges_first", True)),
+        "dringlichkeit_zuerst": bool(options.get("urgency_first", True)),
         "creator_quests": bool(options.get("creator_quests", True)),
         "innerhalb_spiel_automatisch": bool(options.get("auto_within_game", True)),
         "nur_verbundene_konten": bool(options.get("linked_only", False)),
@@ -317,6 +350,44 @@ def guess_game(campaign_name, game_names):
         if short and re.search(r"(?<![A-Z])" + re.escape(short) + r"(?![A-Z])", upper):
             return game
     return None
+
+
+def urgency_key(cid, info, tier, sticky):
+    """Sort key inside the tier groups when urgency is on.
+
+    Normal and quest groups: 0 = urgent (small time buffer, smallest first),
+    1 = everything else in the given order, 2 = still needs a long time (behind
+    the shorter ones). The running campaign leads group 1 (it is passed as
+    sticky only while no shorter one should take over, see sticky_holds).
+    Other groups only keep the running campaign in front.
+    """
+    flag = 0 if cid == sticky else 1
+    if tier not in URGENCY_TIERS:
+        return (tier, 1, 0, 0, flag)
+    entry = info.get(cid) or ()
+    remaining = entry[2] if len(entry) > 2 else None
+    buffer = entry[4] if len(entry) > 4 else None
+    if buffer is not None and buffer < URGENT_BUFFER_MINUTES:
+        return (tier, 0, buffer, remaining or 0, flag)
+    daily = bool(entry[1]) if len(entry) > 1 else False
+    if (
+        remaining is not None
+        and remaining > LONG_MINUTES
+        and not daily
+        and cid != sticky
+    ):
+        return (tier, 2, 0, 0, flag)
+    return (tier, 1, 0, 0, flag)
+
+
+def view_info(view, now=None):
+    return (
+        view.game_name,
+        view.daily,
+        view.remaining_minutes(),
+        view.tier,
+        view.buffer_minutes(now),
+    )
 
 
 class DropFile:
@@ -538,9 +609,16 @@ class DropFile:
             # tier, so a restart or a new badge of the same tier does not pull
             # the miner away from a drop that is half done.
             sticky = settings.get("sticky")
-            result = sorted(
-                result, key=lambda cid: (tier(cid), 0 if cid == sticky else 1)
-            )
+            if options.get("urgency_first", True) and options.get(
+                "auto_within_game", True
+            ):
+                result = sorted(
+                    result, key=lambda cid: urgency_key(cid, info, tier(cid), sticky)
+                )
+            else:
+                result = sorted(
+                    result, key=lambda cid: (tier(cid), 0 if cid == sticky else 1)
+                )
         return result
 
     @staticmethod
@@ -595,9 +673,7 @@ class DropFile:
             )
             if cid in by_id
         ]
-        info = {
-            v.id: (v.game_name, v.daily, v.remaining_minutes(), v.tier) for v in views
-        }
+        info = {v.id: view_info(v) for v in views}
         return [by_id[cid] for cid in cls.arrange(order, info, settings)]
 
     @classmethod
@@ -655,10 +731,15 @@ class DropFile:
             live = {v.id: v for v in views}
             info = {
                 cid: (
-                    entries[cid].get("spiel") or "Unbekannt",
-                    live[cid].daily if cid in live else False,
-                    live[cid].remaining_minutes() if cid in live else None,
-                    live[cid].tier if cid in live else self._entry_tier(entries[cid]),
+                    view_info(live[cid], now)
+                    if cid in live
+                    else (
+                        entries[cid].get("spiel") or "Unbekannt",
+                        False,
+                        None,
+                        self._entry_tier(entries[cid]),
+                        None,
+                    )
                 )
                 for cid in order
             }
@@ -701,6 +782,8 @@ class DropFile:
     def _entry_tier(entry):
         if entry.get("konto_verbunden") == "nein":
             return TIER_LAST
+        if entry.get("art") == "Quest":
+            return TIER_QUEST
         return TIER_BADGE if entry.get("abzeichen") is True else TIER_NORMAL
 
     @staticmethod
@@ -773,15 +856,8 @@ class DropFile:
             "endet": local_text(view.end_at),
             "offen": f"{view.open_count()} von {view.total_drops} Drops",
             "naechster_drop": next_drop,
-            "kanaele": (
-                "nur " + ", ".join(view.channel_logins)
-                if view.channel_logins
-                else (
-                    "nur bestimmte Kanäle"
-                    if view.channels
-                    else "alle Kanäle mit Drops für dieses Spiel"
-                )
-            ),
+            "kanaele": _channel_text(view)
+            or "alle Kanäle mit Drops für dieses Spiel",
             "abo_hinweis": view.sub_hint,
             "taeglich": view.daily,
             "creator_quest": view.quest_channel,
@@ -845,6 +921,9 @@ class State:
         self.last_current = None
         self.sticky = None
         self.sticky_loaded = False
+        self.sticky_checked_for = None
+        self.sticky_next_check = 0.0
+        self.sticky_yielded = False
         self.links = None
         self.links_at = 0.0
         self.lock = threading.RLock()
@@ -855,6 +934,7 @@ STATE = State()
 
 def configure(path=None, categories=None):
     STATE.reset()
+    channel_watch.reset()
     STATE.file = DropFile(path or DEFAULT_PATH)
     STATE.categories = categories
     STATE.base_categories = list(categories) if categories is not None else []
@@ -1086,6 +1166,37 @@ def mark_badges(twitch, views):
     return views
 
 
+def _fill_channel_logins(twitch, views):
+    """Names of the allowed channels of channel-bound campaigns (from the
+    channel scopes the base remembers by campaign ID)."""
+    known = getattr(twitch, "known_campaign_scopes", None)
+    if not isinstance(known, dict):
+        return
+    for view in views:
+        if view.channel_logins or not view.channels:
+            continue
+        entry = known.get(view.id)
+        try:
+            logins = [str(login) for login in (entry[1] if entry else [])]
+        except (TypeError, IndexError):
+            continue
+        view.channel_logins = logins
+
+
+def _channel_text(view):
+    logins = list(view.channel_logins or [])
+    if not logins:
+        return "nur bestimmte Kanäle" if view.channels else None
+    live = channel_watch.live_logins(None)
+    text = "nur " + ", ".join(logins[:CHANNEL_NAMES_SHOWN])
+    if len(logins) > CHANNEL_NAMES_SHOWN:
+        text += f" und {len(logins) - CHANNEL_NAMES_SHOWN} weitere"
+    now_live = [login for login in logins if login.lower() in live]
+    if now_live:
+        text += " (live: " + ", ".join(now_live[:CHANNEL_NAMES_SHOWN]) + ")"
+    return text
+
+
 def _build_views(twitch, campaigns):
     links = _link_states(twitch)
     views = []
@@ -1104,6 +1215,7 @@ def _build_views(twitch, campaigns):
     known = {v.id for v in views}
     views.extend(DropView(extra) for extra in quests.extra_campaigns(known))
     views = quests.patch_views(views, STATE.settings.get("options") or DEFAULT_OPTIONS)
+    _fill_channel_logins(twitch, views)
     mark_badges(twitch, views)
     names = []
     for view in views:
@@ -1315,6 +1427,67 @@ def _update_sticky(views):
             break
 
 
+def _shorter_waiting(view, views, settings):
+    """Another campaign of the same group that is workable and needs less time."""
+    mine = view.remaining_minutes()
+    for other in views:
+        if other.id == view.id or other.tier != view.tier:
+            continue
+        left = other.remaining_minutes()
+        if left is None or left > LONG_MINUTES or (mine is not None and left >= mine):
+            continue
+        if (
+            DropFile.is_active(other, settings)
+            and not other.unreachable()
+            and not selfcheck.is_blocked(other.id)
+        ):
+            return True
+    return False
+
+
+def sticky_holds(views, settings, now):
+    """The running campaign that keeps the front of its group, or None.
+
+    A campaign that still needs more than LONG_MINUTES gives its place up when
+    shorter workable campaigns of the same group wait. This is compared when it
+    starts and then every RECHECK_SECONDS, so the choice does not flip back and
+    forth. An urgent campaign (small time buffer) is handled by the order
+    itself, see urgency_key.
+    """
+    sticky = STATE.sticky
+    options = settings.get("options") or {}
+    if sticky is None or not (
+        options.get("badges_first", True)
+        and options.get("urgency_first", True)
+        and options.get("auto_within_game", True)
+    ):
+        return sticky
+    view = next((v for v in views if v.id == sticky), None)
+    if view is None or view.tier not in URGENCY_TIERS:
+        return sticky
+    if STATE.sticky_checked_for != sticky:
+        STATE.sticky_checked_for = sticky
+        STATE.sticky_next_check = now + RECHECK_SECONDS
+        STATE.sticky_yielded = False
+    left = view.remaining_minutes()
+    buffer = view.buffer_minutes()
+    if left is None or left <= LONG_MINUTES or (
+        buffer is not None and buffer < URGENT_BUFFER_MINUTES
+    ):
+        STATE.sticky_yielded = False
+        return sticky
+    if now >= STATE.sticky_next_check:
+        STATE.sticky_next_check = now + RECHECK_SECONDS
+        STATE.sticky_yielded = _shorter_waiting(view, views, settings)
+        if STATE.sticky_yielded:
+            logger.info(
+                "Drops: %s braucht noch %d Min., kürzere Kampagnen kommen zuerst",
+                view.name,
+                left,
+            )
+    return None if STATE.sticky_yielded else sticky
+
+
 def _current(views, streamers):
     if STATE.drop_pick is not None:
         login, cid = STATE.drop_pick
@@ -1355,7 +1528,7 @@ def _publish(twitch, campaigns, streamers, now):
         settings = STATE.settings
         views = _build_views(twitch, list(campaigns or []))
         _update_sticky(views)
-        settings["sticky"] = STATE.sticky
+        settings["sticky"] = sticky_holds(views, settings, now)
         finished = _finished(views, now_utc)
         ordered = DropFile.ordered(views, settings)
         ranked = DropFile.rank(views, settings)
@@ -1372,6 +1545,7 @@ def _publish(twitch, campaigns, streamers, now):
             slug for v in reachable if not v.quest_channel for slug in v.quest_slugs
         }
         quests.ensure_streamers(quests.wanted_logins(reachable))
+        channel_watch.check(twitch, reachable)
         _sync_categories(settings, ranked)
         live = _live_ids(streamers)
         blocked = _blocked_games(twitch, now)
@@ -1596,6 +1770,7 @@ def apply_editor(payload):
         incoming = payload.get("options") or {}
         for key in (
             "badges_first",
+            "urgency_first",
             "creator_quests",
             "auto_within_game",
             "linked_only",

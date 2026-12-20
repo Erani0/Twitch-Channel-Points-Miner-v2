@@ -116,3 +116,41 @@ def refresh_in_background(streamer):
     from TwitchChannelPointsMiner.eranio import pubsub_scope
 
     return is_drop_discovered(streamer) and not pubsub_scope.wants_topics(streamer)
+
+
+def submit_job(key, job, min_interval=MIN_INTERVAL_SECONDS):
+    """Run ``job()`` once on the shared pool; same limits as submit().
+
+    One pending or running job per key, at least ``min_interval`` seconds
+    between two starts of a key. Returns whether it was queued.
+    """
+    now = time.monotonic()
+    name = ("job", key)
+    with STATE.lock:
+        if name in STATE.in_flight:
+            return False
+        last = STATE.last_started.get(name)
+        if last is not None and now - last < min_interval:
+            return False
+        STATE.in_flight.add(name)
+        STATE.last_started[name] = now
+        pool = STATE.pool_or_create()
+
+    def run():
+        try:
+            job()
+        except Exception:
+            _log_limited(("job-error", key), logging.WARNING, f"Job {key} failed", exc_info=True)
+        finally:
+            with STATE.lock:
+                STATE.in_flight.discard(name)
+
+    try:
+        pool.submit(run)
+    except RuntimeError as error:
+        with STATE.lock:
+            STATE.in_flight.discard(name)
+            STATE.last_started.pop(name, None)
+        _log_limited(("start", ""), logging.WARNING, f"Job not started ({error})")
+        return False
+    return True

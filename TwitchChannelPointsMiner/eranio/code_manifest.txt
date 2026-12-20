@@ -79,6 +79,7 @@ TwitchChannelPointsMiner/eranio/analytics_store.py
 TwitchChannelPointsMiner/eranio/analytics_tool.py
 TwitchChannelPointsMiner/eranio/android.py
 TwitchChannelPointsMiner/eranio/awards.py
+TwitchChannelPointsMiner/eranio/channel_watch.py
 TwitchChannelPointsMiner/eranio/cleanup.py
 TwitchChannelPointsMiner/eranio/code_manifest.txt
 TwitchChannelPointsMiner/eranio/compat.py

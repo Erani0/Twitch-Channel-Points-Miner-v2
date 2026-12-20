@@ -44,6 +44,9 @@ LOAN_COOLDOWN_SECONDS = 10 * 60
 URGENT_EXPIRY_SECONDS = 12 * 3600
 WARNING_THROTTLE_SECONDS = 15 * 60
 GAVE_UP_CHECK_SECONDS = 15 * 60
+# A channel that has been live this long may end its stream soon: it comes
+# before fresh streams (after rescues and expiring streaks).
+LONG_LIVE_SECONDS = 3 * 3600
 
 
 def parse_timestamp(value):
@@ -757,21 +760,33 @@ def ordering_key(snapshot, index, base_rank, now):
         value = track.value
     elif login in STATE.known_length:
         value = STATE.known_length[login]
-    if STATE.length_order == "desc":
-        length_key = (value in (None, 0), -(value or 0))
-    elif STATE.length_order == "asc":
+    if STATE.length_order == "asc":
         length_key = (value in (None, 0), value or 0)
     else:
-        length_key = (False, 0)
+        # Default and "desc": a longer streak is worth more, so it goes first.
+        length_key = (value in (None, 0), -(value or 0))
     rescue = (track is not None and track.rescue) or _next_stream_rescue(login)
     sticky = is_sticky(login, track)
     return (
         0 if sticky else 1,
         0 if rescue else 1,
         0 if urgent else 1,
+        live_age_key(snapshot[index], track, now),
         length_key,
         base_rank,
     )
+
+
+def live_age_key(streamer, track, now):
+    """Channels that have been live for a long time first (the stream may end
+    soon), the longest live first; all others keep their place."""
+    started = getattr(streamer, "online_at", 0) or 0
+    if not started and track is not None:
+        started = track.logical_start or 0
+    age = now - started if started else 0
+    if age >= LONG_LIVE_SECONDS:
+        return (0, -age)
+    return (1, 0)
 
 
 def _next_stream_rescue(login):
