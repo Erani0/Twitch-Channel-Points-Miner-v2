@@ -3003,6 +3003,9 @@ class Twitch(object):
                 f"now={stream.broadcast_id}"
             )
             return False
+        mark_verified = getattr(stream, "mark_watch_streak_verified", None)
+        if callable(mark_verified):
+            mark_verified(broadcast_id)
         if cache is not None:
             cache.mark_claimed(streamer.username, broadcast_id)
         achieved_at = None

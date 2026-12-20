@@ -57,6 +57,8 @@ class Stream(object):
         "__watch_credit_accepted_at",
         "payload",
         "watch_streak_missing",
+        "watch_streak_verified_broadcast",
+        "watch_streak_stopped",
         "watch_streak_checked_at",
         "watch_streak_final_checks",
         "watch_streak_check_due",
@@ -243,6 +245,11 @@ class Stream(object):
         # resets this state for it.
         self.watch_streak_broadcast_id = self.broadcast_id
         self.watch_streak_missing = True
+        # Broadcast whose streak was verified by a real credit or a Twitch
+        # milestone. The pending flag alone never proves a confirmation.
+        self.watch_streak_verified_broadcast = None
+        # Set when the wait was stopped by the watched-minutes cap.
+        self.watch_streak_stopped = False
         self.watch_streak_checked_at = 0
         # Answered milestone checks after a streak_only window closed.
         self.watch_streak_final_checks = 0
@@ -306,7 +313,17 @@ class Stream(object):
         """
         with _WATCH_STREAK_LOCK:
             self.watch_streak_missing = False
-            return self.watch_streak_broadcast_id or self.broadcast_id
+            broadcast_id = self.watch_streak_broadcast_id or self.broadcast_id
+            self.watch_streak_verified_broadcast = broadcast_id
+            return broadcast_id
+
+    def mark_watch_streak_verified(self, broadcast_id):
+        """Record that Twitch's own data confirmed broadcast_id's streak."""
+        with _WATCH_STREAK_LOCK:
+            if (self.watch_streak_broadcast_id or self.broadcast_id) != broadcast_id:
+                return False
+            self.watch_streak_verified_broadcast = broadcast_id
+            return True
 
     def confirm_watch_streak_for(self, broadcast_id):
         """Clear the pending streak if it still belongs to broadcast_id.
@@ -333,6 +350,7 @@ class Stream(object):
             ):
                 return False
             self.watch_streak_missing = False
+            self.watch_streak_stopped = True
             return True
 
     def watch_streak_minutes(self):

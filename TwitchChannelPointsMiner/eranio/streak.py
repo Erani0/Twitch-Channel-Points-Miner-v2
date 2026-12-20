@@ -195,6 +195,7 @@ class Track:
     last_gave_up_check: float = 0.0
     stale_claim: bool = False
     base_gave_up: bool = False
+    flag_unverified: bool = False
 
     def watched_minutes(self):
         return self.carried_minutes + self.last_stream_minutes
@@ -413,12 +414,23 @@ def update(streamer, now=None):
     track.last_stream_minutes = minutes
     track.last_seen = now
     if not track.done and getattr(stream, "watch_streak_missing", True) is False:
-        if credited_in_cache(track):
+        if verified_for(stream, track):
             mark_done(streamer, track, now, "Ereignis")
-        elif not track.base_gave_up:
-            # The base stopped waiting (watch_streak_max_minutes) without a
-            # credit: that is giving up, not a confirmation.
-            give_up(streamer, track, now)
+        elif getattr(stream, "watch_streak_stopped", False) is True:
+            if not track.base_gave_up:
+                # The base stopped waiting (watch_streak_max_minutes) without a
+                # credit: that is giving up, not a confirmation.
+                give_up(streamer, track, now)
+        elif not track.flag_unverified:
+            # The flag was cleared without a credit or a Twitch confirmation
+            # (continuation of an earlier broadcast, a claim carried over from
+            # the cache, a state reset): it proves nothing. The channel stays
+            # pending and the milestone check decides.
+            track.flag_unverified = True
+            logger.debug(
+                "Streak bei %s: Markierung ohne Gutschrift, Abfrage entscheidet",
+                track.login,
+            )
     elif (
         not track.done
         and track.gave_up
@@ -427,6 +439,14 @@ def update(streamer, now=None):
     ):
         mark_done(streamer, track, now, "Gutschrift")
     return track
+
+
+def verified_for(stream, track):
+    """A real credit or a Twitch confirmation exists for this broadcast."""
+    verified = getattr(stream, "watch_streak_verified_broadcast", None)
+    if verified in (None, "") or not track.current_broadcast_id:
+        return False
+    return str(verified) == track.current_broadcast_id
 
 
 def credited_in_cache(track):
