@@ -1,9 +1,10 @@
-"""One-time switch of ``watch_event_transport`` to "gql".
+"""One-time switch of ``watch_event_transport`` to "spade".
 
-"gql" is the default for everybody.  Existing installations get it once: a missing
-key or any older value ("spade") in ``MINE_CONFIG`` becomes "gql".  A marker file
-next to config.py remembers that the switch ran, so a later deliberate change back
-to "spade" in the settings is never overwritten.
+"spade" is the default for everybody.  Existing installations get it once: a missing
+key or the value "gql" in ``MINE_CONFIG`` becomes "spade".  A marker file next to
+config.py remembers that the switch ran, so a later deliberate change to "gql" in
+the settings is never overwritten.  The marker of the earlier switch to "gql" has no
+effect.
 """
 
 import ast
@@ -12,7 +13,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MARKER_NAME = ".eranio_transport_gql"
+MARKER_NAME = ".eranio_transport_spade"
 KEY = "watch_event_transport"
 
 
@@ -40,15 +41,15 @@ def migrate(config_path):
         return False
     changed = False
     try:
-        if current_value(config_path) != "gql":
+        if current_value(config_path) != "spade":
             from TwitchChannelPointsMiner.config_editor import _set_dict_items
 
-            _set_dict_items(config_path, "MINE_CONFIG", {KEY: '"gql"'})
+            _set_dict_items(config_path, "MINE_CONFIG", {KEY: '"spade"'})
             changed = True
-        marker.write_text("watch_event_transport wurde einmalig auf gql gestellt\n", encoding="utf-8")
+        marker.write_text("watch_event_transport wurde einmalig auf spade gestellt\n", encoding="utf-8")
     except Exception:
         logger.debug("watch_event_transport nicht umgestellt", exc_info=True)
         return False
     if changed:
-        logger.info('watch_event_transport steht jetzt auf "gql" (neuer Standard).')
+        logger.info('watch_event_transport steht jetzt auf "spade" (Standard).')
     return changed

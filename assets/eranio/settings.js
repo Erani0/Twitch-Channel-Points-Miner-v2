@@ -83,7 +83,7 @@
         wildcard_category_streamer_limit: 'Streamer je Wildcard-Kategorie', wildcard_category_pin_active: 'Aktive Kategorie anheften'
     };
     var GUEST_KEYS = ['design', 'guest_channel_list', 'guest_channel_count', 'guest_channel_random', 'guest_range_value', 'guest_range_unit', 'guest_show_points', 'guest_show_streaks'];
-    var CHAT = { gql: 'GQL (Standard)', spade: 'Spade (alter Modus)', ALWAYS: 'Immer', NEVER: 'Nie', ONLINE: 'Wenn online', OFFLINE: 'Wenn offline' };
+    var CHAT = { spade: 'Spade (Standard)', gql: 'GQL', ALWAYS: 'Immer', NEVER: 'Nie', ONLINE: 'Wenn online', OFFLINE: 'Wenn offline' };
     var SORTS = {
         ORDER: 'Reihenfolge', VIEWERS_DESC: 'Zuschauer absteigend', VIEWERS_ASC: 'Zuschauer aufsteigend',
         STARTED_AT_DESC: 'Neueste zuerst', STARTED_AT_ASC: 'Älteste zuerst', RANDOM: 'Zufall'
@@ -155,7 +155,7 @@
         stealth_mode: 'Setzt nie mehr als der größte andere Einsatz.',
         drop_pick_stickiness_minutes: 'So lange bleibt der Miner beim gewählten Drop-Kanal.',
         drop_progress_stall_minutes: 'Kommt so lange kein Fortschritt, wird gewechselt.',
-        watch_event_transport: 'Wie die Zuschauzeit an Twitch gemeldet wird. GQL (Standard) sendet wie die Twitch-Webseite, Spade ist der alte Modus. Gilt nach dem nächsten Neustart. Erscheint die Warnung Watch-Zeit nicht gutgeschrieben, bewusst auf den alten Modus wechseln; diese Wahl bleibt dann bestehen.'
+        watch_event_transport: 'Wie die Zuschauzeit an Twitch gemeldet wird. Spade (Standard) meldet über die Adresse des Kanals, GQL sendet wie die Twitch-Webseite. Gilt nach dem nächsten Neustart. Erscheint die Warnung Watch-Zeit nicht gutgeschrieben, kann bewusst der andere Weg gewählt werden; diese Wahl bleibt dann bestehen.'
     };
     var TABS = [
         ['overview', 'Übersicht', 'fa-home'],

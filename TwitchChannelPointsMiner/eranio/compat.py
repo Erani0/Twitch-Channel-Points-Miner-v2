@@ -321,8 +321,7 @@ class TwitchChannelPointsMiner(BaseMiner):
         stop_watch_when_drops_completed: bool = None,
         **kwargs,
     ):
-        # "gql" is the default of this release; the base default stays for the base class.
-        kwargs.setdefault("watch_event_transport", "gql")
+        kwargs.setdefault("watch_event_transport", "spade")
         if self.auto_discover_drops:
             if args:
                 shared = list(args[0] or [])
