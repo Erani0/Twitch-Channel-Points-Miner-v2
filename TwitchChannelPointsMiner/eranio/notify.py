@@ -425,7 +425,7 @@ def examples(now=None):
         (
             "badge",
             "Abzeichen gutgeschrieben",
-            badge_text("Beispiel-Abzeichen"),
+            badge_text("Beispiel-Abzeichen", _example_badge(False), now),
         ),
         (
             "drop",
@@ -471,8 +471,12 @@ def _example_badge(channel):
     }
 
 
-def badge_text(name):
-    return f"Neues Abzeichen gutgeschrieben: {md_escape(name)}"
+def badge_text(name, item=None, when=None, markdown=True):
+    """Text of the message "badge credited" (same layout as "badge available")."""
+
+    from TwitchChannelPointsMiner.eranio import badge_news
+
+    return badge_news.credited_text(name, item, when, markdown=markdown)
 
 
 def send_examples(now=None):

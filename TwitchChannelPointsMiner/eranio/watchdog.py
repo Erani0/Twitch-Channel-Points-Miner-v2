@@ -273,11 +273,16 @@ def check_badges(now=None):
     images = images if isinstance(images, dict) else {}
     for name in fresh:
         daily_summary.record_badge(name, now)
+        try:
+            item = badge_news.find_item(name)
+        except Exception:
+            item = None
+        image = images.get(name) or images.get(str(name).lower()) or (item or {}).get("image")
         notify.emit(
             "badge",
-            notify.badge_text(name),
+            notify.badge_text(name, item, now, markdown=bool(image)),
             dedupe=f"badge:{name}",
-            image=images.get(name) or images.get(str(name).lower()),
+            image=image,
         )
     return fresh
 

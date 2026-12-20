@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 
 from TwitchChannelPointsMiner.eranio import notify
@@ -141,6 +142,30 @@ def target_of(view, drop):
     return None
 
 
+def game_of(view):
+    game = str(getattr(view, "game_name", "") or "")
+    if game and game not in PLACEHOLDER_GAMES:
+        return game
+    return ", ".join(list(getattr(view, "quest_slugs", None) or [])[:2]) or None
+
+
+def item_of(view, drop):
+    """The badge facts of one reward (shared by "available" and "credited")."""
+
+    channel = is_channel_badge(view)
+    return {
+        "key": f"{view.id}:{drop.id}",
+        "name": str(drop.benefit or drop.name or view.name or "Abzeichen"),
+        "image": getattr(drop, "image", None) or None,
+        "channel": channel,
+        "channels": channel_names(view) if channel else [],
+        "game": None if channel else game_of(view),
+        "condition": condition_of(view, drop),
+        "target": target_of(view, drop),
+        "until": view.end_at,
+    }
+
+
 def candidates(views):
     """``[{key, name, image, channel, channels, condition, target, until}]``"""
 
@@ -155,22 +180,33 @@ def candidates(views):
                 if key in seen:
                     continue
                 seen.add(key)
-                channel = is_channel_badge(view)
-                found.append(
-                    {
-                        "key": key,
-                        "name": str(drop.benefit or drop.name or view.name or "Abzeichen"),
-                        "image": getattr(drop, "image", None) or None,
-                        "channel": channel,
-                        "channels": channel_names(view) if channel else [],
-                        "condition": condition_of(view, drop),
-                        "target": target_of(view, drop),
-                        "until": view.end_at,
-                    }
-                )
+                found.append(item_of(view, drop))
         except Exception:
             logger.debug("Abzeichen-Erkennung fehlgeschlagen", exc_info=True)
     return found
+
+
+def _same_name(left, right):
+    return str(left or "").strip().casefold() == str(right or "").strip().casefold() != ""
+
+
+def find_item(name, views=None):
+    """The badge named ``name`` from the campaign and quest views (also claimed
+    rewards, also ended campaigns), or ``None``.  No request."""
+
+    if views is None:
+        from TwitchChannelPointsMiner.eranio import drops
+
+        views = list(getattr(drops.STATE, "views", None) or [])
+    for view in views:
+        try:
+            for drop in getattr(view, "drops", None) or []:
+                typed = getattr(drop, "badge", False) or getattr(view, "catalog_badge", False)
+                if typed and (_same_name(drop.benefit, name) or _same_name(drop.name, name)):
+                    return item_of(view, drop)
+        except Exception:
+            logger.debug("Abzeichen-Suche fehlgeschlagen", exc_info=True)
+    return None
 
 
 def _now(sample):
@@ -202,6 +238,30 @@ def message_text(item, markdown=False):
         if getattr(until, "tzinfo", None):
             until = until.astimezone(timezone.utc).replace(tzinfo=None)
         lines.append(f"Bis: {drops.local_text(until)} (Europe/Berlin)")
+    return "\n".join(lines)
+
+
+def credited_text(name, item=None, when=None, markdown=False):
+    """Message "badge credited", built like the "available" message.  Without a
+    matching campaign only the name and "Art unbekannt"."""
+
+    esc = notify.md_escape if markdown else str
+    if item is None:
+        return f"Abzeichen: {esc(name)}  \nArt unbekannt" if markdown else f"Abzeichen: {name}\nArt unbekannt"
+    scope = "Kanal-Abzeichen" if item["channel"] else "Globales Abzeichen"
+    lines = [f"{scope}: {esc(name)}"]
+    if item["channel"]:
+        names = item["channels"]
+        lines.append(f"Kanal: {esc(', '.join(names[:CHANNELS_SHOWN]) if names else 'bestimmte Kanäle')}")
+    elif item.get("game"):
+        lines.append(f"Spiel: {esc(item['game'])}")
+    lines.append(f"Bedingung: {esc(item['condition'])}")
+    from datetime import datetime
+
+    from TwitchChannelPointsMiner.eranio import daily_summary
+
+    stamp = datetime.fromtimestamp(time.time() if when is None else when, daily_summary.zone())
+    lines.append(f"Gutgeschrieben: {stamp.strftime('%d.%m.%Y %H:%M')}")
     return "\n".join(lines)
 
 
