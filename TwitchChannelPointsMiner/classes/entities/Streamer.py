@@ -519,7 +519,11 @@ class Streamer(object):
             if drops_description
             else f"{self} is Online!"
         )
-        logger.info(
+        # A channel only drop discovery found is one of dozens per game:
+        # its start is logged at debug level, the category summary line
+        # reports how many were selected.
+        logger.log(
+            logging.DEBUG if is_drop_discovered(self) else logging.INFO,
             online_message,
             extra={
                 "emoji": ":partying_face:",

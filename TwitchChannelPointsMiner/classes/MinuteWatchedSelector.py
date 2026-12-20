@@ -981,6 +981,36 @@ class MinuteWatchedSelector:
                 elif not _may_share_drop_slot(index, kept_drop_index):
                     continue
             filtered_streamers_watching.append(index)
+        def _filler_order():
+            eligible = [
+                index
+                for index in streamers_index
+                if index not in discovered_tiers
+                and not _is_drop_stream(index)
+                and hooks.is_streak_only(streamers_snapshot[index]) is not True
+                and hooks.has_reached_points_limit(streamers_snapshot[index])
+                is not True
+            ]
+            ranked = sorted(
+                eligible,
+                key=lambda index: (
+                    source_rank[streamer_source(index)],
+                    streamers_index.index(index),
+                ),
+            )
+            ordered = []
+            for prior in priority:
+                if prior == Priority.FAVORITE:
+                    ordered.extend(
+                        index
+                        for index in ranked
+                        if streamers_snapshot[index].settings.favorite
+                    )
+                elif prior == Priority.ORDER:
+                    ordered.extend(ranked)
+            ordered.extend(ranked)
+            return list(dict.fromkeys(ordered))
+
         streamers_watching = eranio_streak.apply(
             drop_state,
             streamers_snapshot,
@@ -998,7 +1028,15 @@ class MinuteWatchedSelector:
             streams_watched,
             _is_drop_stream,
             now,
+            fillers=_filler_order(),
         )
+        # A waiting streak channel that only fills a free place is
+        # watched for points, not for its streak.
+        streak_selected_indexes -= {
+            index
+            for index in streak_selected_indexes
+            if streamers_snapshot[index].username in eranio_streak.STATE.last_filled
+        }
 
         # Log the category/wildcard picks only now that every slot
         # decision is final - a badge or higher-ranked Drops stream can

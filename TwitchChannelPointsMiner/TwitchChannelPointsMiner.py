@@ -107,6 +107,10 @@ logging.getLogger("websocket").setLevel(logging.ERROR)
 
 logger = logging.getLogger(__name__)
 
+# With catalog campaigns known, the channel search runs at most this far
+# apart (it asks Twitch about every channel of every campaign game).
+CATALOG_REFRESH_CAP_SECONDS = 15 * 60
+
 
 def _migrate_analytics_data(path):
     try:
@@ -1925,7 +1929,7 @@ class TwitchChannelPointsMiner:
                 else 0
             )
             effective_category_refresh_seconds = (
-                min(category_refresh_interval_seconds, 5 * 60)
+                min(category_refresh_interval_seconds, CATALOG_REFRESH_CAP_SECONDS)
                 if self.twitch.twitchdrops_app_campaigns
                 and category_refresh_interval_seconds > 0
                 else category_refresh_interval_seconds
@@ -2008,7 +2012,7 @@ class TwitchChannelPointsMiner:
                             # ordinary interval.
                             self.twitch.retry_unevaluated_watch_reward_opening()
                             effective_category_refresh_seconds = (
-                                min(category_refresh_interval_seconds, 5 * 60)
+                                min(category_refresh_interval_seconds, CATALOG_REFRESH_CAP_SECONDS)
                                 if self.twitch.twitchdrops_app_campaigns
                                 else category_refresh_interval_seconds
                             )

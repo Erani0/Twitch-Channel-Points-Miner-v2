@@ -123,7 +123,7 @@ MINE_CONFIG = {
     "categories": [],
     "blacklist": [],
     "category_drops_enabled": True,
-    "category_limit": 30,
+    "category_limit": 8,
     "category_sort": "VIEWERS_DESC",
     "category_campaign_order": "ORDER",
     "category_chat": ChatPresence.NEVER,

@@ -19571,7 +19571,7 @@ class Twitch(object):
                                     },
                                 )
                             elif previous_signature == "" and current_signature != "":
-                                logger.info(
+                                logger.debug(
                                     f"{Fore.GREEN}Watching category channel {streamer.username} for {game_label} - {self.__describe_campaigns(current_campaigns)}{Fore.RESET}",
                                     extra={
                                         "event": Events.DROP_STATUS,

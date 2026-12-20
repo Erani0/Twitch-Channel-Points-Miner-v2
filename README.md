@@ -1,6 +1,6 @@
 # Twitch Channel Points Miner v2
 
-Version 3.3.16
+Version 3.3.17
 
 Ein Skript, das Streams für dich "ansieht" und dabei Kanalpunkte sammelt. Es wartet, bis ein Streamer live geht, holt den Bonus-Kasten ab, nimmt Raids mit, hält Watch-Streaks, sammelt Drops und kann auf Vorhersagen wetten. Alles lässt sich in einem Dashboard im Browser verfolgen und einstellen.
 
@@ -19,6 +19,7 @@ Mehr zu Kanalpunkten: https://help.twitch.tv/s/article/channel-points-guide
 - Update-Prüfung beim Start (siehe unten).
 - Raids aller gefolgten Kanäle werden wieder mitgenommen, nicht nur die der gerade angesehenen.
 - Die Zuschauzeit kann über GQL gemeldet werden (Option `watch_event_transport`, Standard ist `spade`).
+- Freie Plätze werden jetzt immer mit passenden Kanälen aufgefüllt.
 
 ## Installation über das Pelican-Egg
 

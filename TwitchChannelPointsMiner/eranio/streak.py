@@ -229,6 +229,7 @@ class StreakState:
         self.loan_cooldown_until = 0.0
         self.loan_exhausted = set()
         self.last_served = set()
+        self.last_filled = set()
         self.startup_claims = set()
         self.last_apply_at = None
         self.background = False
@@ -941,8 +942,10 @@ def apply(
     streams_watched,
     is_drop_stream,
     now=None,
+    fillers=None,
 ):
     watching = list(watching)
+    STATE.last_filled = set()
     if not STATE.configured or Priority.STREAK not in (priority or []):
         return watching
     now = time.time() if now is None else now
@@ -1001,4 +1004,33 @@ def apply(
             limit = max(streams_watched, len(served) + len(kept_drops))
         room = max(0, limit - len(served) - len(kept_drops))
         STATE.last_served = {snapshot[i].username for i in served}
-        return served + kept_drops + others[:room]
+        result = served + kept_drops + others[:room]
+        if fillers:
+            result = fill_free_slots(
+                snapshot, result, fillers, pending_set, streams_watched
+            )
+        return result
+
+
+def fill_free_slots(snapshot, result, fillers, pending_set, streams_watched):
+    # Free places are never left empty while another channel could earn
+    # points: normal channels first, waiting streak channels that are not
+    # served (the streak count stays limited to the served ones) last.
+    result = list(result)
+    taken = set(result)
+    room = streams_watched - len(result)
+    if room <= 0:
+        return result
+    ordered = [i for i in fillers if i not in pending_set] + [
+        i for i in fillers if i in pending_set
+    ]
+    for index in ordered:
+        if room <= 0:
+            break
+        if index in taken:
+            continue
+        result.append(index)
+        taken.add(index)
+        STATE.last_filled.add(snapshot[index].username)
+        room -= 1
+    return result
