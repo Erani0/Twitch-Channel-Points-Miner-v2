@@ -183,7 +183,35 @@ def _queue():
         return STATE.queue
 
 
-def _enqueue(title, message, priority):
+def md_escape(text):
+    """Text for a markdown message: characters with a meaning are escaped."""
+
+    out = []
+    for char in str(text):
+        out.append("\\" + char if char in "\\`*_{}[]()<>#+!|~" else char)
+    return "".join(out)
+
+
+def with_image(message, image):
+    """Markdown body with the picture as first line (hard line breaks)."""
+
+    lines = str(message).split("\n")
+    return f"![]({image})\n\n" + "  \n".join(lines)
+
+
+def drop_line(text):
+    """``Claim Game | Campaign | Reward`` -> ``Reward (Game)``."""
+
+    line = str(text).strip()
+    if line.startswith("Claim "):
+        line = line[6:]
+    parts = [part.strip() for part in line.split(" | ")]
+    if len(parts) >= 3 and parts[0] and parts[-1]:
+        return f"{parts[-1]} ({parts[0]})"
+    return line
+
+
+def _enqueue(title, message, priority, image=None):
     address, key = url(), token()
     if address is None or key is None:
         return False
@@ -192,6 +220,12 @@ def _enqueue(title, message, priority):
         "message": str(message),
         "priority": int(priority),
     }
+    if image:
+        payload["message"] = with_image(message, image)
+        payload["extras"] = {
+            "client::display": {"contentType": "text/markdown"},
+            "client::notification": {"bigImageUrl": image},
+        }
     try:
         _queue().put_nowait((address, key, payload))
     except queue.Full:
@@ -200,7 +234,7 @@ def _enqueue(title, message, priority):
     return True
 
 
-def emit(kind, message, title=None, dedupe=None, now=None):
+def emit(kind, message, title=None, dedupe=None, now=None, image=None):
     """Queue a message of a kind; False when it is off, not configured, a
     repeat of the same thing within 15 minutes or the queue is full."""
 
@@ -216,7 +250,7 @@ def emit(kind, message, title=None, dedupe=None, now=None):
             if len(STATE.sent_at) > 500:
                 for key in sorted(STATE.sent_at, key=STATE.sent_at.get)[:250]:
                     del STATE.sent_at[key]
-    return _enqueue(title or KINDS[kind][3], message, priority_of(kind))
+    return _enqueue(title or KINDS[kind][3], message, priority_of(kind), image)
 
 
 def send_test():
@@ -245,7 +279,7 @@ def flush_drops(now=None):
         with STATE.lock:
             STATE.pending_drops.clear()
         return False
-    text = "\n".join(lines[:15])
+    text = "\n".join(drop_line(line) for line in lines[:15])
     if len(lines) > 15:
         text += f"\n... und {len(lines) - 15} weitere"
     ok = emit("drop", text)
@@ -306,6 +340,9 @@ def _local(timestamp):
     return datetime.fromtimestamp(timestamp, daily_summary.zone()).strftime("%d.%m.%Y %H:%M")
 
 
+EXAMPLE_BADGE_IMAGE = "https://static-cdn.jtvnw.net/badges/v1/bbbe0db0-a598-423e-86d0-f9fb98ca1933/3"
+
+
 def examples(now=None):
     """One realistic example per kind: ``[(kind, title, message)]``.  All
     names and numbers are made up."""
@@ -353,41 +390,40 @@ def examples(now=None):
         (
             "streak_broken",
             "Watch-Streak abgebrochen",
-            "Kanal: beispielkanal, Serie: 87 Tage.\n"
+            "Kanal: beispielkanal, Serie: 87 Streams.\n"
             f"Rettung möglich bis {deadline} (Europe/Berlin).\n"
             "Weg: Clip, sonst VOD, sonst der nächste Stream.",
         ),
         (
             "streak_rescued",
             "Watch-Streak gerettet",
-            "Kanal: beispielkanal, Serie: 87 Tage.\nGerettet mit einem Clip.",
+            "Kanal: beispielkanal, Serie: 87 Streams.\nGerettet mit einem Clip.",
         ),
         (
             "streak_failed",
             "Rettung nicht möglich",
-            "Kanal: beispielkanal, Serie: 87 Tage.\nKein Clip und kein VOD gefunden. "
+            "Kanal: beispielkanal, Serie: 87 Streams.\nKein Clip und kein VOD gefunden. "
             f"Neuer Versuch im nächsten Stream, Frist bis {deadline}.",
         ),
         (
             "streak_lost",
             "Watch-Streak verloren",
-            "Kanal: beispielkanal, Serie: 87 Tage.\n"
+            "Kanal: beispielkanal, Serie: 87 Streams.\n"
             f"Endgültig verloren: die Frist ist am {expired} abgelaufen.",
         ),
         (
             "badge",
             "Neues Abzeichen",
-            "Neues Abzeichen gutgeschrieben: Beispiel-Abzeichen\nSpiel: Beispiel-Spiel",
+            badge_text("Beispiel-Abzeichen"),
         ),
         (
             "drop",
             "Drops gutgeschrieben",
-            "Claim Beispiel-Spiel | Beispiel-Kampagne | Beispiel-Mütze\n"
-            "Claim Beispiel-Spiel | Beispiel-Kampagne | Beispiel-Umhang",
+            "Beispiel-Mütze (Beispiel-Spiel)\nBeispiel-Umhang (Beispiel-Spiel)",
         ),
         (
             "daily",
-            f"Tagesübersicht {yesterday}",
+            f"Tagesübersicht {daily_summary.german_date(yesterday)}",
             daily_summary.message_text(block),
         ),
         (
@@ -407,6 +443,10 @@ def examples(now=None):
     ]
 
 
+def badge_text(name):
+    return f"Neues Abzeichen gutgeschrieben: {md_escape(name)}"
+
+
 def send_examples(now=None):
     """Sends every example with the priority set for its kind.  Returns
     ``(ok, text)``."""
@@ -415,7 +455,8 @@ def send_examples(now=None):
         return False, "Adresse und Token fehlen."
     sent = 0
     for kind, title, message in examples(now):
-        if _enqueue(f"[Beispiel] {title}", message, priority_of(kind)):
+        image = EXAMPLE_BADGE_IMAGE if kind == "badge" else None
+        if _enqueue(f"[Beispiel] {title}", message, priority_of(kind), image):
             sent += 1
     return sent > 0, f"{sent} Beispielmeldungen gesendet."
 

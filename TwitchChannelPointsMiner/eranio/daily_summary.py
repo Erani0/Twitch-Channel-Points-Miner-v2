@@ -311,6 +311,13 @@ def summary(now=None, period="day", current_streaks=None):
     return result
 
 
+def german_date(day, short=False):
+    """``2026-12-19`` -> ``19.12.2026`` (``19.12.`` when short)."""
+
+    value = datetime.strptime(day, "%Y-%m-%d")
+    return value.strftime("%d.%m.") if short else value.strftime("%d.%m.%Y")
+
+
 def _fmt(number):
     return f"{int(number):,}".replace(",", ".")
 
@@ -319,7 +326,11 @@ def message_text(entry):
     """The text of the daily or weekly message for one block."""
 
     weekly = bool(entry.get("weekly"))
-    head = f"Woche {entry['day']} bis {entry['last_day']}" if weekly else entry["day"]
+    head = (
+        f"Woche {german_date(entry['day'], True)} bis {german_date(entry['last_day'])}"
+        if weekly
+        else german_date(entry["day"])
+    )
     lines = [f"Punkte {head}: {_fmt(entry['total'])}"]
     parts = [f"{LABELS[kind]} {_fmt(entry[kind])}" for kind in KINDS if entry.get(kind)]
     if parts:
@@ -388,7 +399,7 @@ def send_weekly(now=None):
     first = shift_day(monday, -7)
     entry = block(first, shift_day(monday, -1), weekly=True)
     entry["vergleich"] = compare(entry)
-    return notify.emit("weekly", message_text(entry), title=f"Wochenübersicht {first}")
+    return notify.emit("weekly", message_text(entry), title=f"Wochenübersicht {german_date(first, True)} bis {german_date(shift_day(monday, -1))}")
 
 
 def send_daily(now=None):
@@ -406,4 +417,4 @@ def send_daily(now=None):
         STATE.dirty = True
     entry = block(key)
     entry["vergleich"] = compare(entry)
-    return notify.emit("daily", message_text(entry), title=f"Tagesübersicht {key}")
+    return notify.emit("daily", message_text(entry), title=f"Tagesübersicht {german_date(key)}")

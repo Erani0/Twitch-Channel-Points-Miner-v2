@@ -269,9 +269,16 @@ def check_badges(now=None):
         return []
     fresh = sorted(current - STATE.known_badges)
     STATE.known_badges |= current
+    images = getattr(twitch, "available_badge_images", None)
+    images = images if isinstance(images, dict) else {}
     for name in fresh:
         daily_summary.record_badge(name, now)
-        notify.emit("badge", f"Neues Abzeichen gutgeschrieben: {name}", dedupe=f"badge:{name}")
+        notify.emit(
+            "badge",
+            notify.badge_text(name),
+            dedupe=f"badge:{name}",
+            image=images.get(name) or images.get(str(name).lower()),
+        )
     return fresh
 
 

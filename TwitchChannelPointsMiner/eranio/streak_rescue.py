@@ -616,6 +616,14 @@ def _candidates(client, now):
     return found
 
 
+def _berlin(timestamp):
+    if not timestamp:
+        return "?"
+    from TwitchChannelPointsMiner.eranio import notify
+
+    return notify._local(timestamp)
+
+
 def _lost(login, entry):
     try:
         from TwitchChannelPointsMiner.eranio import daily_summary, notify
@@ -623,7 +631,7 @@ def _lost(login, entry):
         daily_summary.record_event("lost")
         notify.emit(
             "streak_lost",
-            f"Die Watch-Streak bei {login} ist endgültig verloren: die Frist ist abgelaufen.",
+            f"Kanal: {login}\nEndgültig verloren: die Frist ist abgelaufen.",
             dedupe=f"streak_lost:{login}",
         )
     except Exception:
@@ -696,7 +704,7 @@ def _finish_ok(job, result):
         "streak_rescued",
         "rescued",
         job,
-        f"Die Serie bei {job.login} wurde gerettet (Wert {value if value is not None else job.value}).",
+        f"Kanal: {job.login}, Serie: {value if value is not None else job.value} Streams.\nGerettet.",
     )
     logger.info(
         "Serie bei %s gerettet (Wert %s)",
@@ -760,8 +768,9 @@ def _run_round(twitch, now):
                 "streak_broken",
                 "broken",
                 job,
-                f"Die Watch-Streak bei {job.login} ist abgebrochen (Wert "
-                f"{job.value if job.value is not None else '?'}). Der Miner prüft die Rettung.",
+                f"Kanal: {job.login}, Serie: {job.value if job.value is not None else '?'} Streams.\n"
+                f"Rettung möglich bis {_berlin(job.expires_at)} "
+                "(Europe/Berlin). Der Miner prüft die Rettung.",
             )
         outcome = rescue_job(client, job, contents.get(job.login, Content()), deadline)
         if outcome == "later":
@@ -772,8 +781,8 @@ def _run_round(twitch, now):
                     "streak_failed",
                     "failed",
                     job,
-                    f"Die Serie bei {job.login} ist jetzt nicht rettbar (kein Clip oder VOD). "
-                    "Neuer Versuch im nächsten Stream.",
+                    f"Kanal: {job.login}, Serie: {job.value} Streams.\n"
+                    "Kein Clip und kein VOD gefunden. Neuer Versuch im nächsten Stream.",
                 )
                 logger.warning(
                     "Streak bei %s: keine Rettungsinhalte (Clip oder VOD), versuche es im "
@@ -789,8 +798,8 @@ def _run_round(twitch, now):
                 "streak_failed",
                 "failed",
                 job,
-                f"Die Rettung der Serie bei {job.login} ist fehlgeschlagen. "
-                "Neuer Versuch im nächsten Stream.",
+                f"Kanal: {job.login}, Serie: {job.value} Streams.\n"
+                "Die Rettung ist fehlgeschlagen. Neuer Versuch im nächsten Stream.",
             )
             logger.warning(
                 "Rettung bei %s fehlgeschlagen, versuche es im nächsten Stream", job.login

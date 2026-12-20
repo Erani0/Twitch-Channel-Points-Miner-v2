@@ -668,6 +668,7 @@ class Twitch(object):
         "campaign_names",
         "reward_campaign_ids",
         "available_badge_names",
+        "available_badge_images",
         "completed_badge_campaign_signature_cache",
         "completed_badge_campaign_signature_lock",
         "completed_badge_campaign_signatures_by_id",
@@ -1002,6 +1003,7 @@ class Twitch(object):
         # whenever it lacks personalized claim-state data.
         self.reward_campaign_ids = set()
         self.available_badge_names = None
+        self.available_badge_images = {}
         self.completed_badge_campaign_signature_cache = None
         self.completed_badge_campaign_signature_lock = Lock()
         self.completed_badge_campaign_signatures_by_id = {}
@@ -5442,6 +5444,7 @@ class Twitch(object):
             return self.available_badge_names
 
         available_badge_names = set()
+        available_badge_images = {}
         request = {
             "operationName": "AvailableBadges",
             "query": (
@@ -5467,7 +5470,11 @@ class Twitch(object):
                 title = str(badge.get("title") or "").strip().lower()
                 if title:
                     available_badge_names.add(title)
+                    image = str(badge.get("imageURL") or "").strip()
+                    if image:
+                        available_badge_images[title] = image
 
+            self.available_badge_images = available_badge_images
             self.available_badge_names = available_badge_names
 
             self.__log_drop_check(
