@@ -62,6 +62,7 @@ class WatchdogState:
         self.low_count = 0
         self.good_count = 0
         self.alarm = False
+        self.incident = 0
         self.restarted_at = None
         self.known_badges = None
         self.badge_checked = 0.0
@@ -158,6 +159,7 @@ def evaluate(now):
         STATE.low_count = STATE.low_count + 1 if state == "low" else 0
         if STATE.low_count >= CONFIRM:
             STATE.alarm = True
+            STATE.incident = int(now)
             STATE.good_count = 0
             return "alarm"
         return None
@@ -194,7 +196,9 @@ def step(now=None):
             "bekommt aber kaum Punkte."
         )
         logger.warning("Punkte-Wächter: %s", text)
-        notify.emit("watchdog_alarm", text, dedupe="watchdog_alarm")
+        notify.emit(
+            "watchdog_alarm", text, dedupe="watchdog_alarm", key=f"watchdog_alarm|{STATE.incident}"
+        )
         if restart_wanted(now):
             STATE.restarted_at = now
             notify.emit(
@@ -202,12 +206,15 @@ def step(now=None):
                 "Der Miner wird neu gestartet.",
                 title="Wächter startet neu",
                 dedupe="watchdog_restart",
+                key=f"watchdog_restart|{STATE.incident}",
             )
             _restart()
     elif result == "clear":
         text = "Die Gutschriften fürs Zuschauen kommen wieder an."
         logger.info("Punkte-Wächter: %s", text)
-        notify.emit("watchdog_clear", text, dedupe="watchdog_clear")
+        notify.emit(
+            "watchdog_clear", text, dedupe="watchdog_clear", key=f"watchdog_clear|{STATE.incident}"
+        )
     return result
 
 
@@ -282,6 +289,7 @@ def check_badges(now=None):
             "badge",
             notify.badge_text(name, item, now, markdown=bool(image)),
             dedupe=f"badge:{name}",
+            key=f"badge|{name}",
             image=image,
         )
     return fresh

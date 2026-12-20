@@ -149,6 +149,13 @@ SCHEMA = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS eranio_notify_sent (
+        schluessel TEXT PRIMARY KEY,
+        art TEXT NOT NULL,
+        gesendet_am REAL NOT NULL
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS eranio_daily_report (
         day TEXT NOT NULL,
         streamer TEXT NOT NULL,
@@ -671,6 +678,25 @@ class AnalyticsDB:
 
     def doc_names(self):
         return [r[0] for r in self.reader().execute("SELECT name FROM eranio_docs")]
+
+    # -- sent push messages ----------------------------------------------------
+    def notify_claim(self, key, kind, now=None):
+        """True when the key was new (now remembered), False when it was sent before."""
+
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO eranio_notify_sent (schluessel, art, gesendet_am) "
+                "VALUES (?, ?, ?)",
+                (key, kind, time.time() if now is None else now),
+            )
+            return cursor.rowcount > 0
+
+    def notify_prune(self, keep_seconds, now=None):
+        cutoff = (time.time() if now is None else now) - keep_seconds
+        with self.transaction() as conn:
+            return conn.execute(
+                "DELETE FROM eranio_notify_sent WHERE gesendet_am < ?", (cutoff,)
+            ).rowcount
 
     # -- meta --------------------------------------------------------------
     def get_meta(self, key, default=None):

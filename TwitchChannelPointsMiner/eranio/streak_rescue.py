@@ -633,6 +633,7 @@ def _lost(login, entry):
             "streak_lost",
             f"Kanal: {login}\nEndgültig verloren: die Frist ist abgelaufen.",
             dedupe=f"streak_lost:{login}",
+            key=f"streak_lost|{login}|{int((entry or {}).get('expires_at') or 0)}",
         )
     except Exception:
         logger.debug("Meldung nicht gesendet", exc_info=True)
@@ -693,7 +694,12 @@ def _tell(kind, event, job, text):
         from TwitchChannelPointsMiner.eranio import daily_summary, notify
 
         daily_summary.record_event(event)
-        notify.emit(kind, text, dedupe=f"{kind}:{job.login}:{job.value}")
+        notify.emit(
+            kind,
+            text,
+            dedupe=f"{kind}:{job.login}:{job.value}",
+            key=f"{kind}|{job.key}",
+        )
     except Exception:
         logger.debug("Meldung nicht gesendet", exc_info=True)
 

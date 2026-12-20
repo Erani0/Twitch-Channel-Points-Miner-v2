@@ -271,6 +271,7 @@ def notify_item(item):
         KIND,
         message_text(item, markdown=bool(image)),
         dedupe=f"badge_new:{item['key']}",
+        key=f"badge_new|{item['key']}",
         image=image,
     )
 

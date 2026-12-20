@@ -17,6 +17,7 @@ warning.  Own kinds are separate from the base notifier ``classes/Gotify.py``
 (which sends log events to an endpoint written in the config).
 """
 
+import hashlib
 import logging
 import os
 import queue
@@ -34,6 +35,7 @@ QUEUE_SIZE = 100
 DROP_INTERVAL_SECONDS = 30 * 60
 DEDUPE_SECONDS = 15 * 60
 TEST_PRIORITY = 8
+SENT_KEEP_SECONDS = 30 * 86400
 
 # kind: (switch, priority key, default priority, default title)
 KINDS = {
@@ -80,9 +82,55 @@ class NotifyState:
         self.drops_sent_at = 0.0
         self.handler = None
         self.failures = 0
+        self.sent_keys = {}
+        self.pruned_at = 0.0
 
 
 STATE = NotifyState()
+
+
+# -- sent keys: every message only once, also after a restart -------------------
+def _database():
+    """The analytics database when it is active (table ``eranio_notify_sent``)."""
+
+    try:
+        from TwitchChannelPointsMiner.eranio import analytics_store
+
+        return analytics_store.STATE.db
+    except Exception:
+        return None
+
+
+def claim(key, kind, wall=None):
+    """True when the key is new and now remembered (database, 30 days; memory
+    only while there is no database), False when it was sent before."""
+
+    wall = time.time() if wall is None else wall
+    with STATE.lock:
+        if key in STATE.sent_keys:
+            return False
+        db = _database()
+        if db is not None:
+            try:
+                if wall - STATE.pruned_at > 3600:
+                    STATE.pruned_at = wall
+                    db.notify_prune(SENT_KEEP_SECONDS, wall)
+                if not db.notify_claim(key, kind, wall):
+                    STATE.sent_keys[key] = wall
+                    return False
+            except Exception:
+                logger.debug("Gotify: Zustand nicht in der Datenbank", exc_info=True)
+        STATE.sent_keys[key] = wall
+        for old in [k for k, stamp in STATE.sent_keys.items() if wall - stamp > SENT_KEEP_SECONDS]:
+            del STATE.sent_keys[old]
+        return True
+
+
+def derived_key(kind, title, message):
+    """Stable key for a caller that gives none: kind + title + text."""
+
+    digest = hashlib.sha1(f"{title}\n{message}".encode("utf-8", "replace")).hexdigest()[:16]
+    return f"{kind}|{digest}"
 
 
 # -- settings -----------------------------------------------------------------
@@ -235,22 +283,33 @@ def _enqueue(title, message, priority, image=None):
     return True
 
 
-def emit(kind, message, title=None, dedupe=None, now=None, image=None):
+def emit(kind, message, title=None, dedupe=None, now=None, image=None, key=None):
     """Queue a message of a kind; False when it is off, not configured, a
-    repeat of the same thing within 15 minutes or the queue is full."""
+    repeat or the queue is full.
+
+    ``key`` is the stable identity of the thing reported, with its own data
+    (for example ``streak_broken|login|started_at``): a key is sent once, never
+    again, not even after a restart (kept 30 days in the database).  A new
+    incident of the same channel has other data and is reported again.  Without
+    a key one is built from kind, title and text.  Messages are never merged."""
 
     if kind not in KINDS or not configured() or not switch_on(kind):
         return False
     now = time.monotonic() if now is None else now
+    key = str(key) if key else derived_key(kind, title or KINDS[kind][3], message)
     if dedupe is not None:
         with STATE.lock:
             last = STATE.sent_at.get(dedupe)
             if last is not None and now - last < DEDUPE_SECONDS:
                 return False
+    if not claim(key, kind):
+        return False
+    if dedupe is not None:
+        with STATE.lock:
             STATE.sent_at[dedupe] = now
             if len(STATE.sent_at) > 500:
-                for key in sorted(STATE.sent_at, key=STATE.sent_at.get)[:250]:
-                    del STATE.sent_at[key]
+                for old in sorted(STATE.sent_at, key=STATE.sent_at.get)[:250]:
+                    del STATE.sent_at[old]
     return _enqueue(title or KINDS[kind][3], message, priority_of(kind), image)
 
 
@@ -283,7 +342,7 @@ def flush_drops(now=None):
     text = "\n".join(drop_line(line) for line in lines[:15])
     if len(lines) > 15:
         text += f"\n... und {len(lines) - 15} weitere"
-    ok = emit("drop", text)
+    ok = emit("drop", text, key=derived_key("drop", "", text))
     with STATE.lock:
         STATE.pending_drops.clear()
         STATE.drops_sent_at = now
@@ -315,6 +374,7 @@ class EventHandler(logging.Handler):
                     "Twitch hat die gespeicherte Anmeldung abgelehnt. Der Miner startet "
                     "neu und braucht eine neue Anmeldung (Aktivierungscode im Log).",
                     dedupe="login_invalid",
+                    key=f"login_invalid|{_today()}",
                 )
         except Exception:
             pass
@@ -333,6 +393,14 @@ def start(miner):
 
 
 # -- examples ---------------------------------------------------------------------
+def _today():
+    from datetime import datetime
+
+    from TwitchChannelPointsMiner.eranio import daily_summary
+
+    return datetime.now(daily_summary.zone()).strftime("%Y-%m-%d")
+
+
 def _local(timestamp):
     from datetime import datetime
 

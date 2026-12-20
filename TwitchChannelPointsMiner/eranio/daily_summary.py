@@ -399,7 +399,7 @@ def send_weekly(now=None):
     first = shift_day(monday, -7)
     entry = block(first, shift_day(monday, -1), weekly=True)
     entry["vergleich"] = compare(entry)
-    return notify.emit("weekly", message_text(entry), title=f"Wochenübersicht {german_date(first, True)} bis {german_date(shift_day(monday, -1))}")
+    return notify.emit("weekly", message_text(entry), key=f"weekly|{monday}", title=f"Wochenübersicht {german_date(first, True)} bis {german_date(shift_day(monday, -1))}")
 
 
 def send_daily(now=None):
@@ -417,4 +417,4 @@ def send_daily(now=None):
         STATE.dirty = True
     entry = block(key)
     entry["vergleich"] = compare(entry)
-    return notify.emit("daily", message_text(entry), title=f"Tagesübersicht {german_date(key)}")
+    return notify.emit("daily", message_text(entry), key=f"daily|{key}", title=f"Tagesübersicht {german_date(key)}")
