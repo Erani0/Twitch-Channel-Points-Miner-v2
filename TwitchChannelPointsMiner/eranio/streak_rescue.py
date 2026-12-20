@@ -612,7 +612,22 @@ def _candidates(client, now):
             found.setdefault(login, str(entry["channel_id"]))
         elif not wants_next_stream(login, now):
             clear_next_stream(login)
+            _lost(login, entry)
     return found
+
+
+def _lost(login, entry):
+    try:
+        from TwitchChannelPointsMiner.eranio import daily_summary, notify
+
+        daily_summary.record_event("lost")
+        notify.emit(
+            "streak_lost",
+            f"Die Watch-Streak bei {login} ist endgültig verloren: die Frist ist abgelaufen.",
+            dedupe=f"streak_lost:{login}",
+        )
+    except Exception:
+        logger.debug("Meldung nicht gesendet", exc_info=True)
 
 
 def _active_again(client, job):
@@ -663,8 +678,26 @@ def rescue_job(client, job, content, deadline):
     return "failed"
 
 
+def _tell(kind, event, job, text):
+    """Counts the event for the day figures and sends the push message; never
+    raises and never waits (the sending has its own queue)."""
+    try:
+        from TwitchChannelPointsMiner.eranio import daily_summary, notify
+
+        daily_summary.record_event(event)
+        notify.emit(kind, text, dedupe=f"{kind}:{job.login}:{job.value}")
+    except Exception:
+        logger.debug("Meldung nicht gesendet", exc_info=True)
+
+
 def _finish_ok(job, result):
     value = result.get("value")
+    _tell(
+        "streak_rescued",
+        "rescued",
+        job,
+        f"Die Serie bei {job.login} wurde gerettet (Wert {value if value is not None else job.value}).",
+    )
     logger.info(
         "Serie bei %s gerettet (Wert %s)",
         job.login,
@@ -723,11 +756,25 @@ def _run_round(twitch, now):
                 job.value if job.value is not None else "?",
                 streak.format_local(job.expires_at) if job.expires_at else "?",
             )
+            _tell(
+                "streak_broken",
+                "broken",
+                job,
+                f"Die Watch-Streak bei {job.login} ist abgebrochen (Wert "
+                f"{job.value if job.value is not None else '?'}). Der Miner prüft die Rettung.",
+            )
         outcome = rescue_job(client, job, contents.get(job.login, Content()), deadline)
         if outcome == "later":
             continue
         if outcome == "nothing":
             if mark_next_stream(job.login, job.channel_id, job.expires_at):
+                _tell(
+                    "streak_failed",
+                    "failed",
+                    job,
+                    f"Die Serie bei {job.login} ist jetzt nicht rettbar (kein Clip oder VOD). "
+                    "Neuer Versuch im nächsten Stream.",
+                )
                 logger.warning(
                     "Streak bei %s: keine Rettungsinhalte (Clip oder VOD), versuche es im "
                     "nächsten Stream (Vorrang beim Zuschauen)",
@@ -738,6 +785,13 @@ def _run_round(twitch, now):
             STATE.tried.add(job.key)
             _save()
         if outcome == "failed":
+            _tell(
+                "streak_failed",
+                "failed",
+                job,
+                f"Die Rettung der Serie bei {job.login} ist fehlgeschlagen. "
+                "Neuer Versuch im nächsten Stream.",
+            )
             logger.warning(
                 "Rettung bei %s fehlgeschlagen, versuche es im nächsten Stream", job.login
             )

@@ -10,6 +10,29 @@
         watch_streak_max_parallel: 'Streaks gleichzeitig',
         watch_streak_min_offline_seconds: 'Offline-Zeit für neuen Stream (Sekunden)',
         streams_watched: 'Streams gleichzeitig',
+        gotify_url: 'Gotify-Adresse (z. B. https://gotify.example.de)',
+        gotify_token: 'Gotify-App-Token',
+        gotify_daily_time: 'Uhrzeit der Tagesübersicht (HH:MM, Europe/Berlin)',
+        gotify_login: 'Meldung: Twitch-Anmeldung ungültig',
+        gotify_watchdog: 'Meldung: Punkte-Wächter (Alarm und Entwarnung)',
+        gotify_streak: 'Meldung: Watch-Streak (abgebrochen, gerettet, verloren)',
+        gotify_badge: 'Meldung: neues Abzeichen',
+        gotify_drop: 'Meldung: Drops gutgeschrieben (höchstens alle 30 Minuten)',
+        gotify_daily: 'Meldung: Tagesübersicht',
+        gotify_weekly: 'Meldung: Wochenübersicht (montags)',
+        gotify_priority_login: 'Priorität: Anmeldung ungültig',
+        gotify_priority_watchdog: 'Priorität: Wächter-Alarm',
+        gotify_priority_watchdog_clear: 'Priorität: Wächter-Entwarnung',
+        gotify_priority_streak_broken: 'Priorität: Watch-Streak abgebrochen',
+        gotify_priority_streak_failed: 'Priorität: Rettung nicht möglich',
+        gotify_priority_streak_lost: 'Priorität: Watch-Streak verloren',
+        gotify_priority_streak_rescued: 'Priorität: Watch-Streak gerettet',
+        gotify_priority_badge: 'Priorität: neues Abzeichen',
+        gotify_priority_drop: 'Priorität: Drops',
+        gotify_priority_daily: 'Priorität: Tagesübersicht',
+        gotify_priority_weekly: 'Priorität: Wochenübersicht',
+        watchdog: 'Punkte-Wächter einschalten',
+        watchdog_restart: 'Bei Alarm den Miner selbst neu starten (höchstens alle 6 Stunden)',
         health_check: 'Gesundheitsprüfung für externe Überwachung',
         health_token: 'Token der Gesundheitsprüfung (besser als Umgebungsvariable)',
         health_stale_hours: 'Keine Punkte seit (Stunden) gilt als veraltet',
@@ -82,7 +105,23 @@
         SUBSCRIBED: 'Abonnierte Kanäle', POINTS_ASCENDING: 'Wenigste Punkte zuerst', POINTS_DESCENDING: 'Meiste Punkte zuerst',
         STREAK_LENGTH_ASCENDING: 'Kürzeste Streak zuerst', STREAK_LENGTH_DESCENDING: 'Längste Streak zuerst'
     };
+    var PRIORITY_HINT = 'Wichtigkeit von 0 bis 10: 0 = keine Benachrichtigung (nur in der Liste), 1 bis 3 = leise, 4 bis 7 = normal, 8 bis 10 = hoch mit Pop-up.';
     var HINTS = {
+        gotify_url: 'Ohne Adresse und Token wird nichts gesendet. Es werden nur wichtige Dinge gemeldet, keine Erfolge.',
+        gotify_token: 'Wird nie angezeigt. Leer lassen, um den gespeicherten Token zu behalten.',
+        gotify_daily_time: 'Einmal täglich, mit den Zahlen des Vortags.',
+        watchdog: 'Prüft, ob beim Zuschauen Punkte ankommen. Meldet nur einen Alarm je Vorfall und die Entwarnung.',
+        gotify_priority_login: PRIORITY_HINT,
+        gotify_priority_watchdog: PRIORITY_HINT,
+        gotify_priority_watchdog_clear: PRIORITY_HINT,
+        gotify_priority_streak_broken: PRIORITY_HINT,
+        gotify_priority_streak_failed: PRIORITY_HINT,
+        gotify_priority_streak_lost: PRIORITY_HINT,
+        gotify_priority_streak_rescued: PRIORITY_HINT,
+        gotify_priority_badge: PRIORITY_HINT,
+        gotify_priority_drop: PRIORITY_HINT,
+        gotify_priority_daily: PRIORITY_HINT,
+        gotify_priority_weekly: PRIORITY_HINT,
         streams_watched: 'Kanäle für Punkte und Streaks. Der Drop-Platz kommt immer noch dazu.',
         auto_discover_drops: 'Sucht selbst Kanäle mit laufenden Drop-Kampagnen.',
         watch_streak_max_parallel: 'Wie viele Streaks gleichzeitig geprüft werden.',
@@ -99,15 +138,19 @@
     };
     var TABS = [
         ['overview', 'Übersicht', 'fa-home'],
-        ['streamers', 'Streamer', 'fa-users'],
-        ['watching', 'Zuschauen', 'fa-eye'],
-        ['drops', 'Drops und Kategorien', 'fa-gift'],
-        ['droporder', 'Drop-Reihenfolge', 'fa-sort-amount-down'],
+        ['account', 'Allgemein und Zugang', 'fa-user-shield'],
+        ['streamers', 'Streamer und Kanäle', 'fa-users'],
+        ['points', 'Punkte und Streaks', 'fa-eye'],
+        ['drops', 'Drops und Abzeichen', 'fa-gift'],
         ['bets', 'Wetten', 'fa-coins'],
         ['notifications', 'Benachrichtigungen', 'fa-bell'],
-        ['logging', 'Protokoll', 'fa-file-alt'],
-        ['account', 'Konto', 'fa-user-shield']
+        ['watchdog', 'Wächter', 'fa-heartbeat'],
+        ['display', 'Anzeige und Gäste', 'fa-desktop'],
+        ['logging', 'Protokolle', 'fa-file-alt'],
+        ['system', 'System', 'fa-server']
     ];
+    var SYSTEM_KEYS = ['health_check', 'health_token', 'health_stale_hours', 'storage', 'trusted_proxies'];
+    var WATCHDOG_KEYS = ['watchdog', 'watchdog_restart'];
     var activeTab = 'overview';
     var streamerFilter = '';
     try { activeTab = localStorage.getItem('settingsTab') || 'overview'; } catch (error) { activeTab = 'overview'; }
@@ -187,6 +230,8 @@
         ]);
     }
 
+    var secretSet = {};
+
     function fieldInput(name, definition, value) {
         var input;
         var label = LABELS[name] || name;
@@ -204,7 +249,11 @@
             });
             return el('label', { class: 'settings-field' }, [el('span', { text: label }), el('div', { class: 'select is-fullwidth' }, [input]), hint(name)]);
         }
-        if (definition.type === 'text') {
+        if (definition.type === 'secret') {
+            input = el('input', { type: 'password', class: 'input', 'data-name': name, value: '', autocomplete: 'new-password', placeholder: secretSet[name] ? 'gesetzt' : '' });
+            return el('label', { class: 'settings-field' }, [el('span', { text: label }), input, hint(name)]);
+        }
+        if (definition.type === 'text' || definition.type === 'url' || definition.type === 'time') {
             input = el('input', { type: 'text', class: 'input', 'data-name': name, value: value || '' });
             return el('label', { class: 'settings-field' }, [el('span', { text: label }), input, hint(name)]);
         }
@@ -627,10 +676,10 @@
         var betText = betsOn ? 'An' : (betStreamers ? 'Aus, bei ' + betStreamers + ' Streamern an' : 'Aus');
         var cards = el('div', { class: 'settings-stats' }, [
             statCard('Wetten', betText, betsOn || betStreamers ? 'warn' : 'ok', 'bets'),
-            statCard('Streams gleichzeitig', String(extras.miner.streams_watched) + ' + Drop-Platz', null, 'watching'),
-            statCard('Chat-Anwesenheit', CHAT[extras.defaults.chat] || extras.defaults.chat, extras.defaults.chat === 'NEVER' ? 'ok' : 'warn', 'watching'),
+            statCard('Streams gleichzeitig', String(extras.miner.streams_watched) + ' + Drop-Platz', null, 'points'),
+            statCard('Chat-Anwesenheit', CHAT[extras.defaults.chat] || extras.defaults.chat, extras.defaults.chat === 'NEVER' ? 'ok' : 'warn', 'points'),
             statCard('Drops automatisch suchen', extras.eranio.auto_discover_drops ? 'An' : 'Aus', null, 'drops'),
-            statCard('Streaks gleichzeitig', String(extras.eranio.watch_streak_max_parallel || 1), null, 'watching'),
+            statCard('Streaks gleichzeitig', String(extras.eranio.watch_streak_max_parallel || 1), null, 'points'),
             statCard('Streamer in der Liste', String(settings.streamers.length), null, 'streamers')
         ]);
         return [section('Auf einen Blick', null, [cards]), sourceBar()];
@@ -872,12 +921,44 @@
             'Das Design (dunkel oder hell) gilt für alle Besucher und die Einstellungsseite, es wirkt nach dem Neuladen der Seite. Gastansicht: Was Besucher ohne Anmeldung sehen. Ohne eigene Angabe: vollständige Kanalliste, keine Punktzahlen, nur die letzten 24 Stunden, keine Streaks. Drops, Anmerkungen und Logs sehen Gäste nie. Angemeldet (hier über die Einstellungsseite) ist alles vollständig. Bei Auswahl bekommt jeder Besucher bei jedem Seitenaufruf eine neue Auswahl.');
     }
 
+    function messageSection(spec, settings) {
+        var values = settings.extras.notify || {};
+        secretSet = { gotify_token: values.gotify_token_set === true };
+        var section = groupSection('Meldungen über Gotify', 'live', 'update_notify', spec.update_notify, values, WATCHDOG_KEYS, null,
+            'Nur Wichtiges wird gemeldet: Anmeldung ungültig, Watch-Streak (abgebrochen, gerettet, verloren), neue Abzeichen, Drops, Punkte-Wächter und eine Tagesübersicht. Jede Art lässt sich ausschalten und bekommt eine eigene Priorität.');
+        var actions = section.querySelector('.settings-actions');
+        actions.appendChild(el('button', {
+            class: 'button', type: 'button', text: 'Testnachricht senden (Priorität 8)', onclick: function () {
+                api('POST', '/settings/api/gotify/test').then(function (data) { toast(data.message, false); }).catch(function (error) { toast(error.message, true); });
+            }
+        }));
+        actions.appendChild(el('button', {
+            class: 'button', type: 'button', text: 'Beispiele senden', onclick: function () {
+                api('POST', '/settings/api/gotify/examples').then(function (data) { toast(data.message, false); }).catch(function (error) { toast(error.message, true); });
+            }
+        }));
+        if (secretSet.gotify_token) {
+            actions.appendChild(el('button', {
+                class: 'button', type: 'button', text: 'Token entfernen', onclick: function () {
+                    save({ action: 'update_notify', values: { gotify_token: null } });
+                }
+            }));
+        }
+        return section;
+    }
+
+    function subset(spec, keys) {
+        var result = {};
+        keys.forEach(function (name) { if (spec[name]) { result[name] = spec[name]; } });
+        return result;
+    }
+
     function tabContent(name, settings, spec) {
         if (name === 'overview') { return overviewSection(settings); }
         if (name === 'streamers') { return [streamerSection(settings, spec)]; }
-        if (name === 'watching') {
+        if (name === 'points') {
             var priority = priorityEditor(spec.update_eranio, settings.extras.eranio.priority);
-            var eranioSection = groupSection('Auswahl und Streaks', 'restart', 'update_eranio', spec.update_eranio, settings.extras.eranio, ['priority', 'hide_channels_for_guests'].concat(GUEST_KEYS), [el('div', { class: 'settings-subtitle', text: LABELS.priority }), priority], 'Welche Kanäle der Miner bevorzugt und wie Streaks geprüft werden.');
+            var eranioSection = groupSection('Auswahl und Streaks', 'restart', 'update_eranio', spec.update_eranio, settings.extras.eranio, ['priority', 'hide_channels_for_guests', 'show_logs'].concat(GUEST_KEYS, SYSTEM_KEYS), [el('div', { class: 'settings-subtitle', text: LABELS.priority }), priority], 'Welche Kanäle der Miner bevorzugt und wie Streaks geprüft werden. Die Serienrettung (Clip oder VOD) stellst du hier ein.');
             eranioSection.querySelector('.settings-actions button').onclick = function () {
                 var values = collect(eranioSection.querySelector('.settings-grid'), spec.update_eranio);
                 values.priority = priority.getOrder();
@@ -885,21 +966,29 @@
             };
             var transportSpec = { watch_event_transport: spec.update_mine.watch_event_transport };
             return [
-                groupSection('Versandweg der Zuschauzeit', 'restart', 'update_mine', transportSpec, settings.extras.mine, null, null, 'Wie die Zuschauzeit an Twitch gemeldet wird.'),
-                groupSection('Miner', 'restart', 'update_miner', spec.update_miner, settings.extras.miner, null, null, null),
                 eranioSection,
-                guestSection(spec, settings),
+                groupSection('Versandweg der Zuschauzeit', 'restart', 'update_mine', transportSpec, settings.extras.mine, null, null, 'Wie die Zuschauzeit an Twitch gemeldet wird.'),
                 groupSection('Standard für alle Streamer', 'restart', 'update_defaults', spec.update_defaults, settings.extras.defaults, ['make_predictions'], null, 'Gilt für jeden Streamer ohne eigene Angabe. Wetten stellst du im Reiter Wetten ein.')
             ];
         }
-        if (name === 'drops') {
-            return [categorySection(settings), groupSection('Drops und Abzeichen', 'live', 'update_mine', spec.update_mine, settings.extras.mine, ['watch_event_transport'], null, 'Die Wildcard-Werte gelten sofort, die übrigen nach dem nächsten Neustart.')];
+        if (name === 'account') {
+            return [androidSection(settings), groupSection('Miner', 'restart', 'update_miner', spec.update_miner, settings.extras.miner, null, null, null)];
         }
-        if (name === 'droporder') { return [dropOrderSection()]; }
+        if (name === 'drops') {
+            return [categorySection(settings), groupSection('Drops und Abzeichen', 'live', 'update_mine', spec.update_mine, settings.extras.mine, ['watch_event_transport'], null, 'Die Wildcard-Werte gelten sofort, die übrigen nach dem nächsten Neustart.'), dropOrderSection()];
+        }
         if (name === 'bets') { return betSection(settings, spec); }
-        if (name === 'notifications') { return [notificationSection(settings)]; }
-        if (name === 'logging') { return loggingSection(settings, spec); }
-        if (name === 'account') { return [androidSection(settings), databaseSection(), reportsSection()]; }
+        if (name === 'notifications') { return [messageSection(spec, settings), notificationSection(settings)]; }
+        if (name === 'watchdog') {
+            var values = settings.extras.notify || {};
+            return [groupSection('Punkte-Wächter', 'live', 'update_notify', subset(spec.update_notify, WATCHDOG_KEYS), values, null, null,
+                'Prüft, ob beim Zuschauen Punkte ankommen: Erwartet werden etwa 11 Gutschriften je Stunde und geschautem Kanal (höchstens 2 Kanäle zählen). Kommen über eine Stunde weniger als ein Viertel an, gibt es einen Alarm, bei Erholung eine Entwarnung. Ohne live geschauten Kanal gibt es nie einen Alarm. Die Meldungen schaltest du unter Benachrichtigungen ein.')];
+        }
+        if (name === 'display') { return [guestSection(spec, settings), groupSection('Logs im Dashboard', 'live', 'update_eranio', subset(spec.update_eranio, ['show_logs']), settings.extras.eranio, null, null, null)]; }
+        if (name === 'logging') { return loggingSection(settings, spec).concat([reportsSection()]); }
+        if (name === 'system') {
+            return [groupSection('System', 'restart', 'update_eranio', subset(spec.update_eranio, SYSTEM_KEYS), settings.extras.eranio, null, null, 'Statistik-Speicher, Gesundheitsprüfung und vertrauenswürdige Proxys.'), databaseSection()];
+        }
         return [];
     }
 
@@ -915,8 +1004,13 @@
                 el('i', { class: 'fas ' + tab[2] }), el('span', { text: tab[1] })
             ]);
         }));
+        var picker = el('select', { class: 'settings-nav-select', 'aria-label': 'Bereich wählen', onchange: function () { selectTab(this.value); } }, TABS.map(function (tab) {
+            var option = el('option', { value: tab[0], text: tab[1] });
+            if (tab[0] === activeTab) { option.selected = true; }
+            return option;
+        }));
         var content = el('div', { class: 'settings-content' }, tabContent(activeTab, view.settings, view.spec));
-        root.appendChild(el('div', { class: 'settings-layout' }, [nav, content]));
+        root.appendChild(el('div', { class: 'settings-layout' }, [el('div', { class: 'settings-nav-wrap' }, [picker, nav]), content]));
     }
 
     function showLogin() {

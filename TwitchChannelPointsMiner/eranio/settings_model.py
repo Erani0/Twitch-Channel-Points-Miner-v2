@@ -2,6 +2,9 @@ import ast
 import stat
 from pathlib import Path
 
+from TwitchChannelPointsMiner.eranio import notify
+from TwitchChannelPointsMiner.eranio.daily_summary import DEFAULT_TIME as notify_daily_default
+
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.entities.Bet import DelayMode, Strategy
 from TwitchChannelPointsMiner.classes.Settings import Priority
@@ -77,6 +80,18 @@ ERANIO_SPEC = {
     "trusted_proxies": ("text", None),
     "design": ("choice", ("dark", "light"), "dark"),
 }
+NOTIFY_SPEC = {
+    "gotify_url": ("url", None),
+    "gotify_token": ("secret", None),
+    "gotify_daily_time": ("time", notify_daily_default),
+    "watchdog": ("bool", True),
+    "watchdog_restart": ("bool", False),
+}
+for _switch in notify.SWITCHES:
+    NOTIFY_SPEC[_switch] = ("bool", True)
+for _kind in notify.KINDS.values():
+    NOTIFY_SPEC[_kind[1]] = ("int", 0, 10, _kind[2])
+SECRET_KEYS = ("gotify_token",)
 ERANIO_BLOCK = "ERANIO_CONFIG"
 BACKUP_SUFFIX = ".eranio.bak"
 LOGGER_SPEC = {
@@ -124,6 +139,7 @@ STREAMER_EXTRA_SPEC = {"watch_streak": ("bool", True)}
 SPECS = {
     "update_miner": MINER_SPEC,
     "update_eranio": ERANIO_SPEC,
+    "update_notify": NOTIFY_SPEC,
     "update_logger": LOGGER_SPEC,
     "update_defaults": DEFAULTS_SPEC,
     "update_bet": BET_SPEC,
@@ -163,6 +179,26 @@ def spec_for_ui():
     return ui
 
 
+def render_text_kind(name, kind, value):
+    if value in (None, ""):
+        return "None"
+    if not isinstance(value, str) or "\n" in value or "\r" in value:
+        raise ConfigEditError(f"{name} ist ungültig.")
+    value = value.strip()
+    if kind == "url":
+        if len(value) > 300 or not value.lower().startswith(("http://", "https://")):
+            raise ConfigEditError(f"{name} muss mit http:// oder https:// beginnen.")
+    elif kind == "secret":
+        if len(value) > 300 or " " in value:
+            raise ConfigEditError(f"{name} ist ungültig.")
+    elif kind == "time":
+        from TwitchChannelPointsMiner.eranio.daily_summary import valid_time
+
+        if not valid_time(value):
+            raise ConfigEditError(f"{name} muss die Form HH:MM haben.")
+    return repr(value)
+
+
 def render_value(name, definition, value):
     kind = definition[0]
     if kind == "bool":
@@ -189,6 +225,8 @@ def render_value(name, definition, value):
         if not isinstance(value, str) or len(value) > 100 or "\n" in value:
             raise ConfigEditError(f"{name} ist ungültig.")
         return repr(value), None
+    if kind in ("url", "secret", "time"):
+        return render_text_kind(name, kind, value), None
     if kind == "enum":
         _, statement = ENUMS[definition[1]]
         if value not in enum_choices(definition[1]):
@@ -221,6 +259,8 @@ def validate_values(spec, values):
     rendered = {}
     imports = []
     for name, value in values.items():
+        if spec[name][0] == "secret" and value == "":
+            continue
         text, statement = render_value(name, spec[name], value)
         rendered[name] = text
         if statement:
@@ -371,6 +411,10 @@ def apply_extra(config_path, payload):
         rendered, imports = validate_values(ERANIO_SPEC, values)
         ensure_imports(config_path, imports)
         write_eranio_block(config_path, rendered)
+    elif action == "update_notify":
+        rendered, imports = validate_values(NOTIFY_SPEC, values)
+        if rendered:
+            write_eranio_block(config_path, rendered)
     elif action == "update_logger":
         rendered, imports = validate_values(LOGGER_SPEC, values)
         write_keywords(config_path, locate_logger, rendered)
@@ -460,9 +504,15 @@ def read_extras(config_path):
         value = parsed.get("watch_streak") if isinstance(parsed, dict) else None
         watch_streak[name] = value
     eranio = _simple_value(_assignment(tree, ERANIO_BLOCK)) or {}
+    notify_values = with_defaults(NOTIFY_SPEC, eranio)
+    for name in SECRET_KEYS:
+        # Never given back: the page only learns whether a value is set.
+        notify_values[name + "_set"] = bool(notify_values.get(name))
+        notify_values[name] = ""
     return {
         "miner": with_defaults(MINER_SPEC, miner),
         "eranio": with_defaults(ERANIO_SPEC, eranio),
+        "notify": notify_values,
         "logger": with_defaults(LOGGER_SPEC, logger_settings),
         "defaults": with_defaults(DEFAULTS_SPEC, defaults),
         "bet": with_defaults(BET_SPEC, bet),

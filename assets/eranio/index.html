@@ -86,10 +86,11 @@
                     </div>
                 </div>
                 {% endif %}
-                {% if not hide_drops %}
+                {% if not hide_drops or show_overview %}
                 <div class="view-switch">
                     <button class="button is-active" id="switch-charts">Diagramme</button>
-                    <button class="button" id="switch-drops">Drops</button>
+                    {% if not hide_drops %}<button class="button" id="switch-drops">Drops</button>{% endif %}
+                    {% if show_overview %}<button class="button" id="switch-overview">Übersicht</button>{% endif %}
                 </div>
                 {% endif %}
             </div>
@@ -180,6 +181,17 @@
         </section>
         {% endif %}
 
+        {% if show_overview %}
+        <!-- Overview (day and week), only for the signed in owner -->
+        <section class="overview-section" id="overview-panel">
+            <div class="overview-tools">
+                <button class="button is-active" id="overview-day" type="button">Tag</button>
+                <button class="button" id="overview-week" type="button">Woche</button>
+            </div>
+            <div id="overview-content" class="overview-content"></div>
+        </section>
+        {% endif %}
+
         <!-- Terminal Live Log Output Panel -->
         {% if show_logs %}
         <section class="log-section" id="log-panel">
@@ -217,6 +229,12 @@
             <button class="mobile-nav-btn" id="btn-tab-drops" onclick="switchMobileTab('drops', this)">
                 <i class="fas fa-gift"></i>
                 <span>Drops</span>
+            </button>
+            {% endif %}
+            {% if show_overview %}
+            <button class="mobile-nav-btn" id="btn-tab-overview" onclick="switchMobileTab('overview', this)">
+                <i class="fas fa-chart-pie"></i>
+                <span>Übersicht</span>
             </button>
             {% endif %}
             {% if show_logs %}

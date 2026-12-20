@@ -85,6 +85,7 @@ TwitchChannelPointsMiner/eranio/code_manifest.txt
 TwitchChannelPointsMiner/eranio/compat.py
 TwitchChannelPointsMiner/eranio/config_file.py
 TwitchChannelPointsMiner/eranio/daily_reports.py
+TwitchChannelPointsMiner/eranio/daily_summary.py
 TwitchChannelPointsMiner/eranio/dashboard.py
 TwitchChannelPointsMiner/eranio/drops.py
 TwitchChannelPointsMiner/eranio/export.py
@@ -93,6 +94,7 @@ TwitchChannelPointsMiner/eranio/git_config.py
 TwitchChannelPointsMiner/eranio/guest.py
 TwitchChannelPointsMiner/eranio/health.py
 TwitchChannelPointsMiner/eranio/launcher.py
+TwitchChannelPointsMiner/eranio/notify.py
 TwitchChannelPointsMiner/eranio/online_check.py
 TwitchChannelPointsMiner/eranio/points.py
 TwitchChannelPointsMiner/eranio/pubsub_scope.py
@@ -112,6 +114,7 @@ TwitchChannelPointsMiner/eranio/templates/config.py
 TwitchChannelPointsMiner/eranio/templates/run.py
 TwitchChannelPointsMiner/eranio/thread_census.py
 TwitchChannelPointsMiner/eranio/upgrade.py
+TwitchChannelPointsMiner/eranio/watchdog.py
 TwitchChannelPointsMiner/history/__init__.py
 TwitchChannelPointsMiner/history/backfill.py
 TwitchChannelPointsMiner/history/importer.py

@@ -725,7 +725,7 @@ def guest_policy(path, method):
     | route | guest |
     | /, static, /session, /login, /update_info, /import_status | allowed (the page hides the sections) |
     | /drops | 403 with hide_drops_for_guests |
-    | /watching, /now_watching | always 403 |
+    | /watching, /now_watching, /daily_summary | always 403 |
     | /streamers (list) | per guest_channel_list (off: empty, selection, full), no former channels |
     | /json/<name> | 403 with list off or a channel outside the guest's selection; range, points, streaks per guest view |
     | /json_all | always 403 |
@@ -742,7 +742,7 @@ def guest_policy(path, method):
         return refused
     if path == "/drops" and hide_drops_for_guests():
         return refused
-    if path in ("/watching", "/now_watching", "/json_all"):
+    if path in ("/watching", "/now_watching", "/json_all", "/daily_summary"):
         return refused
     if path.startswith("/json/"):
         mode = guest_view()["list"]
@@ -816,6 +816,7 @@ def install(app, server):
             guest_mode=guest.STATE.enabled,
             guest=guest.is_guest(),
             hide_drops=guest.is_guest() and hide_drops_for_guests(),
+            show_overview=not is_guest,
             hide_channels=is_guest and view["list"] == "off",
             dark=design_dark(),
             guest_view={
@@ -975,6 +976,21 @@ def install(app, server):
     def watching_view():
         return json_response(now_watching_overview())
 
+    def daily_view():
+        # The numbers exist only for the signed in owner: checked here again
+        # in case the route guard is ever changed.
+        if guest.is_guest():
+            return json_response({"error": "Please sign in."}, 403)
+        from TwitchChannelPointsMiner.eranio import daily_summary
+
+        streaks = {
+            login: track.value
+            for login, track in streak.STATE.tracks.items()
+            if track.value is not None and not track.gave_up
+        }
+        period = request.args.get("period", "day")
+        return json_response(daily_summary.summary(period=period, current_streaks=streaks))
+
     def update_view():
         return json_response(update_info())
 
@@ -995,3 +1011,4 @@ def install(app, server):
     app.add_url_rule("/drops", "eranio_drops", drops_view, methods=["GET"])
     app.add_url_rule("/watching", "eranio_watching", watching_view, methods=["GET"])
     app.add_url_rule("/update_info", "eranio_update", update_view, methods=["GET"])
+    app.add_url_rule("/daily_summary", "eranio_daily_summary", daily_view, methods=["GET"])

@@ -279,6 +279,24 @@ def install(app, server, password, miner_info=None):
             status if status in (200, 409) else 502,
         )
 
+    def gotify_test():
+        denied = require()
+        if denied:
+            return denied
+        from TwitchChannelPointsMiner.eranio import notify
+
+        ok, text = notify.send_test()
+        return json_response({"message": text} if ok else {"error": text}, 200 if ok else 409)
+
+    def gotify_examples():
+        denied = require()
+        if denied:
+            return denied
+        from TwitchChannelPointsMiner.eranio import notify
+
+        ok, text = notify.send_examples()
+        return json_response({"message": text} if ok else {"error": text}, 200 if ok else 409)
+
     def android_submit():
         denied = require()
         if denied:
@@ -409,6 +427,18 @@ def install(app, server, password, miner_info=None):
         "/settings/api/notifications/<string:provider>/test",
         "eranio_settings_notification_test",
         notification_test,
+        methods=["POST"],
+    )
+    app.add_url_rule(
+        "/settings/api/gotify/test",
+        "eranio_settings_gotify_test",
+        gotify_test,
+        methods=["POST"],
+    )
+    app.add_url_rule(
+        "/settings/api/gotify/examples",
+        "eranio_settings_gotify_examples",
+        gotify_examples,
         methods=["POST"],
     )
     app.add_url_rule(

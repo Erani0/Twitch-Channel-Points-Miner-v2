@@ -24,6 +24,7 @@ from TwitchChannelPointsMiner.eranio import (
     streak_history,
     streak_rescue,
     thread_census,
+    watchdog,
 )
 from TwitchChannelPointsMiner.eranio.streak_cache import migrate_old_cache
 from TwitchChannelPointsMiner.eranio.git_config import dedupe_git_safe_directories
@@ -155,6 +156,10 @@ class TwitchChannelPointsMiner(BaseMiner):
 
         quiet.install()
         analytics_hooks.install()
+        try:
+            watchdog.install()
+        except Exception:
+            logger.debug("Wächter-Anbindung fehlgeschlagen", exc_info=True)
         with analytics_hooks.migration_replaced(BaseMiner):
             super().__init__(
                 username,
@@ -334,6 +339,7 @@ class TwitchChannelPointsMiner(BaseMiner):
         health.start(self)
         streak_history.start(self)
         streak_rescue.start(self)
+        watchdog.start(self)
         export.start(self)
         try:
             return super().mine(
@@ -346,4 +352,5 @@ class TwitchChannelPointsMiner(BaseMiner):
             )
         finally:
             export.finish(self)
+            watchdog.finish()
             analytics_store.shutdown()

@@ -207,8 +207,9 @@ function switchMobileTab(tabName, btn) {
     $('#streamers-sidebar-panel').removeClass('mobile-show');
     $('#log-panel').removeClass('mobile-show');
     $('#drops-panel').removeClass('mobile-show');
+    $('#overview-panel').removeClass('mobile-show');
 
-    if (tabName === 'logs' || tabName === 'drops') {
+    if (tabName === 'logs' || tabName === 'drops' || tabName === 'overview') {
         $('.hud-layout').hide();
         $('.hud-toolbar').hide();
         if (tabName === 'logs') {
@@ -218,6 +219,10 @@ function switchMobileTab(tabName, btn) {
                 isLogCheckboxChecked = true;
                 getLog();
             }
+        } else if (tabName === 'overview') {
+            $('#watching-box').hide();
+            $('#overview-panel').addClass('mobile-show');
+            loadOverview();
         } else {
             $('#watching-box').show();
             $('#drops-panel').addClass('mobile-show');
@@ -1137,12 +1142,76 @@ function loadWatching() {
     });
 }
 
+var overviewPeriod = 'day';
+
+function overviewNumber(value) {
+    return Number(value || 0).toLocaleString('de-DE');
+}
+
+function overviewBlock(entry, labels, week) {
+    var box = el('div', 'overview-card');
+    var range = entry.last_day && entry.last_day !== entry.day ? entry.day + ' bis ' + entry.last_day : entry.day;
+    box.appendChild(el('div', 'overview-card-title', (entry.label || '') + ' (' + range + ')'));
+    box.appendChild(el('div', 'overview-total', overviewNumber(entry.total) + ' Punkte'));
+    ['watch', 'claim', 'streak', 'raid', 'other'].forEach(function (kind) {
+        if (entry[kind]) box.appendChild(el('div', 'overview-line', (labels[kind] || kind) + ': ' + overviewNumber(entry[kind])));
+    });
+    var compare = entry.vergleich || {};
+    if (compare.average !== null && compare.average !== undefined) {
+        var text = (week ? 'Schnitt der letzten 4 Wochen: ' : 'Schnitt der letzten 4 gleichen Wochentage: ') + overviewNumber(compare.average);
+        if (compare.percent !== null && compare.percent !== undefined) {
+            text += ' (' + (compare.percent > 0 ? '+' : '') + compare.percent + ' %)';
+        }
+        box.appendChild(el('div', 'overview-line is-compare', text));
+    }
+    box.appendChild(el('div', 'overview-line', 'Streak-Gutschriften: ' + (entry.streak_count || 0)));
+    box.appendChild(el('div', 'overview-line', 'Serien gerettet: ' + (entry.event_rescued || 0) + ', abgebrochen: ' + (entry.event_broken || 0) + ', verloren: ' + (entry.event_lost || 0)));
+    var badges = entry.badges || [];
+    box.appendChild(el('div', 'overview-line', 'Neue Abzeichen: ' + (badges.length ? badges.join(', ') : 'keine')));
+    box.appendChild(el('div', 'overview-line', 'Drops gutgeschrieben: ' + (entry.drops || 0)));
+    return box;
+}
+
+function renderOverview(data) {
+    var root = document.getElementById('overview-content');
+    if (!root || !data || !data.aktuell) return;
+    root.textContent = '';
+    var labels = data.labels || {};
+    var week = data.period === 'week';
+    root.appendChild(overviewBlock(data.aktuell, labels, week));
+    root.appendChild(overviewBlock(data.vorher, labels, week));
+    var streaks = data.streaks_aktuell || {};
+    var names = Object.keys(streaks);
+    if (names.length) {
+        var box = el('div', 'overview-card is-wide');
+        box.appendChild(el('div', 'overview-card-title', 'Aktuelle Watch-Streaks'));
+        box.appendChild(el('div', 'overview-line', names.map(function (name) { return name + ' ' + streaks[name]; }).join(', ')));
+        root.appendChild(box);
+    }
+}
+
+function loadOverview() {
+    // The page exists only for the signed in owner; the data come from an
+    // authenticated route that answers guests with 403.
+    if (!document.getElementById('overview-panel')) return;
+    $.getJSON('/daily_summary', { period: overviewPeriod }, renderOverview);
+}
+
+function setOverviewPeriod(period) {
+    overviewPeriod = period;
+    $('#overview-day').toggleClass('is-active', period === 'day');
+    $('#overview-week').toggleClass('is-active', period === 'week');
+    loadOverview();
+}
+
 function showView(name) {
     $('body').toggleClass('view-drops', name === 'drops');
+    $('body').toggleClass('view-overview', name === 'overview');
     $('.view-switch .button').removeClass('is-active');
     $('#switch-' + name).addClass('is-active');
     localStorage.setItem('dashboardTab', name);
     if (name === 'drops') loadDrops();
+    if (name === 'overview') loadOverview();
 }
 
 function checkUpdate() {
@@ -1157,16 +1226,21 @@ function checkUpdate() {
 $(document).ready(function () {
     $('#switch-charts').click(function () { showView('charts'); });
     $('#switch-drops').click(function () { showView('drops'); });
+    $('#switch-overview').click(function () { showView('overview'); });
+    $('#overview-day').click(function () { setOverviewPeriod('day'); });
+    $('#overview-week').click(function () { setOverviewPeriod('week'); });
     $('#log-pause').click(toggleLogPause);
     $('#update-dismiss').click(function () {
         localStorage.setItem('updateDismissed', String($('#update-banner').data('version')));
         $('#update-banner').hide();
     });
-    showView(localStorage.getItem('dashboardTab') === 'drops' && $('#switch-drops').length ? 'drops' : 'charts');
+    var storedView = localStorage.getItem('dashboardTab');
+    showView(storedView === 'drops' && $('#switch-drops').length ? 'drops' : (storedView === 'overview' && $('#switch-overview').length ? 'overview' : 'charts'));
     loadWatching();
     checkUpdate();
     setInterval(function () {
         if ($('body').hasClass('view-drops') || $('#drops-panel').hasClass('mobile-show')) loadDrops();
+        if ($('body').hasClass('view-overview') || $('#overview-panel').hasClass('mobile-show')) loadOverview();
     }, 60000);
 });
 

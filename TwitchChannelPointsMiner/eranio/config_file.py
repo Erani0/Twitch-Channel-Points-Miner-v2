@@ -10,6 +10,7 @@ from TwitchChannelPointsMiner.config_migration import (
     _find_calls,
     convert_runner,
 )
+from TwitchChannelPointsMiner.eranio import notify
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +162,7 @@ ERANIO_KEYS = (
     "streak_rescue",
     "trusted_proxies",
     "design",
-)
+) + notify.CONFIG_KEYS
 BLOCK_NAME = "ERANIO_CONFIG"
 NL = chr(10)
 LF = bytes([10])
