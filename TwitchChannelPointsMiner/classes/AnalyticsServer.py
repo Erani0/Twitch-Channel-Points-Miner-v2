@@ -1469,6 +1469,12 @@ class AnalyticsServer(Thread):
                 port=self.port,
                 threads=8,
                 ident=None,
+                # waitress deletes every X-Forwarded-* header while no single
+                # trusted_proxy is set (default), so a reverse proxy in front
+                # (https) was never recognised. The own code (eranio/guest.py)
+                # honours the headers only from private networks and the
+                # trusted_proxies setting, so waitress must leave them alone.
+                clear_untrusted_proxy_headers=False,
             )
         except OSError as error:
             if (

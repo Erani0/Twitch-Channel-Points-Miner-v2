@@ -79,6 +79,9 @@ SCHEMA = (
     )
     """,
     """
+    CREATE INDEX IF NOT EXISTS eranio_series_x ON eranio_series (x)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS eranio_annotations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         login TEXT NOT NULL,

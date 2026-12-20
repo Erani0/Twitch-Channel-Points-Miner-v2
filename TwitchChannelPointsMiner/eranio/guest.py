@@ -230,15 +230,34 @@ def client_ip():
     return remote
 
 
+_PROXY_LOGGED = {"done": False}
+
+
+def _log_proxy_once(trusted, has_proto):
+    """One debug line (no secrets) that shows why a request counts as http."""
+
+    if _PROXY_LOGGED["done"]:
+        return
+    _PROXY_LOGGED["done"] = True
+    logger.debug(
+        "Verbindung gilt als http: remote_addr=%s, vertrauter Proxy=%s, X-Forwarded-Proto gesendet=%s",
+        request.remote_addr,
+        trusted,
+        has_proto,
+    )
+
+
 def secure_request():
     """True for https, also behind a trusted proxy that reports https."""
 
     if request.is_secure:
         return True
-    if not from_trusted_proxy():
-        return False
+    trusted = from_trusted_proxy()
     proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
-    return proto == "https"
+    if trusted and proto == "https":
+        return True
+    _log_proxy_once(trusted, bool(proto))
+    return False
 
 
 def set_session_cookie(response):

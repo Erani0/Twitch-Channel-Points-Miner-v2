@@ -75,6 +75,7 @@ class NotifyState:
             except queue.Full:
                 pass
         self.account = None
+        self.original = None
         self.queue = None
         self.worker = None
         self.sent_at = {}
@@ -146,14 +147,25 @@ def _text(name):
     return dashboard.text_option(name)
 
 
+def original_connection():
+    """Address and token of the base notifier (``LoggerSettings(gotify=Gotify(
+    endpoint=".../message?token=..."))``) when one is set: both Gotify settings
+    are one system, so this connection is used when ``gotify_url`` and
+    ``gotify_token`` are empty."""
+
+    from TwitchChannelPointsMiner.classes.Gotify import split_endpoint
+
+    return split_endpoint(getattr(STATE.original, "endpoint", None))
+
+
 def url():
-    value = os.environ.get(ENV_URL) or _text("gotify_url")
+    value = os.environ.get(ENV_URL) or _text("gotify_url") or original_connection()[0]
     value = value.strip().rstrip("/") if isinstance(value, str) else ""
     return value if value.lower().startswith(("http://", "https://")) else None
 
 
 def token():
-    value = os.environ.get(ENV_TOKEN) or _text("gotify_token")
+    value = os.environ.get(ENV_TOKEN) or _text("gotify_token") or original_connection()[1]
     value = value.strip() if isinstance(value, str) else ""
     return value or None
 
@@ -188,12 +200,10 @@ def _clean(text):
 
 # -- sending ------------------------------------------------------------------
 def _post(address, key, payload):
-    return requests.post(
-        address + "/message",
-        json=payload,
-        headers={"X-Gotify-Key": key},
-        timeout=TIMEOUT,
-    )
+    # One sender for both systems: the base class talks to the server.
+    from TwitchChannelPointsMiner.classes.Gotify import Gotify
+
+    return Gotify.post_message(address, key, payload)
 
 
 def _deliver(job):
@@ -389,6 +399,7 @@ def install_handler():
 
 def start(miner):
     STATE.account = getattr(miner, "username", None)
+    STATE.original = getattr(getattr(miner, "logger_settings", None), "gotify", None)
     install_handler()
 
 

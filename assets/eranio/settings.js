@@ -158,6 +158,15 @@
     var streamerFilter = '';
     try { activeTab = localStorage.getItem('settingsTab') || 'overview'; } catch (error) { activeTab = 'overview'; }
 
+    // Der Bereich steht auch als einfacher Anker in der Adresse (#drops, #wetten ...), nur Buchstaben.
+    function tabFromAnchor() {
+        var found = /^#([a-z]+)$/.exec(window.location.hash || '');
+        if (!found) { return null; }
+        return TABS.some(function (tab) { return tab[0] === found[1]; }) ? found[1] : null;
+    }
+    var anchorTab = tabFromAnchor();
+    if (anchorTab) { activeTab = anchorTab; }
+
     var root = document.getElementById('settings-root');
     var loginBox = document.getElementById('login-box');
     var toastTimer = null;
@@ -497,6 +506,7 @@
     function notificationSection(settings) {
         var cards = [];
         Object.keys(PROVIDERS).forEach(function (provider) {
+            if (provider === 'gotify') { return; } // one Gotify area: see messageSection
             var state = settings.notifications[provider];
             var schema = settings.notification_schemas[provider];
             var enabled = el('input', { type: 'checkbox' });
@@ -913,6 +923,9 @@
     function selectTab(name) {
         activeTab = name;
         try { localStorage.setItem('settingsTab', name); } catch (error) { }
+        if (window.history && window.history.pushState && (window.location.hash || '') !== '#' + name) {
+            try { window.history.pushState(null, '', window.location.pathname + window.location.search + '#' + name); } catch (error) { }
+        }
         render();
         window.scrollTo(0, 0);
     }
@@ -940,6 +953,35 @@
                 api('POST', '/settings/api/gotify/examples').then(function (data) { toast(data.message, false); }).catch(function (error) { toast(error.message, true); });
             }
         }));
+        var original = settings.notifications.gotify;
+        var originalEnabled = el('input', { type: 'checkbox' });
+        originalEnabled.checked = original.enabled === true;
+        var originalPriority = el('input', { class: 'input', type: 'number', min: '0', max: '10', value: original.fields.priority === undefined ? '0' : String(original.fields.priority) });
+        var chosen = original.fields.events || [];
+        var eventsBox = el('div', { class: 'settings-events' });
+        settings.notification_event_options.forEach(function (event) {
+            var box = el('input', { type: 'checkbox', value: event });
+            box.checked = chosen.indexOf(event) !== -1 || chosen.indexOf('Events.' + event) !== -1;
+            eventsBox.appendChild(el('label', { class: 'settings-field is-check' }, [box, el('span', { text: event })]));
+        });
+        var more = el('details', { class: 'settings-provider' }, [
+            el('summary', {}, [el('span', { text: 'Weitere Ereignisse' }), el('span', { class: 'settings-badge ' + (original.enabled ? 'is-live' : ''), text: original.enabled ? 'aktiv' : 'aus' })]),
+            el('div', { class: 'settings-streamer-body' }, [
+                el('p', { class: 'settings-note', text: 'Hier schickt der Miner bei jedem gewählten Ereignis eine Meldung, zum Beispiel bei jeder Watch-Gutschrift. Das sind sehr viele Nachrichten, ab Werk ist es aus. Adresse und Token oben gelten auch hier.' }),
+                el('label', { class: 'settings-field is-check' }, [originalEnabled, el('span', { text: 'Ereignis-Meldungen senden' })]),
+                el('label', { class: 'settings-field' }, [el('span', { text: 'Priorität (0 bis 10)' }), originalPriority]),
+                eventsBox,
+                el('div', { class: 'settings-actions' }, [el('button', {
+                    class: 'button is-primary-hud', type: 'button', text: 'Ereignisse speichern', onclick: function () {
+                        var events = Array.prototype.map.call(eventsBox.querySelectorAll('input:checked'), function (box) { return box.value; });
+                        var values = { enabled: originalEnabled.checked, events: events };
+                        if (originalPriority.value !== '') { values.priority = Number(originalPriority.value); }
+                        save({ action: 'update_notification', provider: 'gotify', values: values });
+                    }
+                })])
+            ])
+        ]);
+        section.appendChild(more);
         if (secretSet.gotify_token) {
             actions.appendChild(el('button', {
                 class: 'button', type: 'button', text: 'Token entfernen', onclick: function () {
@@ -1040,6 +1082,12 @@
             if (/[?&]zurueck=1/.test(location.search)) { location.href = '/'; return; }
             showSettings();
         }).catch(function (error) { errorBox.textContent = error.message; });
+    });
+
+    window.addEventListener('popstate', function () {
+        if (!view) { return; }
+        activeTab = tabFromAnchor() || 'overview';
+        render();
     });
 
     document.getElementById('logout').addEventListener('click', function () {

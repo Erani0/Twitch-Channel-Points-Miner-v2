@@ -300,6 +300,22 @@ def summary(now=None, period="day", current_streaks=None):
 
     now = time.time() if now is None else now
     period = "week" if period == "week" else "day"
+    db = database()
+    if db is not None:
+        key = (period, int(now // CACHE_SECONDS))
+        result = _CACHE.get(key)
+        if result is None:
+            try:
+                result = db_summary(db, now, period)
+                _CACHE.clear()
+                _CACHE[key] = result
+            except Exception:
+                logger.debug("Übersicht aus der Datenbank fehlgeschlagen", exc_info=True)
+        if result is not None:
+            result = dict(result)
+            if current_streaks is not None:
+                result["streaks_aktuell"] = current_streaks
+            return result
     result = {"period": period, "labels": dict(LABELS)}
     for name, (label, first, last) in zip(("aktuell", "vorher"), periods(now, period)):
         entry = block(first, last, weekly=period == "week")
@@ -308,6 +324,279 @@ def summary(now=None, period="day", current_streaks=None):
         result[name] = entry
     if current_streaks is not None:
         result["streaks_aktuell"] = current_streaks
+    return result
+
+
+# -- figures from the statistics database ---------------------------------------
+# The memory counters above only know what happened since the last start.  The
+# real source is ``eranio_series`` (one row per credit: login, x ms, y balance
+# after, z reason): the points of a credit are the difference to the previous
+# balance of the same channel.  Windows are Europe/Berlin: a day runs 00:00:00
+# to 23:59:59, a week Monday 00:00:00 to Sunday 23:59:59.
+LOOKBACK_MS = 3 * 86400 * 1000
+CACHE_SECONDS = 60
+SERIES_REASON = {"WATCH": "watch", "CLAIM": "claim", "WATCH_STREAK": "streak", "RAID": "raid"}
+_CACHE = {}
+
+
+def database():
+    """The active statistics database (sqlite mode) or ``None``."""
+
+    try:
+        if analytics_store.uses_db():
+            return analytics_store.STATE.db
+    except Exception:
+        pass
+    return None
+
+
+def _ms(moment):
+    return int(moment.timestamp() * 1000)
+
+
+def day_start(moment):
+    return moment.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def week_window(now_dt, weeks_back=0):
+    """Monday 00:00 of the week ``weeks_back`` weeks ago and the matching
+    moment (same weekday and time) inside it."""
+
+    monday = day_start(now_dt) - timedelta(days=now_dt.weekday())
+    monday = (monday.replace(tzinfo=None) - timedelta(weeks=weeks_back)).replace(tzinfo=now_dt.tzinfo)
+    same = (now_dt.replace(tzinfo=None) - timedelta(weeks=weeks_back)).replace(tzinfo=now_dt.tzinfo)
+    return monday, same
+
+
+def series_points(db, first, end):
+    """Points per kind credited in ``[first, end)`` (aware datetimes), computed
+    from the balance differences.  Falls (spending, lost bets) do not count."""
+
+    first_ms, end_ms = _ms(first), _ms(end)
+    rows = db.reader().execute(
+        "SELECT z, SUM(d), COUNT(*) FROM ("
+        " SELECT x, z, y - LAG(y) OVER (PARTITION BY login ORDER BY x, id) AS d"
+        " FROM eranio_series WHERE x >= ? AND x < ?)"
+        " WHERE x >= ? AND d > 0 GROUP BY z",
+        (first_ms - LOOKBACK_MS, end_ms, first_ms),
+    ).fetchall()
+    result = {kind: 0 for kind in KINDS}
+    result.update(watch_count=0, streak_count=0)
+    for reason, total, count in rows:
+        key = str(reason or "").strip().upper().replace(" ", "_")
+        kind = SERIES_REASON.get(key, "other")
+        result[kind] += int(round(total or 0))
+        if kind == "watch":
+            result["watch_count"] += count
+        elif kind == "streak":
+            result["streak_count"] += count
+    return result
+
+
+def notify_counts(db, first, end):
+    """Events and badges from the sent-message keys (one key per thing)."""
+
+    low, high = first.timestamp(), end.timestamp()
+    rows = db.reader().execute(
+        "SELECT art, schluessel FROM eranio_notify_sent WHERE gesendet_am >= ? AND gesendet_am < ?",
+        (low, high),
+    ).fetchall()
+    counts = {name: 0 for name in EVENT_KEYS}
+    badges = []
+    for kind, key in rows:
+        name = {"streak_rescued": "rescued", "streak_broken": "broken", "streak_failed": "failed", "streak_lost": "lost"}.get(kind)
+        if name:
+            counts[name] += 1
+        elif kind == "badge":
+            label = str(key).split("|", 1)[-1]
+            if label and label not in badges:
+                badges.append(label)
+    return counts, badges
+
+
+def db_block(db, first, end, weekly=False, label=None, partial=False):
+    """The figures of ``[first, end)`` completely from the database."""
+
+    result = _empty_day()
+    result.update(series_points(db, first, end))
+    counts, badges = notify_counts(db, first, end)
+    last_day = (end - timedelta(seconds=1)).strftime("%Y-%m-%d")
+    first_day = first.strftime("%Y-%m-%d")
+    memory = block(first_day, last_day)
+    for name in EVENT_KEYS:
+        result[f"event_{name}"] = counts[name] or int(memory.get(f"event_{name}", 0) or 0)
+    result["badges"] = badges or list(memory.get("badges") or [])
+    result["drops"] = int(memory.get("drops", 0) or 0)
+    result.update(day=first_day, last_day=last_day, weekly=bool(weekly), partial=bool(partial))
+    result["total"] = total_of(result)
+    if label:
+        result["label"] = label
+    return result
+
+
+def db_compare(db, entry, spans):
+    """Average of the equally long ``spans`` (list of ``(first, end)``) that
+    hold any credit, and the difference in percent."""
+
+    totals = []
+    for first, end in spans:
+        points = series_points(db, first, end)
+        total = total_of(points)
+        if total or db.reader().execute(
+            "SELECT 1 FROM eranio_series WHERE x >= ? AND x < ? LIMIT 1", (_ms(first), _ms(end))
+        ).fetchone():
+            totals.append(total)
+    if not totals:
+        return {"average": None, "percent": None}
+    average = sum(totals) / len(totals)
+    percent = None if average == 0 else round((entry["total"] - average) / average * 100)
+    return {"average": round(average), "percent": percent}
+
+
+def _day_spans(first, end):
+    """The same time span on the last 4 same weekdays."""
+
+    spans = []
+    for weeks in range(1, 5):
+        shift = timedelta(weeks=weeks)
+        spans.append(
+            (
+                (first.replace(tzinfo=None) - shift).replace(tzinfo=first.tzinfo),
+                (end.replace(tzinfo=None) - shift).replace(tzinfo=end.tzinfo),
+            )
+        )
+    return spans
+
+
+def _shift(moment, weeks):
+    return (moment.replace(tzinfo=None) - timedelta(weeks=weeks)).replace(tzinfo=moment.tzinfo)
+
+
+def credit_rows(db, first, end):
+    """``(x ms, kind, points)`` of every credit in ``[first, end)``."""
+
+    first_ms, end_ms = _ms(first), _ms(end)
+    rows = db.reader().execute(
+        "SELECT x, z, d FROM ("
+        " SELECT x, z, y - LAG(y) OVER (PARTITION BY login ORDER BY x, id) AS d"
+        " FROM eranio_series WHERE x >= ? AND x < ?)"
+        " WHERE x >= ? AND d > 0 ORDER BY x",
+        (first_ms - LOOKBACK_MS, end_ms, first_ms),
+    ).fetchall()
+    result = []
+    for x, reason, diff in rows:
+        key = str(reason or "").strip().upper().replace(" ", "_")
+        result.append((x, SERIES_REASON.get(key, "other"), int(round(diff))))
+    return result
+
+
+def bucket_totals(db, spans):
+    """Points per kind for each ``(first, end)`` span (spans are sorted and
+    do not overlap), from one query."""
+
+    if not spans:
+        return []
+    rows = credit_rows(db, spans[0][0], max(end for _, end in spans))
+    out = []
+    for first, end in spans:
+        low, high = _ms(first), _ms(end)
+        entry = {kind: 0 for kind in KINDS}
+        for x, kind, points in rows:
+            if low <= x < high:
+                entry[kind] += points
+        entry["total"] = sum(entry[kind] for kind in KINDS)
+        out.append(entry)
+    return out
+
+
+def _has_data(db, first, end):
+    return db.reader().execute(
+        "SELECT 1 FROM eranio_series WHERE x >= ? AND x < ? LIMIT 1", (_ms(first), _ms(end))
+    ).fetchone() is not None
+
+
+def db_course(db, now_dt, period):
+    """Hours of today (00 to the current hour) or days of this week (Mo to
+    today) against the average of the last 4 same weekdays / 4 weeks over the
+    same span.  Server side, one entry per bucket."""
+
+    tz = now_dt.tzinfo
+    today = day_start(now_dt)
+    if period == "week":
+        start = today - timedelta(days=now_dt.weekday())
+        start = start.replace(tzinfo=None).replace(tzinfo=tz)
+        buckets = []
+        for index in range(now_dt.weekday() + 1):
+            first = (start.replace(tzinfo=None) + timedelta(days=index)).replace(tzinfo=tz)
+            end = (first.replace(tzinfo=None) + timedelta(days=1)).replace(tzinfo=tz)
+            buckets.append((first, min(end, now_dt), ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")[index], end))
+        unit = "day"
+    else:
+        buckets = []
+        for hour in range(now_dt.hour + 1):
+            first = (today.replace(tzinfo=None) + timedelta(hours=hour)).replace(tzinfo=tz)
+            end = (first.replace(tzinfo=None) + timedelta(hours=1)).replace(tzinfo=tz)
+            buckets.append((first, min(end, now_dt), f"{hour:02d}", end))
+        unit = "hour"
+    current = bucket_totals(db, [(first, clip) for first, clip, _, _ in buckets])
+    windows = []
+    for weeks in range(1, 5):
+        spans = [(_shift(first, weeks), _shift(clip, weeks)) for first, clip, _, _ in buckets]
+        if _has_data(db, _shift(buckets[0][0], weeks), _shift(buckets[-1][1], weeks)):
+            windows.append(bucket_totals(db, spans))
+    entries = []
+    for index, (first, clip, label, end) in enumerate(buckets):
+        entry = dict(current[index])
+        average = None
+        average_kinds = {kind: 0 for kind in KINDS}
+        if windows:
+            average = sum(win[index]["total"] for win in windows) / len(windows)
+            for kind in KINDS:
+                average_kinds[kind] = round(sum(win[index][kind] for win in windows) / len(windows))
+        entry.update(
+            label=label,
+            von=first.strftime("%d.%m. %H:%M"),
+            bis=end.strftime("%H:%M") if unit == "hour" else end.strftime("%d.%m."),
+            partial=clip < end,
+            average=None if average is None else round(average),
+            average_kinds=average_kinds,
+        )
+        if average is not None:
+            entry["diff"] = entry["total"] - round(average)
+            entry["percent"] = None if average == 0 else round((entry["total"] - average) / average * 100)
+        entries.append(entry)
+    return {"unit": unit, "buckets": entries, "weeks": len(windows)}
+
+
+def db_summary(db, now, period):
+    tz = zone()
+    now_dt = datetime.fromtimestamp(now, tz)
+    clock = now_dt.strftime("%H:%M")
+    result = {"period": period, "labels": dict(LABELS)}
+    if period == "week":
+        monday, same = week_window(now_dt)
+        last_monday, _ = week_window(now_dt, 1)
+        windows = (
+            ("aktuell", monday, now_dt, f"Diese Woche (bis jetzt, {clock})", True, [week_window(now_dt, n) for n in range(1, 5)]),
+            ("vorher", last_monday, monday, f"Letzte Woche (Mo {german_date(last_monday.strftime('%Y-%m-%d'), True)} bis So {german_date((monday - timedelta(days=1)).strftime('%Y-%m-%d'), True)})", False, None),
+        )
+    else:
+        today = day_start(now_dt)
+        yesterday = (today.replace(tzinfo=None) - timedelta(days=1)).replace(tzinfo=tz)
+        windows = (
+            ("aktuell", today, now_dt, f"Heute (bis jetzt, {clock})", True, _day_spans(today, now_dt)),
+            ("vorher", yesterday, today, "Gestern", False, None),
+        )
+    for name, first, end, label, partial, spans in windows:
+        entry = db_block(db, first, end, weekly=period == "week", label=label, partial=partial)
+        if spans is None:
+            if period == "week":
+                spans = [(week_window(now_dt, n + 1)[0], week_window(now_dt, n)[0]) for n in range(1, 5)]
+            else:
+                spans = _day_spans(first, end)
+        entry["vergleich"] = db_compare(db, entry, spans)
+        result[name] = entry
+    result["verlauf"] = db_course(db, now_dt, period)
     return result
 
 
@@ -358,6 +647,35 @@ def message_text(entry):
 
 
 # -- the daily message -------------------------------------------------------------
+def _full_entry(first_key, end_key, weekly):
+    """A complete day or week ``[first_key, end_key)`` with its comparison,
+    from the database when there is one."""
+
+    db = database()
+    if db is not None:
+        try:
+            tz = zone()
+            first = datetime.strptime(first_key, "%Y-%m-%d").replace(tzinfo=tz)
+            end = datetime.strptime(end_key, "%Y-%m-%d").replace(tzinfo=tz)
+            entry = db_block(db, first, end, weekly=weekly)
+            if weekly:
+                spans = [
+                    ((first.replace(tzinfo=None) - timedelta(weeks=n)).replace(tzinfo=tz),
+                     (end.replace(tzinfo=None) - timedelta(weeks=n)).replace(tzinfo=tz))
+                    for n in range(1, 5)
+                ]
+            else:
+                spans = _day_spans(first, end)
+            entry["vergleich"] = db_compare(db, entry, spans)
+            return entry
+        except Exception:
+            logger.debug("Tageszahlen aus der Datenbank fehlgeschlagen", exc_info=True)
+    last = shift_day(end_key, -1)
+    entry = block(first_key, last, weekly=weekly) if weekly else block(first_key)
+    entry["vergleich"] = compare(entry)
+    return entry
+
+
 def send_time():
     from TwitchChannelPointsMiner.eranio import dashboard
 
@@ -397,8 +715,7 @@ def send_weekly(now=None):
         STATE.sent_week = monday
         STATE.dirty = True
     first = shift_day(monday, -7)
-    entry = block(first, shift_day(monday, -1), weekly=True)
-    entry["vergleich"] = compare(entry)
+    entry = _full_entry(first, monday, weekly=True)
     return notify.emit("weekly", message_text(entry), key=f"weekly|{monday}", title=f"Wochenübersicht {german_date(first, True)} bis {german_date(shift_day(monday, -1))}")
 
 
@@ -415,6 +732,5 @@ def send_daily(now=None):
     with STATE.lock:
         STATE.sent_day = today
         STATE.dirty = True
-    entry = block(key)
-    entry["vergleich"] = compare(entry)
+    entry = _full_entry(key, today, weekly=False)
     return notify.emit("daily", message_text(entry), key=f"daily|{key}", title=f"Tagesübersicht {german_date(key)}")

@@ -199,7 +199,29 @@ function toggleLogPause() {
 }
 
 // Mobile Navigation Toggles
-function switchMobileTab(tabName, btn) {
+// Der aktive Bereich steht als einfacher Anker in der Adresse (#drops, #uebersicht,
+// #logs, #kanaele; Diagramm ohne Anker), damit Neuladen und Zurueck-Taste ihn behalten.
+var MOBILE_ANCHORS = { streamers: 'kanaele', drops: 'drops', overview: 'uebersicht', logs: 'logs', chart: '' };
+
+function currentAnchor() {
+    var found = /^#([a-z]+)$/.exec(window.location.hash || '');
+    return found ? found[1] : '';
+}
+
+function setAnchor(name) {
+    var want = name ? '#' + name : '';
+    if ((window.location.hash || '') === want) return;
+    try {
+        history.pushState(null, '', window.location.pathname + window.location.search + want);
+    } catch (error) { }
+}
+
+function isMobileLayout() {
+    return !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+}
+
+function switchMobileTab(tabName, btn, fromAnchor) {
+    if (!fromAnchor) setAnchor(MOBILE_ANCHORS[tabName] || '');
     $('.mobile-nav-btn').removeClass('is-active');
     $(btn).addClass('is-active');
 
@@ -1148,27 +1170,127 @@ function overviewNumber(value) {
     return Number(value || 0).toLocaleString('de-DE');
 }
 
+function overviewDate(day) {
+    var parts = String(day || '').split('-');
+    return parts.length === 3 ? parts[2] + '.' + parts[1] + '.' + parts[0] : String(day || '');
+}
+
 function overviewBlock(entry, labels, week) {
-    var box = el('div', 'overview-card');
-    var range = entry.last_day && entry.last_day !== entry.day ? entry.day + ' bis ' + entry.last_day : entry.day;
-    box.appendChild(el('div', 'overview-card-title', (entry.label || '') + ' (' + range + ')'));
-    box.appendChild(el('div', 'overview-total', overviewNumber(entry.total) + ' Punkte'));
-    ['watch', 'claim', 'streak', 'raid', 'other'].forEach(function (kind) {
-        if (entry[kind]) box.appendChild(el('div', 'overview-line', (labels[kind] || kind) + ': ' + overviewNumber(entry[kind])));
-    });
+    var box = el('section', 'box overview-card');
+    var head = el('div', 'overview-card-head');
+    head.appendChild(el('div', 'overview-card-title', entry.label || ''));
+    var range = entry.last_day && entry.last_day !== entry.day ? overviewDate(entry.day) + ' bis ' + overviewDate(entry.last_day) : overviewDate(entry.day);
+    head.appendChild(el('div', 'overview-card-range', range));
+    box.appendChild(head);
+
+    var total = el('div', 'overview-total-row');
+    total.appendChild(el('span', 'overview-total', overviewNumber(entry.total)));
+    total.appendChild(el('span', 'overview-total-unit', 'Punkte'));
     var compare = entry.vergleich || {};
-    if (compare.average !== null && compare.average !== undefined) {
-        var text = (week ? 'Schnitt der letzten 4 Wochen: ' : 'Schnitt der letzten 4 gleichen Wochentage: ') + overviewNumber(compare.average);
-        if (compare.percent !== null && compare.percent !== undefined) {
-            text += ' (' + (compare.percent > 0 ? '+' : '') + compare.percent + ' %)';
-        }
-        box.appendChild(el('div', 'overview-line is-compare', text));
+    if (compare.percent !== null && compare.percent !== undefined) {
+        var up = compare.percent >= 0;
+        total.appendChild(el('span', 'overview-delta ' + (up ? 'is-up' : 'is-down'), (up ? '\u25B2 +' : '\u25BC ') + compare.percent + ' %'));
     }
-    box.appendChild(el('div', 'overview-line', 'Streak-Gutschriften: ' + (entry.streak_count || 0)));
-    box.appendChild(el('div', 'overview-line', 'Serien gerettet: ' + (entry.event_rescued || 0) + ', abgebrochen: ' + (entry.event_broken || 0) + ', verloren: ' + (entry.event_lost || 0)));
+    box.appendChild(total);
+    if (compare.average !== null && compare.average !== undefined) {
+        var base = entry.partial ? 'Gleiche Zeitspanne, Schnitt der letzten 4 ' : 'Schnitt der letzten 4 ';
+        box.appendChild(el('div', 'overview-compare', base + (week ? 'Wochen: ' : 'gleichen Wochentage: ') + overviewNumber(compare.average)));
+    }
+
+    var kinds = ['watch', 'claim', 'streak', 'raid', 'other'].filter(function (kind) { return entry[kind]; });
+    if (kinds.length) {
+        var list = el('div', 'overview-kinds');
+        kinds.forEach(function (kind) {
+            var share = entry.total > 0 ? Math.round(entry[kind] / entry.total * 100) : 0;
+            var row = el('div', 'overview-kind');
+            row.appendChild(el('span', 'overview-kind-name', labels[kind] || kind));
+            row.appendChild(el('span', 'overview-kind-value', overviewNumber(entry[kind])));
+            var bar = el('div', 'overview-kind-bar');
+            var fill = el('div', 'overview-kind-fill');
+            fill.style.width = share + '%';
+            bar.appendChild(fill);
+            row.appendChild(bar);
+            list.appendChild(row);
+        });
+        box.appendChild(list);
+    }
+
+    var tiles = el('div', 'overview-tiles');
+    [
+        ['Streak-Gutschriften', entry.streak_count || 0],
+        ['Serien gerettet', entry.event_rescued || 0],
+        ['Serien abgebrochen', entry.event_broken || 0],
+        ['Serien verloren', entry.event_lost || 0],
+        ['Drops gutgeschrieben', entry.drops || 0]
+    ].forEach(function (item) {
+        var tile = el('div', 'overview-tile');
+        tile.appendChild(el('div', 'overview-tile-value', overviewNumber(item[1])));
+        tile.appendChild(el('div', 'overview-tile-label', item[0]));
+        tiles.appendChild(tile);
+    });
+    box.appendChild(tiles);
     var badges = entry.badges || [];
-    box.appendChild(el('div', 'overview-line', 'Neue Abzeichen: ' + (badges.length ? badges.join(', ') : 'keine')));
-    box.appendChild(el('div', 'overview-line', 'Drops gutgeschrieben: ' + (entry.drops || 0)));
+    box.appendChild(el('div', 'overview-badges', 'Neue Abzeichen: ' + (badges.length ? badges.join(', ') : 'keine')));
+    return box;
+}
+
+var overviewChart = null;
+
+function overviewSigned(value) {
+    return (value > 0 ? '+' : '') + overviewNumber(value);
+}
+
+// Bars: points per hour (day) or per weekday (week); line: average of the
+// last 4 equal weekdays / weeks over the same span. Tooltip with the difference.
+function overviewCourse(course, labels, week) {
+    var box = el('section', 'box overview-card is-wide');
+    var head = el('div', 'overview-card-head');
+    head.appendChild(el('div', 'overview-card-title', week ? 'Verlauf der Woche' : 'Verlauf des Tages'));
+    head.appendChild(el('div', 'overview-card-range', week ? 'je Wochentag gegen den Schnitt der letzten 4 Wochen' : 'je Stunde gegen den Schnitt der letzten 4 gleichen Wochentage'));
+    box.appendChild(head);
+    var holder = el('div', 'overview-course');
+    box.appendChild(holder);
+    var buckets = course.buckets;
+    var dark = (typeof designDark !== 'undefined') ? designDark : true;
+    setTimeout(function () {
+        if (overviewChart) { try { overviewChart.destroy(); } catch (error) { } }
+        if (typeof ApexCharts === 'undefined') { return; }
+        overviewChart = new ApexCharts(holder, {
+            chart: { height: 280, type: 'line', toolbar: { show: false }, background: 'transparent', foreColor: dark ? '#7e839e' : '#4a5068' },
+            theme: { mode: dark ? 'dark' : 'light' },
+            series: [
+                { name: 'Heute', type: 'column', data: buckets.map(function (b) { return b.total; }) },
+                { name: 'Schnitt', type: 'line', data: buckets.map(function (b) { return b.average === null ? null : b.average; }) }
+            ],
+            colors: [dark ? '#00ffaa' : '#00875a', dark ? '#ff9d45' : '#c86a10'],
+            stroke: { width: [0, 3], curve: 'smooth' },
+            xaxis: { categories: buckets.map(function (b) { return week ? b.label : b.label; }), title: { text: week ? '' : 'Uhr' } },
+            yaxis: { labels: { formatter: function (value) { return overviewNumber(Math.round(value)); } } },
+            dataLabels: { enabled: false },
+            grid: { borderColor: dark ? '#222538' : '#d3d8e4' },
+            legend: { position: 'top' },
+            tooltip: {
+                shared: true,
+                custom: function (options) {
+                    var b = buckets[options.dataPointIndex];
+                    var title = week ? b.label + ' ' + b.von.slice(0, 6) : (b.label + ' bis ' + b.bis + ' Uhr');
+                    var text = '<div class="overview-tooltip"><b>' + title + '</b><br>' + overviewNumber(b.total) + ' Punkte';
+                    if (b.average !== null && b.average !== undefined) {
+                        text += ', Schnitt ' + (week ? 'Wochen ' : 'gleiche Wochentage ') + overviewNumber(b.average) + ', ' + overviewSigned(b.diff);
+                        if (b.percent !== null && b.percent !== undefined) { text += ' (' + (b.percent > 0 ? '+' : '') + b.percent + ' %)'; }
+                    }
+                    var parts = ['watch', 'claim', 'streak', 'raid', 'other'].filter(function (kind) { return b[kind] || (b.average_kinds && b.average_kinds[kind]); }).map(function (kind) {
+                        var avg = b.average_kinds ? b.average_kinds[kind] : 0;
+                        return (labels[kind] || kind) + ' ' + overviewNumber(b[kind]) + ' (Schnitt ' + overviewNumber(avg) + ')';
+                    });
+                    if (parts.length) { text += '<br>' + parts.join('<br>'); }
+                    if (b.partial) { text += '<br><i>läuft noch, gleiche Zeitspanne verglichen</i>'; }
+                    return text + '</div>';
+                }
+            }
+        });
+        overviewChart.render();
+    }, 0);
     return box;
 }
 
@@ -1180,12 +1302,15 @@ function renderOverview(data) {
     var week = data.period === 'week';
     root.appendChild(overviewBlock(data.aktuell, labels, week));
     root.appendChild(overviewBlock(data.vorher, labels, week));
+    if (data.verlauf && data.verlauf.buckets && data.verlauf.buckets.length) {
+        root.appendChild(overviewCourse(data.verlauf, labels, week));
+    }
     var streaks = data.streaks_aktuell || {};
     var names = Object.keys(streaks);
     if (names.length) {
-        var box = el('div', 'overview-card is-wide');
+        var box = el('section', 'box overview-card is-wide');
         box.appendChild(el('div', 'overview-card-title', 'Aktuelle Watch-Streaks'));
-        box.appendChild(el('div', 'overview-line', names.map(function (name) { return name + ' ' + streaks[name]; }).join(', ')));
+        box.appendChild(el('div', 'overview-badges', names.map(function (name) { return name + ' ' + streaks[name]; }).join(', ')));
         root.appendChild(box);
     }
 }
@@ -1204,7 +1329,8 @@ function setOverviewPeriod(period) {
     loadOverview();
 }
 
-function showView(name) {
+function showView(name, fromAnchor) {
+    if (!fromAnchor) setAnchor(name === 'charts' ? '' : (name === 'overview' ? 'uebersicht' : name));
     $('body').toggleClass('view-drops', name === 'drops');
     $('body').toggleClass('view-overview', name === 'overview');
     $('.view-switch .button').removeClass('is-active');
@@ -1223,6 +1349,36 @@ function checkUpdate() {
     });
 }
 
+// Bereich aus dem Anker herstellen. Was es fuer den Besucher nicht gibt (Gast ohne
+// Uebersicht, Logs aus), faellt auf die Hauptansicht zurueck.
+function applyAnchor(initial) {
+    var anchor = currentAnchor();
+    if (isMobileLayout()) {
+        var tab = 'chart';
+        Object.keys(MOBILE_ANCHORS).forEach(function (key) {
+            if (anchor && MOBILE_ANCHORS[key] === anchor) tab = key;
+        });
+        var button = document.getElementById('btn-tab-' + tab);
+        if (!button) { tab = 'chart'; button = document.getElementById('btn-tab-chart'); }
+        if (tab !== 'chart' || !initial) switchMobileTab(tab, button, true);
+        return;
+    }
+    var view = 'charts';
+    if (anchor === 'drops' && $('#switch-drops').length) view = 'drops';
+    else if (anchor === 'uebersicht' && $('#switch-overview').length) view = 'overview';
+    else if (initial && !anchor) {
+        var stored = localStorage.getItem('dashboardTab');
+        if (stored === 'drops' && $('#switch-drops').length) view = 'drops';
+        else if (stored === 'overview' && $('#switch-overview').length) view = 'overview';
+    }
+    showView(view, true);
+    if (anchor === 'logs' && $('#log-panel').length) {
+        // Am PC stehen die Logs unter der Ansicht: einschalten und hinscrollen.
+        if (!$('#log').prop('checked')) $('#log').prop('checked', true).trigger('change');
+        document.getElementById('log-panel').scrollIntoView();
+    }
+}
+
 $(document).ready(function () {
     $('#switch-charts').click(function () { showView('charts'); });
     $('#switch-drops').click(function () { showView('drops'); });
@@ -1234,8 +1390,8 @@ $(document).ready(function () {
         localStorage.setItem('updateDismissed', String($('#update-banner').data('version')));
         $('#update-banner').hide();
     });
-    var storedView = localStorage.getItem('dashboardTab');
-    showView(storedView === 'drops' && $('#switch-drops').length ? 'drops' : (storedView === 'overview' && $('#switch-overview').length ? 'overview' : 'charts'));
+    applyAnchor(true);
+    $(window).on('popstate', function () { applyAnchor(false); });
     loadWatching();
     checkUpdate();
     setInterval(function () {

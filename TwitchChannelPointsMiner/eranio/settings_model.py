@@ -8,6 +8,7 @@ from TwitchChannelPointsMiner.eranio.daily_summary import DEFAULT_TIME as notify
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.entities.Bet import DelayMode, Strategy
 from TwitchChannelPointsMiner.classes.Settings import Priority
+from TwitchChannelPointsMiner.classes.Gotify import join_endpoint, split_endpoint
 from TwitchChannelPointsMiner.config_editor import (
     CONFIG_FILE_MUTEX,
     ConfigEditError,
@@ -415,6 +416,8 @@ def apply_extra(config_path, payload):
         rendered, imports = validate_values(NOTIFY_SPEC, values)
         if rendered:
             write_eranio_block(config_path, rendered)
+            if "gotify_url" in rendered or "gotify_token" in rendered:
+                sync_original_endpoint(config_path)
     elif action == "update_logger":
         rendered, imports = validate_values(LOGGER_SPEC, values)
         write_keywords(config_path, locate_logger, rendered)
@@ -465,6 +468,8 @@ def update(config_path, payload):
             migrate_web_config(config_path)
             apply_extra(config_path, payload)
         return read_state(config_path)
+    with CONFIG_FILE_MUTEX:
+        fill_gotify_endpoint(config_path, payload)
     update_managed_web_config(config_path, payload)
     return read_state(config_path)
 
@@ -477,6 +482,61 @@ def with_defaults(spec, found):
             value = definition[-1]
         result[name] = value
     return result
+
+
+def original_gotify(logger_settings):
+    """The ``Gotify(...)`` entry of ``LoggerSettings`` as a dict, or ``None``."""
+
+    entry = logger_settings.get("gotify") if isinstance(logger_settings, dict) else None
+    return entry if isinstance(entry, dict) and entry.get("__call__") == "Gotify" else None
+
+
+def sync_original_endpoint(config_path):
+    """When the base notifier is set, its endpoint follows ``gotify_url`` and
+    ``gotify_token`` so that both always name the same server."""
+
+    tree = ast.parse(Path(config_path).read_text(encoding="utf-8"))
+    miner = _simple_value(_assignment(tree, "MINER_CONFIG")) or {}
+    original = original_gotify(miner.get("logger_settings"))
+    if original is None:
+        return False
+    eranio = _simple_value(_assignment(tree, ERANIO_BLOCK)) or {}
+    base, token = split_endpoint(original.get("endpoint"))
+    base = eranio.get("gotify_url") or base
+    token = eranio.get("gotify_token") or token
+    if not base or not token:
+        return False
+    joined = join_endpoint(base, token)
+    if joined == original.get("endpoint"):
+        return False
+    from TwitchChannelPointsMiner.config_editor import _write_notification
+
+    _write_notification(config_path, "gotify", {"endpoint": joined})
+    return True
+
+
+def fill_gotify_endpoint(config_path, payload):
+    """Enabling the base notifier from the page: the endpoint comes from the
+    one connection (address and token are entered once)."""
+
+    values = payload.get("values")
+    if (
+        payload.get("action") != "update_notification"
+        or payload.get("provider") != "gotify"
+        or not isinstance(values, dict)
+        or values.get("enabled") is not True
+        or values.get("endpoint")
+    ):
+        return
+    tree = ast.parse(Path(config_path).read_text(encoding="utf-8"))
+    miner = _simple_value(_assignment(tree, "MINER_CONFIG")) or {}
+    eranio = _simple_value(_assignment(tree, ERANIO_BLOCK)) or {}
+    original = original_gotify(miner.get("logger_settings")) or {}
+    base, token = split_endpoint(original.get("endpoint"))
+    base = eranio.get("gotify_url") or base
+    token = eranio.get("gotify_token") or token
+    if base and token:
+        values["endpoint"] = join_endpoint(base, token)
 
 
 def read_extras(config_path):
@@ -505,6 +565,14 @@ def read_extras(config_path):
         watch_streak[name] = value
     eranio = _simple_value(_assignment(tree, ERANIO_BLOCK)) or {}
     notify_values = with_defaults(NOTIFY_SPEC, eranio)
+    original = original_gotify(logger_settings)
+    if original is not None:
+        # One system: the connection of the base notifier shows up here too.
+        base, token = split_endpoint(original.get("endpoint"))
+        if not notify_values.get("gotify_url"):
+            notify_values["gotify_url"] = base
+        if not notify_values.get("gotify_token"):
+            notify_values["gotify_token"] = token
     for name in SECRET_KEYS:
         # Never given back: the page only learns whether a value is set.
         notify_values[name + "_set"] = bool(notify_values.get(name))
