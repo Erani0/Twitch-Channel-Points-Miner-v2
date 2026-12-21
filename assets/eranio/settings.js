@@ -15,7 +15,7 @@
         gotify_daily_time: 'Uhrzeit der Tagesübersicht (HH:MM, Europe/Berlin)',
         gotify_login: 'Meldung: Twitch-Anmeldung ungültig',
         gotify_watchdog: 'Meldung: Punkte-Wächter (Alarm und Entwarnung)',
-        gotify_streak: 'Meldung: Watch-Streak (abgebrochen, gerettet, verloren)',
+        gotify_streak: 'Meldung: Watch-Streak (abgebrochen, geschützt, verloren)',
         gotify_badge_new: 'Meldung: neues Abzeichen verfügbar (global oder Kanal)',
         gotify_badge: 'Meldung: Abzeichen gutgeschrieben',
         gotify_drop: 'Meldung: Drops gutgeschrieben (höchstens alle 30 Minuten)',
@@ -29,9 +29,9 @@
         gotify_priority_watchdog: 'Priorität: Wächter-Alarm',
         gotify_priority_watchdog_clear: 'Priorität: Wächter-Entwarnung',
         gotify_priority_streak_broken: 'Priorität: Watch-Streak abgebrochen',
-        gotify_priority_streak_failed: 'Priorität: Rettung nicht möglich',
+        gotify_priority_streak_failed: 'Priorität: Schutz nicht möglich',
         gotify_priority_streak_lost: 'Priorität: Watch-Streak verloren',
-        gotify_priority_streak_rescued: 'Priorität: Watch-Streak gerettet',
+        gotify_priority_streak_rescued: 'Priorität: Watch-Streak geschützt',
         gotify_priority_badge_new: 'Priorität: Abzeichen verfügbar',
         gotify_priority_badge: 'Priorität: Abzeichen gutgeschrieben',
         gotify_priority_drop: 'Priorität: Drops',
@@ -62,7 +62,7 @@
         guest_show_streaks: 'Watch Streaks für Gäste sichtbar',
         trusted_proxies: 'Weitere vertrauenswürdige Proxys (Adressen, Komma getrennt; nur der eigene Rechner ist schon dabei, ein Proxy im privaten Netz oder in Docker muss hier stehen)',
         storage: 'Statistik speichern (sqlite, json, both)',
-        streak_rescue: 'Abgebrochene Watch Streaks selbst retten (Clip oder VOD)',
+        streak_guard: 'Streak-Schutz: abgebrochene Watch Streaks selbst schützen (Clip oder VOD)',
         hide_unfollowed_after_days: 'Entfolgte Kanäle ausblenden nach (Tagen)',
         priority: 'Reihenfolge der Auswahl',
         save: 'Log in Datei speichern', less: 'Kurze Ausgabe', console_username: 'Konto im Log zeigen',
@@ -976,7 +976,7 @@
         var values = settings.extras.notify || {};
         secretSet = { gotify_token: values.gotify_token_set === true };
         var section = groupSection('Meldungen über Gotify', 'live', 'update_notify', spec.update_notify, values, WATCHDOG_KEYS, null,
-            'Nur Wichtiges wird gemeldet: Anmeldung ungültig, Watch-Streak (abgebrochen, gerettet, verloren), neue Abzeichen, Drops, Punkte-Wächter und eine Tagesübersicht. Jede Art lässt sich ausschalten und bekommt eine eigene Priorität.');
+            'Nur Wichtiges wird gemeldet: Anmeldung ungültig, Watch-Streak (abgebrochen, geschützt, verloren), neue Abzeichen, Drops, Punkte-Wächter und eine Tagesübersicht. Jede Art lässt sich ausschalten und bekommt eine eigene Priorität.');
         var actions = section.querySelector('.settings-actions');
         actions.appendChild(el('button', {
             class: 'button', type: 'button', text: 'Testnachricht senden (Priorität 8)', onclick: function () {

@@ -65,9 +65,9 @@ USER_AGENTS = {
     },
 }
 
-GITHUB_REPOSITORY_URL = "https://github.com/Erani0/Twitch-Channel-Points-Miner-v2"
+GITHUB_REPOSITORY_URL = "https://github.com/Erani0/Twitch-Channel-Miner-Next-Gen"
 GITHUB_LATEST_RELEASE_API = (
-    "https://api.github.com/repos/Erani0/Twitch-Channel-Points-Miner-v2/releases/latest"
+    "https://api.github.com/repos/Erani0/Twitch-Channel-Miner-Next-Gen/releases/latest"
 )
 
 

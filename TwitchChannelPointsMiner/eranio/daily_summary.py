@@ -678,7 +678,7 @@ def message_text(entry):
         lines.append(text)
     lines.append(
         f"Streak-Gutschriften: {entry.get('streak_count', 0)}, "
-        f"Serien gerettet: {entry.get('event_rescued', 0)}, "
+        f"Serien geschützt: {entry.get('event_rescued', 0)}, "
         f"abgebrochen: {entry.get('event_broken', 0)}, "
         f"verloren: {entry.get('event_lost', 0)}"
     )

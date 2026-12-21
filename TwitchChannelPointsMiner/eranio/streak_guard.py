@@ -1,4 +1,4 @@
-"""Rescue of broken watch streaks.
+"""Protection of broken watch streaks.
 
 Twitch keeps a broken watch streak open for 24 hours. In that time it counts
 a clip (a few seconds of playback) or a VOD (five minutes of playback) of the
@@ -6,7 +6,7 @@ missed broadcast, or watching the next live stream. This module does the clip
 and VOD part by itself:
 
 1. Candidates: the notifications of the account (type "WatchStreakRescue")
-   and channels marked "rescue only in the next stream".
+   and channels marked "protect only in the next stream".
 2. For each candidate the RewardList says whether the streak is suspended and
    which broadcast was missed; RecoveryContentByChannel lists the clips and
    VODs Twitch accepts for it.
@@ -18,7 +18,7 @@ and VOD part by itself:
    (``wants_next_stream``, used by ``streak.ordering_key``).
 
 Everything runs in its own thread with its own time budget; the minute
-watcher is never involved. Switch: ``streak_rescue`` (default on).
+watcher is never involved. Switch: ``streak_guard`` (default on).
 """
 
 import base64
@@ -38,7 +38,7 @@ from TwitchChannelPointsMiner.eranio import streak
 
 logger = logging.getLogger(__name__)
 
-ENV_SWITCH = "ERANIO_STREAK_RESCUE"
+ENV_SWITCH = "ERANIO_STREAK_GUARD"
 
 NOTIFICATIONS_OPERATION = {
     "operationName": "OnsiteNotifications_ListNotifications",
@@ -79,7 +79,7 @@ VIEWED_VIDEO_OPERATION = {
 
 CONTENT = "recovering_watch_streaks_recovered_streak_new"
 MEDIUM = "notification_center"
-RESCUE_DESTINATION = "WatchStreakRescue"
+GUARD_DESTINATION = "WatchStreakRescue"
 
 FIRST_DELAY_SECONDS = 120
 INTERVAL_SECONDS = 15 * 60
@@ -122,7 +122,7 @@ class Content:
     videos: list = field(default_factory=list)
 
 
-class RescueState:
+class GuardState:
     def __init__(self):
         self.reset()
 
@@ -140,21 +140,30 @@ class RescueState:
         self.miner = None
 
 
-STATE = RescueState()
+STATE = GuardState()
 
 
 # -- switch and state file ---------------------------------------------------------
 def enabled():
-    env = os.environ.get(ENV_SWITCH)
+    env = os.environ.get(ENV_SWITCH) or os.environ.get("ERANIO_STREAK_RESCUE")
     if env:
         return env.strip().lower() in ("1", "true", "yes", "on")
     from TwitchChannelPointsMiner.eranio import config_file
 
     try:
-        value = config_file.runtime_eranio_options().get("streak_rescue")
+        value = config_file.runtime_eranio_options().get("streak_guard")
     except Exception:
         value = None
     return value if isinstance(value, bool) else True
+
+
+def adopt_legacy_state(path, legacy_path):
+    try:
+        if os.path.exists(legacy_path) and not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.replace(legacy_path, path)
+    except OSError:
+        logger.debug("Streak-Schutz: alte Zustandsdatei nicht übernommen", exc_info=True)
 
 
 def configure(path=None):
@@ -229,11 +238,11 @@ def _save():
             )
         os.replace(tmp, STATE.path)
     except OSError:
-        logger.debug("Streak-Rettung: Zustand nicht gespeichert", exc_info=True)
+        logger.debug("Streak-Schutz: Zustand nicht gespeichert", exc_info=True)
 
 
 def wants_next_stream(login, now=None):
-    """The channel was marked "rescue only in the next stream" and its
+    """The channel was marked "protect only in the next stream" and its
     24 hour window is still open."""
     entry = STATE.next_stream.get(login)
     if entry is None:
@@ -266,7 +275,7 @@ def _slug_from_url(url):
 
 
 def parse_notices(data):
-    """The watch streak rescue notices of a ListNotifications answer."""
+    """The watch streak protection notices of a ListNotifications answer."""
     edges = (
         (((data or {}).get("currentUser") or {}).get("notifications") or {}).get(
             "edges"
@@ -276,7 +285,7 @@ def parse_notices(data):
     notices = []
     for edge in edges:
         node = (edge or {}).get("node") or {}
-        if node.get("destinationType") != RESCUE_DESTINATION:
+        if node.get("destinationType") != GUARD_DESTINATION:
             continue
         login = None
         for action in node.get("actions") or []:
@@ -355,7 +364,7 @@ def pick_content(content, broadcast_ids):
     return clips, videos
 
 
-class RescueClient:
+class GuardClient:
     def __init__(self, gql, user_id):
         self.gql = gql
         self.user_id = user_id
@@ -543,7 +552,7 @@ def play_vod(client, login, channel_id, video, verify):
             else:
                 play.send("minute-watched", minutes=what[1], offset=at - 2.4)
         except Exception as error:
-            logger.debug("Streak-Rettung %s: Ereignis nicht gesendet: %s", login, error)
+            logger.debug("Streak-Schutz %s: Ereignis nicht gesendet: %s", login, error)
     if not _sleep(VERIFY_PAUSE_SECONDS):
         return False
     if verify():
@@ -558,7 +567,7 @@ def play_vod(client, login, channel_id, video, verify):
             offset=sent + EXTRA_MINUTE_SECONDS - 2.4,
         )
     except Exception as error:
-        logger.debug("Streak-Rettung %s: Ereignis nicht gesendet: %s", login, error)
+        logger.debug("Streak-Schutz %s: Ereignis nicht gesendet: %s", login, error)
     if not _sleep(VERIFY_PAUSE_SECONDS):
         return False
     result = verify()
@@ -609,7 +618,7 @@ def collect_jobs(client, candidates, now):
         try:
             milestone = client.reward_list(channel_id)
         except Exception as error:
-            logger.debug("Streak-Rettung %s: Abfrage fehlgeschlagen: %s", login, error)
+            logger.debug("Streak-Schutz %s: Abfrage fehlgeschlagen: %s", login, error)
             continue
         if milestone.state == "ACTIVE":
             clear_next_stream(login)
@@ -635,7 +644,7 @@ def _candidates(client, now):
                 continue
             found.setdefault(notice.login, notice.channel_id)
     except Exception as error:
-        logger.debug("Streak-Rettung: Benachrichtigungen nicht lesbar: %s", error)
+        logger.debug("Streak-Schutz: Benachrichtigungen nicht lesbar: %s", error)
     for login, entry in list(STATE.next_stream.items()):
         if wants_next_stream(login, now) and entry.get("channel_id"):
             found.setdefault(login, str(entry["channel_id"]))
@@ -672,12 +681,12 @@ def _active_again(client, job):
     try:
         milestone = client.reward_list(job.channel_id)
     except Exception as error:
-        logger.debug("Streak-Rettung %s: Kontrolle fehlgeschlagen: %s", job.login, error)
+        logger.debug("Streak-Schutz %s: Kontrolle fehlgeschlagen: %s", job.login, error)
         return None
     return milestone if milestone.state == "ACTIVE" else False
 
 
-def rescue_job(client, job, content, deadline):
+def guard_job(client, job, content, deadline):
     """Tries the clips and VODs of a job. Returns "done", "failed" or
     "nothing" (no usable content) / "later" (not enough time left)."""
     clips, videos = pick_content(content, job.broadcast_ids)
@@ -696,7 +705,7 @@ def rescue_job(client, job, content, deadline):
         if time.time() + CLIP_SECONDS + 5 > deadline:
             return "later"
         logger.info(
-            "Streak bei %s (%s) wird mit einem Clip gerettet",
+            "Streak bei %s (%s) wird mit einem Clip geschützt",
             job.login,
             job.value if job.value is not None else "?",
         )
@@ -707,7 +716,7 @@ def rescue_job(client, job, content, deadline):
         if time.time() + VOD_SECONDS + EXTRA_MINUTE_SECONDS + 20 > deadline:
             return "later" if not clips else "failed"
         logger.info(
-            "Streak bei %s (%s) wird mit einem VOD gerettet (etwa 5 Minuten)",
+            "Streak bei %s (%s) wird mit einem VOD geschützt (etwa 5 Minuten)",
             job.login,
             job.value if job.value is not None else "?",
         )
@@ -736,13 +745,13 @@ def _tell(kind, event, job, text):
 def _finish_ok(job, result):
     value = result.get("value")
     _tell(
-        "streak_rescued",
+        "streak_guardd",
         "rescued",
         job,
-        f"Kanal: {job.login}, Serie: {value if value is not None else job.value} Streams.\nGerettet.",
+        f"Kanal: {job.login}, Serie: {value if value is not None else job.value} Streams.\nGeschützt.",
     )
     logger.info(
-        "Serie bei %s gerettet (Wert %s)",
+        "Serie bei %s geschützt (Wert %s)",
         job.login,
         value if value is not None else (job.value if job.value is not None else "?"),
         extra={"emoji": ":fire:"},
@@ -760,7 +769,7 @@ def run_round(twitch, now=None):
     try:
         _run_round(twitch, time.time() if now is None else now)
     except Exception:
-        logger.debug("Streak-Rettung: Durchlauf fehlgeschlagen", exc_info=True)
+        logger.debug("Streak-Schutz: Durchlauf fehlgeschlagen", exc_info=True)
     finally:
         STATE.round_lock.release()
 
@@ -770,7 +779,7 @@ def _run_round(twitch, now):
     login_object = getattr(twitch, "twitch_login", None)
     if gql is None or login_object is None:
         return
-    client = RescueClient(gql, login_object.get_user_id)
+    client = GuardClient(gql, login_object.get_user_id)
     candidates = _candidates(client, now)
     if not candidates:
         return
@@ -783,7 +792,7 @@ def _run_round(twitch, now):
         try:
             contents.update(client.recovery(batch))
         except Exception as error:
-            logger.warning("Streak-Rettung: Clips und VODs nicht abrufbar: %s", error)
+            logger.warning("Streak-Schutz: Clips und VODs nicht abrufbar: %s", error)
             return
     deadline = time.time() + ROUND_BUDGET_SECONDS
     for job in jobs:
@@ -794,7 +803,7 @@ def _run_round(twitch, now):
         if job.key not in STATE.reported:
             _remember(STATE.reported, job.key, REPORTED_LIMIT)
             logger.warning(
-                "Watch-Streak bei %s abgebrochen (Wert %s), prüfe Rettung bis %s",
+                "Watch-Streak bei %s abgebrochen (Wert %s), prüfe Schutz bis %s",
                 job.login,
                 job.value if job.value is not None else "?",
                 streak.format_local(job.expires_at) if job.expires_at else "?",
@@ -804,22 +813,22 @@ def _run_round(twitch, now):
                 "broken",
                 job,
                 f"Kanal: {job.login}, Serie: {job.value if job.value is not None else '?'} Streams.\n"
-                f"Rettung möglich bis {_berlin(job.expires_at)} "
-                "(Europe/Berlin). Der Miner prüft die Rettung.",
+                f"Schutz möglich bis {_berlin(job.expires_at)} "
+                "(Europe/Berlin). Der Miner prüft die Schutz.",
             )
         try:
-            outcome = rescue_job(client, job, contents.get(job.login, Content()), deadline)
+            outcome = guard_job(client, job, contents.get(job.login, Content()), deadline)
         except Exception as error:
             count = STATE.errors.get(job.key, 0) + 1
             STATE.errors[job.key] = count
             logger.warning(
-                "Streak-Rettung bei %s: Fehler beim Versuch %s von %s: %s",
+                "Streak-Schutz bei %s: Fehler beim Versuch %s von %s: %s",
                 job.login,
                 count,
                 MAX_ATTEMPT_ERRORS,
                 error,
             )
-            logger.debug("Streak-Rettung: Fehler im Einzelnen", exc_info=True)
+            logger.debug("Streak-Schutz: Fehler im Einzelnen", exc_info=True)
             if count < MAX_ATTEMPT_ERRORS:
                 continue
             STATE.errors.pop(job.key, None)
@@ -836,7 +845,7 @@ def _run_round(twitch, now):
                     "Kein Clip und kein VOD gefunden. Neuer Versuch im nächsten Stream.",
                 )
                 logger.warning(
-                    "Streak bei %s: keine Rettungsinhalte (Clip oder VOD), versuche es im "
+                    "Streak bei %s: keine Schutzinhalte (Clip oder VOD), versuche es im "
                     "nächsten Stream (Vorrang beim Zuschauen)",
                     job.login,
                 )
@@ -850,10 +859,10 @@ def _run_round(twitch, now):
                 "failed",
                 job,
                 f"Kanal: {job.login}, Serie: {job.value} Streams.\n"
-                "Die Rettung ist fehlgeschlagen. Neuer Versuch im nächsten Stream.",
+                "Die Schutz ist fehlgeschlagen. Neuer Versuch im nächsten Stream.",
             )
             logger.warning(
-                "Rettung bei %s fehlgeschlagen, versuche es im nächsten Stream", job.login
+                "Schutz bei %s fehlgeschlagen, versuche es im nächsten Stream", job.login
             )
             mark_next_stream(job.login, job.channel_id, job.expires_at)
 
@@ -875,7 +884,7 @@ def start(miner):
             if stop.wait(INTERVAL_SECONDS):
                 return
 
-    STATE.thread = threading.Thread(target=loop, name="Streak rescue", daemon=True)
+    STATE.thread = threading.Thread(target=loop, name="Streak guard", daemon=True)
     STATE.thread.start()
 
 
@@ -894,11 +903,11 @@ def _describe_state(client, login, channel_id, now):
 
 
 def check_status(client, login, channel_id, now=None):
-    """Lines describing the RewardList state and the rescue content found."""
+    """Lines describing the RewardList state and the protection content found."""
     now = time.time() if now is None else now
     milestone, missed, lines = _describe_state(client, login, channel_id, now)
     if milestone.state != "SUSPENDED" or not missed:
-        lines.append("  keine offene Rettung")
+        lines.append("  keine offene Schutz")
         return lines
     job = make_job(login, channel_id, milestone, missed)
     content = client.recovery([login]).get(login, Content())
@@ -906,26 +915,26 @@ def check_status(client, login, channel_id, now=None):
     lines.append(f"  Clips fuer den verpassten Stream: {len(clips)}")
     lines.append(f"  VODs (ab {MIN_VOD_SECONDS} s) fuer den verpassten Stream: {len(videos)}")
     if not clips and not videos:
-        lines.append("  kein Rettungsinhalt, nur im naechsten Stream moeglich")
+        lines.append("  kein Schutzinhalt, nur im naechsten Stream moeglich")
     return lines
 
 
-def manual_rescue(client, login, channel_id, now=None):
-    """Runs the rescue for one channel and returns the result lines."""
+def manual_guard(client, login, channel_id, now=None):
+    """Runs the protection for one channel and returns the result lines."""
     now = time.time() if now is None else now
     milestone, missed, lines = _describe_state(client, login, channel_id, now)
     if milestone.state != "SUSPENDED" or not missed:
-        lines.append("  keine offene Rettung")
+        lines.append("  keine offene Schutz")
         return lines
     job = make_job(login, channel_id, milestone, missed)
     content = client.recovery([login]).get(login, Content())
-    outcome = rescue_job(client, job, content, time.time() + ROUND_BUDGET_SECONDS)
+    outcome = guard_job(client, job, content, time.time() + ROUND_BUDGET_SECONDS)
     if outcome == "done":
-        lines.append("  Ergebnis: gerettet")
+        lines.append("  Ergebnis: geschützt")
     elif outcome == "nothing":
-        lines.append("  Ergebnis: kein Rettungsinhalt, nur im naechsten Stream moeglich")
+        lines.append("  Ergebnis: kein Schutzinhalt, nur im naechsten Stream moeglich")
     else:
-        lines.append("  Ergebnis: fehlgeschlagen, Rettung im naechsten Stream")
+        lines.append("  Ergebnis: fehlgeschlagen, Schutz im naechsten Stream")
     return lines
 
 
@@ -933,8 +942,8 @@ def main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser(
-        prog="python -m TwitchChannelPointsMiner.eranio.streak_rescue",
-        description="Prueft die Streak-Rettung einmal von Hand gegen Twitch.",
+        prog="python -m TwitchChannelPointsMiner.eranio.streak_guard",
+        description="Prueft die Streak-Schutz einmal von Hand gegen Twitch.",
     )
     parser.add_argument("--user", required=True, help="Konto des Miners")
     parser.add_argument(
@@ -944,8 +953,8 @@ def main(argv=None):
     )
     parser.add_argument("--android", action="store_true", help="Android-Login (cookies/<konto>-android.pkl)")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--status", metavar="LOGIN", help="Stand und Rettungsinhalte anzeigen")
-    group.add_argument("--rescue", metavar="LOGIN", help="Rettung ausfuehren und Stand pruefen")
+    group.add_argument("--status", metavar="LOGIN", help="Stand und Schutzinhalte anzeigen")
+    group.add_argument("--guard", metavar="LOGIN", help="Schutz ausfuehren und Stand pruefen")
     args = parser.parse_args(argv)
 
     from TwitchChannelPointsMiner.classes.Twitch import Twitch
@@ -958,14 +967,14 @@ def main(argv=None):
         return 2
     twitch.twitch_login.load_cookies(twitch.cookies_file)
     twitch.twitch_login.set_token(twitch.twitch_login.get_auth_token())
-    login = (args.status or args.rescue).lower()
+    login = (args.status or args.guard).lower()
     channel_id = twitch.get_channel_id(login)
-    client = RescueClient(twitch.gql, twitch.twitch_login.get_user_id)
+    client = GuardClient(twitch.gql, twitch.twitch_login.get_user_id)
     STATE.path = None
     if args.status:
         lines = check_status(client, login, channel_id)
     else:
-        lines = manual_rescue(client, login, channel_id)
+        lines = manual_guard(client, login, channel_id)
     print("\n".join(lines))
     return 0
 

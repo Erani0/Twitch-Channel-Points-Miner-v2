@@ -23,7 +23,7 @@ from TwitchChannelPointsMiner.eranio import (
     startcheck,
     streak,
     streak_history,
-    streak_rescue,
+    streak_guard,
     thread_census,
     transport_switch,
     watchdog,
@@ -199,13 +199,20 @@ class TwitchChannelPointsMiner(BaseMiner):
             known_length=known_length,
         )
         streak.STATE.background = True
-        streak_rescue.configure(
+        guard_path = os.path.join(
+            state_dir,
+            ".state",
+            f"eranio_guard.{self.username.lower()}.json",
+        )
+        streak_guard.adopt_legacy_state(
+            guard_path,
             os.path.join(
                 state_dir,
                 ".state",
                 f"eranio_rescue.{self.username.lower()}.json",
-            )
+            ),
         )
+        streak_guard.configure(guard_path)
         badge_news.configure(
             os.path.join(
                 state_dir,
@@ -356,7 +363,7 @@ class TwitchChannelPointsMiner(BaseMiner):
         pubsub_scope.start(self)
         health.start(self)
         streak_history.start(self)
-        streak_rescue.start(self)
+        streak_guard.start(self)
         watchdog.start(self)
         export.start(self)
         try:

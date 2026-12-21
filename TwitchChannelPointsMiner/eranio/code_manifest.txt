@@ -113,8 +113,8 @@ TwitchChannelPointsMiner/eranio/settings_page.py
 TwitchChannelPointsMiner/eranio/startcheck.py
 TwitchChannelPointsMiner/eranio/streak.py
 TwitchChannelPointsMiner/eranio/streak_cache.py
+TwitchChannelPointsMiner/eranio/streak_guard.py
 TwitchChannelPointsMiner/eranio/streak_history.py
-TwitchChannelPointsMiner/eranio/streak_rescue.py
 TwitchChannelPointsMiner/eranio/templates/config.py
 TwitchChannelPointsMiner/eranio/templates/run.py
 TwitchChannelPointsMiner/eranio/thread_census.py
@@ -141,11 +141,13 @@ assets/dark-theme.css
 assets/eranio/dark-theme.css
 assets/eranio/dashboard.css
 assets/eranio/dashboard.js
+assets/eranio/favicon.svg
 assets/eranio/index.html
 assets/eranio/light-theme.css
 assets/eranio/settings.css
 assets/eranio/settings.html
 assets/eranio/settings.js
+assets/favicon.svg
 assets/history.css
 assets/history.js
 assets/history_settings.js

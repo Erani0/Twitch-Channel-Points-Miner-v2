@@ -7,8 +7,7 @@
     <title>{{ server_name }}</title>
     
     <!-- Favicon -->
-    <link rel="icon" type="image/png" sizes="32x32" href="https://static.twitchcdn.net/assets/favicon-32-e29e246c157142c94346.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="https://static.twitchcdn.net/assets/favicon-16-52e571ffea063af7a7f4.png">
+    <link rel="icon" type="image/svg+xml" href="{{url_for('static', filename='favicon.svg')}}">
 
     <!-- CSS & Fonts -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">
@@ -212,6 +211,7 @@
         {% endif %}
 
         <footer class="version-footer" id="version-label">{{version_label}}</footer>
+        <footer class="version-footer" style="margin-top:0">Lizenz GPL-3.0. Basiert auf Twitch Channel Points Miner (Tkd-Alex, rdavydov).</footer>
 
         <!-- Sticky Bottom Tab bar for Mobile Handys -->
         <nav class="mobile-nav-tabs">

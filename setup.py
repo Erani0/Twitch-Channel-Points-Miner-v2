@@ -15,14 +15,14 @@ metadata = dict(
 )
 
 setuptools.setup(
-    name="Twitch-Channel-Points-Miner-v2",
+    name="Twitch-Channel-Miner-Next-Gen",
     version=metadata["version"],
     author="Tkd-Alex (Alessandro Maggio) and rdavydov (Roman Davydov)",
     maintainer="Eranio",
     description="A simple script that will watch a stream for you and earn the channel points.",
     license="GPLv3+",
     keywords="python bot streaming script miner twtich channel-points",
-    url="https://github.com/Erani0/Twitch-Channel-Points-Miner-v2",
+    url="https://github.com/Erani0/Twitch-Channel-Miner-Next-Gen",
     packages=setuptools.find_packages(),
     include_package_data=True,
     install_requires=[

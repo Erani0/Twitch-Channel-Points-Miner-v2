@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "eranio"
 IMAGE_HOST_SUFFIXES = ("jtvnw.net", "twitchcdn.net", "twitch.tv", "ttvnw.net")
 UPDATE_SOURCE = (
-    "https://raw.githubusercontent.com/Erani0/Twitch-Channel-Points-Miner-v2/"
+    "https://raw.githubusercontent.com/Erani0/Twitch-Channel-Miner-Next-Gen/"
     "master/TwitchChannelPointsMiner/__init__.py"
 )
 UPDATE_TTL_SECONDS = 6 * 3600
@@ -848,7 +848,7 @@ def install(app, server):
             refresh=refresh * 60 * 1000,
             daysAgo=days_ago,
             logPollInterval=log_poll_interval * 1000,
-            server_name=os.environ.get("SERVER_NAME", "Twitch Miner"),
+            server_name=os.environ.get("SERVER_NAME", "Twitch Channel Miner Next Gen"),
             asset_version=asset_version(),
             settings_enabled=getattr(server, "eranio_settings_enabled", False),
             version_label=analytics_store.version_label(),

@@ -32,15 +32,45 @@ def _remote_version():
     try:
         import urllib.request
 
-        url = "https://raw.githubusercontent.com/Erani0/Twitch-Channel-Points-Miner-v2/refs/heads/master/TwitchChannelPointsMiner/__init__.py"
+        url = "https://raw.githubusercontent.com/Erani0/Twitch-Channel-Miner-Next-Gen/refs/heads/master/TwitchChannelPointsMiner/__init__.py"
         with urllib.request.urlopen(url, timeout=15) as resp:
             return _read_version(resp.read().decode("utf-8"))
     except Exception:
         return None
 
 
+def _retarget_origin():
+    import re
+
+    try:
+        current = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if re.match(
+            r"^(?:https?://(?:[^@/]+@)?github\.com/|git@github\.com:)"
+            r"erani0/twitch-channel-points-miner-v2(?:\.git)?/?$",
+            current,
+            re.IGNORECASE,
+        ):
+            subprocess.run(
+                [
+                    "git",
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://github.com/Erani0/Twitch-Channel-Miner-Next-Gen.git",
+                ],
+                stderr=subprocess.DEVNULL,
+            )
+    except Exception:
+        pass
+
+
 if os.path.exists(".git"):
     print("Suche nach Updates auf GitHub...")
+    _retarget_origin()
     try:
         subprocess.run(
             ["git", "config", "--global", "--add", "safe.directory", "/home/container"],

@@ -178,7 +178,7 @@ def install(app, server, password, miner_info=None):
         response = Response(
             render_template_string(
                 template.read_text(encoding="utf-8"),
-                server_name=os.environ.get("SERVER_NAME", "Twitch Miner"),
+                server_name=os.environ.get("SERVER_NAME", "Twitch Channel Miner Next Gen"),
                 asset_version=asset_version(),
                 insecure=not guest_module.secure_request(),
                 dark=dashboard.design_dark(),

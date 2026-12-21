@@ -45,9 +45,9 @@ KINDS = {
     "watchdog_alarm": ("gotify_watchdog", "gotify_priority_watchdog", 10, "Wächter-Alarm"),
     "watchdog_clear": ("gotify_watchdog", "gotify_priority_watchdog_clear", 8, "Wächter-Entwarnung"),
     "streak_broken": ("gotify_streak", "gotify_priority_streak_broken", 10, "Watch-Streak abgebrochen"),
-    "streak_failed": ("gotify_streak", "gotify_priority_streak_failed", 10, "Rettung nicht möglich"),
+    "streak_failed": ("gotify_streak", "gotify_priority_streak_failed", 10, "Schutz nicht möglich"),
     "streak_lost": ("gotify_streak", "gotify_priority_streak_lost", 10, "Watch-Streak verloren"),
-    "streak_rescued": ("gotify_streak", "gotify_priority_streak_rescued", 8, "Watch-Streak gerettet"),
+    "streak_rescued": ("gotify_streak", "gotify_priority_streak_rescued", 8, "Watch-Streak geschützt"),
     "badge_new": ("gotify_badge_new", "gotify_priority_badge_new", 8, "Neues Abzeichen verfügbar"),
     "badge": ("gotify_badge", "gotify_priority_badge", 8, "Abzeichen gutgeschrieben"),
     "drop": ("gotify_drop", "gotify_priority_drop", 5, "Drops gutgeschrieben"),
@@ -545,17 +545,17 @@ def examples(now=None):
             "streak_broken",
             "Watch-Streak abgebrochen",
             "Kanal: beispielkanal, Serie: 87 Streams.\n"
-            f"Rettung möglich bis {deadline} (Europe/Berlin).\n"
+            f"Schutz möglich bis {deadline} (Europe/Berlin).\n"
             "Weg: Clip, sonst VOD, sonst der nächste Stream.",
         ),
         (
             "streak_rescued",
-            "Watch-Streak gerettet",
-            "Kanal: beispielkanal, Serie: 87 Streams.\nGerettet mit einem Clip.",
+            "Watch-Streak geschützt",
+            "Kanal: beispielkanal, Serie: 87 Streams.\nGeschützt mit einem Clip.",
         ),
         (
             "streak_failed",
-            "Rettung nicht möglich",
+            "Schutz nicht möglich",
             "Kanal: beispielkanal, Serie: 87 Streams.\nKein Clip und kein VOD gefunden. "
             f"Neuer Versuch im nächsten Stream, Frist bis {deadline}.",
         ),

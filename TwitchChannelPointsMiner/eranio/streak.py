@@ -45,7 +45,7 @@ URGENT_EXPIRY_SECONDS = 12 * 3600
 WARNING_THROTTLE_SECONDS = 15 * 60
 GAVE_UP_CHECK_SECONDS = 15 * 60
 # A channel that has been live this long may end its stream soon: it comes
-# before fresh streams (after rescues and expiring streaks).
+# before fresh streams (after protections and expiring streaks).
 LONG_LIVE_SECONDS = 3 * 3600
 
 
@@ -179,7 +179,7 @@ class Track:
     done: bool = False
     done_at: float | None = None
     gave_up: bool = False
-    rescue: bool = False
+    guard: bool = False
     baseline_value: int | None = None
     value: int | None = None
     expires_at: float | None = None
@@ -499,7 +499,7 @@ def mark_done(streamer, track, now, source, value=None):
         return
     track.done = True
     track.done_at = now
-    track.rescue = False
+    track.guard = False
     _clear_next_stream(track.login)
     try:
         streamer.stream.watch_streak_missing = False
@@ -621,34 +621,34 @@ def _take_over(streamer, track, now, created, milestone, failure):
         streak_history.record(streamer, max(0, int(milestone.value)), now)
     if track.baseline_value is None:
         track.baseline_value = milestone.value or 0
-    was_rescue = track.rescue or _next_stream_rescue(track.login)
+    was_guard = track.guard or _next_stream_guard(track.login)
     report_missed(track, milestone, now)
     advanced = (
         milestone.achievement_at is not None
         and milestone.achievement_at >= track.logical_start
     ) or (milestone.value is not None and milestone.value > track.baseline_value)
     if milestone.state == "ACTIVE":
-        # A suspended streak that is active again was rescued by this stream.
-        advanced = advanced or was_rescue
+        # A suspended streak that is active again was guarded by this stream.
+        advanced = advanced or was_guard
         _clear_next_stream(track.login)
     if advanced:
         mark_done(streamer, track, now, "Twitch-Abfrage", milestone.value)
 
 
 def _clear_next_stream(login):
-    from TwitchChannelPointsMiner.eranio import streak_rescue
+    from TwitchChannelPointsMiner.eranio import streak_guard
 
-    streak_rescue.clear_next_stream(login)
+    streak_guard.clear_next_stream(login)
 
 
 def report_missed(track, milestone, now):
-    rescue = False
+    guard = False
     for missed in milestone.missed:
         if missed.state != "SUSPENDED":
             continue
         if missed.expires_at is not None and missed.expires_at <= now:
             continue
-        rescue = True
+        guard = True
         key = f"{track.login}|{missed.started_at}|{missed.ended_at}"
         if key in STATE.missed_logged:
             continue
@@ -663,7 +663,7 @@ def report_missed(track, milestone, now):
             format_local(missed.ended_at) if missed.ended_at else "?",
             format_local(missed.expires_at) if missed.expires_at else "?",
         )
-    track.rescue = rescue and not track.done
+    track.guard = guard and not track.done
 
 
 def retry_if_due(track, now):
@@ -823,11 +823,11 @@ def ordering_key(snapshot, index, base_rank, now):
     else:
         # Default and "desc": a longer streak is worth more, so it goes first.
         length_key = (value in (None, 0), -(value or 0))
-    rescue = (track is not None and track.rescue) or _next_stream_rescue(login)
+    guard = (track is not None and track.guard) or _next_stream_guard(login)
     sticky = is_sticky(login, track)
     return (
         0 if sticky else 1,
-        0 if rescue else 1,
+        0 if guard else 1,
         0 if urgent else 1,
         live_age_key(snapshot[index], track, now),
         length_key,
@@ -847,11 +847,11 @@ def live_age_key(streamer, track, now):
     return (1, 0)
 
 
-def _next_stream_rescue(login):
-    """A channel marked "rescue only in the next stream" (streak_rescue)."""
-    from TwitchChannelPointsMiner.eranio import streak_rescue
+def _next_stream_guard(login):
+    """A channel marked "protected only in the next stream" (streak_guard)."""
+    from TwitchChannelPointsMiner.eranio import streak_guard
 
-    return streak_rescue.wants_next_stream(login)
+    return streak_guard.wants_next_stream(login)
 
 
 def pending_order(snapshot, candidate_indexes, now):

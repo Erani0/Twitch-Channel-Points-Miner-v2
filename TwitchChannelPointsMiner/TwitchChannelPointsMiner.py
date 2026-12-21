@@ -1084,7 +1084,7 @@ class TwitchChannelPointsMiner:
                 },
             )
 
-        logger.info(f"Twitch Channel Points Miner - {__version__}")
+        logger.info(f"Twitch Channel Miner Next Gen - {__version__}")
         if android_login:
             # Logged here, not where android_login is read: until
             # configure_loggers runs, messages have no handler and are lost.
@@ -2183,7 +2183,7 @@ class TwitchChannelPointsMiner:
             Settings.latest_release_version = github_version
             Settings.update_instructions = update_instructions
             logger.info(
-                f"Update available: Twitch Channel Points Miner {github_version} "
+                f"Update available: Twitch Channel Miner Next Gen {github_version} "
                 f"(running {current_version}). {update_instructions}",
                 extra={
                     "emoji": ":arrow_up:",

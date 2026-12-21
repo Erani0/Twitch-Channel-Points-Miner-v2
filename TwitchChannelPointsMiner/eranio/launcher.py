@@ -72,6 +72,7 @@ def run(
     try:
         from TwitchChannelPointsMiner.eranio import upgrade
 
+        upgrade.retarget_origin(base)
         if upgrade.refresh_thin(base / "run.py"):
             print(
                 "Die Startdatei run.py wurde auf den aktuellen Stand gebracht.",

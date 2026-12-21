@@ -1,7 +1,9 @@
 import ast
 import logging
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -53,6 +55,40 @@ def thin_config_password(source):
         ):
             return node.value.args[1].value
     return ""
+
+
+NEW_ORIGIN = "https://github.com/Erani0/Twitch-Channel-Miner-Next-Gen.git"
+OLD_ORIGIN_PATTERN = re.compile(
+    r"^(?:https?://(?:[^@/]+@)?github\.com/|git@github\.com:)"
+    r"erani0/twitch-channel-points-miner-v2(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+
+
+def retarget_origin(directory):
+    try:
+        directory = Path(directory)
+        if not (directory / ".git").exists():
+            return False
+        current = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        if not OLD_ORIGIN_PATTERN.match(current):
+            return False
+        result = subprocess.run(
+            ["git", "remote", "set-url", "origin", NEW_ORIGIN],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
 
 
 def refresh_thin(run_py):

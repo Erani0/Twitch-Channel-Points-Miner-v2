@@ -159,7 +159,7 @@ ERANIO_KEYS = (
     "guest_show_points",
     "guest_show_streaks",
     "hide_unfollowed_after_days",
-    "streak_rescue",
+    "streak_guard",
     "trusted_proxies",
     "design",
     "analytics_backup",
@@ -167,6 +167,18 @@ ERANIO_KEYS = (
     "transport_auto",
 ) + notify.CONFIG_KEYS
 BLOCK_NAME = "ERANIO_CONFIG"
+LEGACY_KEYS = {"streak_rescue": "streak_guard"}
+
+
+def apply_legacy_keys(block):
+    if not isinstance(block, dict):
+        return block
+    migrated = dict(block)
+    for old, new in LEGACY_KEYS.items():
+        if old in migrated:
+            value = migrated.pop(old)
+            migrated.setdefault(new, value)
+    return migrated
 NL = chr(10)
 LF = bytes([10])
 
@@ -297,7 +309,7 @@ def read_eranio_block(path):
     if not isinstance(block, dict):
         return {}
     options = {}
-    for name, value in block.items():
+    for name, value in apply_legacy_keys(block).items():
         if name not in ERANIO_KEYS:
             logger.warning(
                 "Unbekannter Wert in %s wird ignoriert: %s", BLOCK_NAME, name

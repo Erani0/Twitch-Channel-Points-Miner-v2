@@ -1245,7 +1245,7 @@ function overviewBlock(entry, labels, week) {
     var tiles = el('div', 'overview-tiles');
     [
         ['Streak-Gutschriften', entry.streak_count || 0],
-        ['Serien gerettet', entry.event_rescued || 0],
+        ['Serien geschützt', entry.event_rescued || 0],
         ['Serien abgebrochen', entry.event_broken || 0],
         ['Serien verloren', entry.event_lost || 0],
         ['Drops gutgeschrieben', entry.drops || 0]

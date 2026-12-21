@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
-    <title>Twitch Channel Points Miner</title>
+    <title>Twitch Channel Miner Next Gen</title>
     <style>
         html, body {
             margin: 0;
@@ -480,7 +480,7 @@
 
         <div class="settings-section">
             <h3>About</h3>
-            <p id="settings-about-text">Twitch Channel Points Miner</p>
+            <p id="settings-about-text">Twitch Channel Miner Next Gen</p>
         </div>
     </div>
 
@@ -631,7 +631,7 @@
             loadCloseBehavior();
             window.pywebview.api.get_about_info().then(function (info) {
                 if (!info) return;
-                var text = 'Twitch Channel Points Miner - version ' + info.version;
+                var text = 'Twitch Channel Miner Next Gen - version ' + info.version;
                 if (info.commit) text += ' (' + info.commit + ')';
                 document.getElementById('settings-about-text').textContent = text;
             });

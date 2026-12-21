@@ -1,6 +1,6 @@
-# Twitch Channel Points Miner v2
+# Twitch Channel Miner Next Gen
 
-Version 3.3.18
+Version 3.3.19
 
 Ein Skript, das Streams für dich "ansieht" und dabei Kanalpunkte sammelt. Es wartet, bis ein Streamer live geht, holt den Bonus-Kasten ab, nimmt Raids mit, hält Watch-Streaks, sammelt Drops und kann auf Vorhersagen wetten. Alles lässt sich in einem Dashboard im Browser verfolgen und einstellen.
 
@@ -53,7 +53,7 @@ Das Egg nutzt das Docker-Image `ghcr.io/pterodactyl/yolks:python_3.11` und den S
 
 ## Manuelle Installation
 
-1. Repository klonen: `git clone https://github.com/Erani0/Twitch-Channel-Points-Miner-v2.git`
+1. Repository klonen: `git clone https://github.com/Erani0/Twitch-Channel-Miner-Next-Gen.git`
 2. Abhängigkeiten installieren: `pip install -r requirements.txt`
 3. `run.py` anlegen, am einfachsten aus `TwitchChannelPointsMiner/eranio/templates/run.py` kopieren. Die Konfiguration entsteht in `config` und wird im Browser bearbeitet. Eine Beispielkonfiguration mit allen Optionen liegt in `config.example.py`.
 4. Starten: `CONFIG_PASSWORD=meinpasswort python run.py --port 5000`
@@ -73,4 +73,4 @@ Prozentsatz, Höchsteinsatz, Verzögerung und weitere Werte werden auf der Einst
 
 GPL-3.0, siehe `LICENSE`.
 
-Ursprünglich basierend auf dem Twitch Channel Points Miner (GPL-3.0).
+Dieses Projekt basiert auf dem Twitch Channel Points Miner von Tkd-Alex, rdavydov und zarmstrong (GPL-3.0). Die Lizenz bleibt GPL-3.0, siehe `LICENSE`.

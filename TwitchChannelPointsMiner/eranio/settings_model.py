@@ -3,6 +3,7 @@ import stat
 from pathlib import Path
 
 from TwitchChannelPointsMiner.eranio import notify
+from TwitchChannelPointsMiner.eranio.config_file import apply_legacy_keys
 from TwitchChannelPointsMiner.eranio.daily_summary import DEFAULT_TIME as notify_daily_default
 
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
@@ -77,7 +78,7 @@ ERANIO_SPEC = {
     "guest_show_points": ("bool", False),
     "guest_show_streaks": ("bool", False),
     "hide_unfollowed_after_days": ("int", 0, 3650, 14),
-    "streak_rescue": ("bool", True),
+    "streak_guard": ("bool", True),
     "trusted_proxies": ("text", None),
     "design": ("choice", ("dark", "light"), "dark"),
     "analytics_backup": ("bool", True),
@@ -566,7 +567,7 @@ def read_extras(config_path):
         parsed = _simple_value(settings) if settings is not None else None
         value = parsed.get("watch_streak") if isinstance(parsed, dict) else None
         watch_streak[name] = value
-    eranio = _simple_value(_assignment(tree, ERANIO_BLOCK)) or {}
+    eranio = apply_legacy_keys(_simple_value(_assignment(tree, ERANIO_BLOCK)) or {})
     notify_values = with_defaults(NOTIFY_SPEC, eranio)
     original = original_gotify(logger_settings)
     if original is not None:
